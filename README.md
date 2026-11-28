@@ -28,7 +28,7 @@ Many labeling tools already exist, but I needed one for multispectral data. This
 
 ## ⚙️ Requirements
 
-- **OS**: Linux (tested on Ubuntu 24.04 and 20.04)
+- **OS**: Linux (tested on Ubuntu 24.04, also used on Ubuntu 20.04)
 - **Python**: 3.12 (the tested version, see `.python-version`)
 - Main dependencies: PyQt6, OpenCV, and NumPy. `requirements.txt` lists the supported version ranges (OpenCV 4.x and 5.x are both supported), and `requirements.lock` lists the exact tested versions.
 
