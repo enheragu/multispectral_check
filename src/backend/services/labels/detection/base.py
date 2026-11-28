@@ -242,7 +242,7 @@ COCO_BACKPACK = 24
 COCO_HANDBAG = 26
 COCO_SUITCASE = 28
 
-# Our schema class IDs (from labels_multiespectral_dataset.yaml)
+# Our schema class IDs (from labels_multispectral_dataset.yaml)
 SCHEMA_PERSON = 1
 SCHEMA_CAR = 2
 SCHEMA_HEAVY_VEHICLE = 3

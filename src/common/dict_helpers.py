@@ -233,12 +233,13 @@ def merge_stats_dicts(target: dict, source: dict) -> dict:
         elif isinstance(src_val, dict) and isinstance(target[key], dict):
             # Both are dicts - recurse
             merge_stats_dicts(target[key], src_val)
+        elif isinstance(src_val, bool) and isinstance(target[key], bool):
+            # Both are bools - OR logic. MUST come before the int branch:
+            # bool is a subclass of int, so an int-first check would sum flags.
+            target[key] = target[key] or src_val
         elif isinstance(src_val, int) and isinstance(target[key], int):
             # Both are ints - sum
             target[key] += src_val
-        elif isinstance(src_val, bool) and isinstance(target[key], bool):
-            # Both are bools - OR logic
-            target[key] = target[key] or src_val
         else:
             # Fallback: overwrite
             target[key] = src_val

@@ -8,7 +8,7 @@ import numpy as np
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from backend.services.scans.timed_scan_runner import TimedScanRunner
 
-from frontend.services.ui.cancel_controller import CancelController
+from common.cancel_controller import CancelController
 from backend.services.progress_tracker import ProgressTracker
 from backend.services.quality.quality_controller import QualityController, QualityMetrics
 from backend.services.dataset_session import DatasetSession
@@ -161,6 +161,9 @@ class QualityScanManager(QObject):
 
     # Marking logic ---------------------------------------------
     def _finalize_marks(self) -> None:
+        # The sweep has finished (with or without candidates); record completion on the
+        # session so the workspace reflects it, mirroring the synchronous run_quality_sweep.
+        self.session.mark_sweep_done('quality')
         if not self._records:
             self.finished.emit(0, 0)
             return

@@ -6,15 +6,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from backend.dataset_loader import DatasetLoader
-from backend.services.cache_service import (DATASET_CACHE_FILENAME,
-                                            deserialize_signatures,
+from backend.services.cache_service import (deserialize_signatures,
                                             load_dataset_cache_file,
                                             save_dataset_cache_file)
 from backend.services.handler_registry import get_handler_registry
 from backend.services.stats_manager import DatasetStats
 from backend.services.summary_derivation import derive_summary_from_entry
+from backend.services.workspace_inspector import _is_dataset_dir as is_dataset_dir
 from common.dict_helpers import get_dict_path
 from common.log_utils import log_debug, log_error, log_info, log_warning
+from config import get_config
 
 
 class Collection:
@@ -104,7 +105,8 @@ class Collection:
         # Load each child dataset
         for child_dir in sorted(dataset_dirs):
             loader = DatasetLoader(str(child_dir))
-            if not loader.load_dataset():
+            # A child whose pairs are all in the trash is kept, with no pair, so it can be restored.
+            if not loader.load_dataset() and not loader.has_trashed_images():
                 log_warning(f"Collection {self.name}: Failed to load child {child_dir.name}", "COLLECTION")
                 continue
 
@@ -124,7 +126,7 @@ class Collection:
 
         elapsed = time.perf_counter() - start
         log_debug(f"Collection {self.name}: Discovery completed in {elapsed:.3f}s", "COLLECTION")
-        return bool(self.image_bases)
+        return bool(self._child_loaders)  # children with pairs, or with pairs in their trash
 
     def aggregate_from_children(self) -> None:
         """
@@ -153,7 +155,7 @@ class Collection:
         for child_key, child_dir in self._child_dirs.items():
             try:
                 # Load child's cache
-                child_cache_path = child_dir / DATASET_CACHE_FILENAME
+                child_cache_path = child_dir / get_config().dataset_cache_filename
                 child_cache = load_dataset_cache_file(child_cache_path)
 
                 if not isinstance(child_cache, dict):
@@ -297,7 +299,7 @@ class Collection:
 
             try:
                 # Load existing cache
-                child_cache_path = child_dir / DATASET_CACHE_FILENAME
+                child_cache_path = child_dir / get_config().dataset_cache_filename
                 child_cache = load_dataset_cache_file(child_cache_path)
 
                 # Sync marks - add new, remove unmarked
@@ -472,6 +474,11 @@ class Collection:
 
     # Properties for read-only access to aggregated data
     @property
+    def child_dirs(self) -> Dict[str, Path]:
+        """Child datasets (child key -> folder), including those with every pair in the trash."""
+        return dict(self._child_dirs)
+
+    @property
     def marks(self) -> Dict[str, Dict[str, Any]]:
         """Aggregated marks (namespaced).
 
@@ -512,8 +519,12 @@ class Collection:
     # Helper methods
     @staticmethod
     def _is_dataset_dir(path: Path) -> bool:
-        """Check if directory contains lwir/ and visible/ subdirs."""
-        return (path / "lwir").is_dir() and (path / "visible").is_dir()
+        """Check if directory contains lwir/ and visible/ subdirs.
+
+        Same rule as the workspace scan: a dataset's own labels/ (labels/lwir, labels/visible)
+        and similar folders are not datasets, so a labelled dataset is not taken for a collection.
+        """
+        return is_dataset_dir(path)
 
     @staticmethod
     def _split_base(base: str) -> Tuple[str, str]:

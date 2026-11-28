@@ -1,14 +1,14 @@
-# Multiespectral Urban Dataset - Label Configuration
+# Multispectral Urban Dataset - Label Configuration
 # Version: 1.0.0
 #
-# This configuration defines the labeling schema for multiespectral (LWIR + Visible)
+# This configuration defines the labeling schema for multispectral (LWIR + Visible)
 # urban detection datasets. It separates Permanent Infrastructure from Dynamic Agents
 # and includes universal + class-specific attributes for bias analysis.
 
 schema_version: "1.1.0"
 
 dataset_meta:
-  name: multiespectral_urban_dataset
+  name: multispectral_urban_dataset
   description: >
     Optimized urban detection schema. Separates Permanent Infrastructure from Dynamic Agents.
     Includes universal attributes for cross-category analysis and specific attributes for

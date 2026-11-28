@@ -2,7 +2,7 @@
 # Reset coverage data
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECT_DIR="$(dirname "$(dirname "$SCRIPT_DIR")")"  # scripts/coverage/ -> repo root
 COVERAGE_DIR="$PROJECT_DIR/.coverage_data"
 
 if [ -f "$COVERAGE_DIR/.coverage" ]; then

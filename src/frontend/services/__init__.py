@@ -3,7 +3,7 @@
 Re-exports UI services that depend on Qt.
 """
 
-from .ui.cancel_controller import CancelController
+from common.cancel_controller import CancelController
 from .ui.progress_queue import ProgressQueueManager
 from .ui.ui_state_helper import UiStateHelper
 

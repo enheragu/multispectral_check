@@ -1,6 +1,7 @@
 """Encapsulate dataset lifecycle, cache persistence, and destructive actions."""
 from __future__ import annotations
 
+import copy
 import shutil
 import time
 from dataclasses import dataclass
@@ -14,8 +15,7 @@ import yaml
 from PyQt6.QtGui import QPixmap
 
 from backend.dataset_loader import DatasetLoader
-from backend.services.cache_service import (DATASET_CACHE_FILENAME,
-                                            CachePersistPayload, CacheService,
+from backend.services.cache_service import (CachePersistPayload, CacheService,
                                             deserialize_archived_entries)
 from backend.services.calibration_corners_io import (delete_corners,
                                                      load_corners,
@@ -26,6 +26,7 @@ from backend.services.patterns.pattern_matcher import PatternMatcher
 from backend.services.quality.quality_controller import QualityMetrics
 from backend.services.viewer_state import ViewerState, _empty_cache_data
 from backend.services.workspace_config import get_workspace_config_service
+from backend.utils.cache import overrides_from_yaml
 from backend.utils.calibration import undistort_pixmap
 from backend.utils.duplicates import (compute_signature_from_path,
                                       get_signature, signature_distance,
@@ -83,7 +84,9 @@ class DatasetSession:
     def load(self, dir_path: Path) -> bool:
         log_debug(f"DatasetSession.load() called: {dir_path}", "SESSION")
         loader = DatasetLoader(str(dir_path))
-        if not loader.load_dataset():
+        # A dataset whose pairs are all in the trash still loads, with no pair, so that
+        # it can be restored.
+        if not loader.load_dataset() and not loader.has_trashed_images():
             log_warning("DatasetLoader.load_dataset() failed", "SESSION")
             self.loader = None
             self.collection = None
@@ -152,7 +155,14 @@ class DatasetSession:
         # Hydrate state from collection's aggregated marks (unified format: base -> {reason, auto})
         self.state.cache_data["marks"] = collection.marks
 
-        self.state.cache_data["signatures"] = collection.signatures
+        # Route aggregated signatures to the canonical store, state.signatures (the
+        # dataclass field the duplicate sweep reads via signature_scan_manager /
+        # store_signature), mirroring the dataset path. The previous cache_data["signatures"]
+        # write went to a key nothing reads. Note: signatures are not persisted in the
+        # dataset cache (deserialize_dataset_entry drops them — they are recomputed by the
+        # sweep each session), so collection.signatures is currently empty; this keeps the
+        # container correct if that ever changes.
+        self.state.signatures = collection.signatures
         # Update calibration marked bases, auto flag, and results
         calib_dict = self.state.cache_data.setdefault("calibration", {})
         calib_auto_flags = collection.calibration_auto
@@ -647,7 +657,6 @@ class DatasetSession:
         moved = 0
         targets = list(self.state.cache_data["marks"].items())
         total = len(targets)
-        calib = self.state.cache_data.setdefault("calibration", {})
         for idx, (base, mark_entry) in enumerate(targets, start=1):
             # Extract reason and auto flag from unified dict format
             if isinstance(mark_entry, dict):
@@ -658,20 +667,46 @@ class DatasetSession:
             if not self.loader.delete_entry(base, reason, auto=is_auto):
                 failed.append(base)
                 continue
-            self._archive_entry_state(base)
-            self.state.cache_data["marks"].pop(base, None)
-            self._evict_pixmap_cache_entry(base)
-            # Clear calibration by removing from dict (presence = marked)
-            calib.pop(base, None)
-            for bucket in self.state.cache_data["reproj_errors"].values():
-                bucket.pop(base, None)
-            self.state.cache_data["extrinsic_errors"].pop(base, None)
-            self.delete_corners(base)  # Use new method to delete from disk too
-            self.state.remove_calibration_entry(base)
-            self.state.cache_data["overrides"].discard(base)
+            self._forget_deleted_entry(base)
             moved += 1
             if progress_cb:
                 progress_cb(idx, total)
+        dataset_available = self._refresh_after_delete()
+        log_perf(
+            f"delete_marked_entries moved={moved} failed={len(failed)} total={total} in {time.perf_counter()-start:.3f}s"
+        )
+        return DeleteOutcome(moved, failed, dataset_available)
+
+    def record_deleted_entries(self, bases: Iterable[str]) -> bool:
+        """Update the state after ``bases`` were moved to the trash outside delete_marked_entries.
+
+        Each base is archived and cleared exactly as delete_marked_entries does, so restoring it
+        brings its tags back. Returns True if the dataset still has pairs.
+        """
+        if not self.loader:
+            return False
+        for base in bases:
+            self._forget_deleted_entry(base)
+        return self._refresh_after_delete()
+
+    def _forget_deleted_entry(self, base: str) -> None:
+        """Archive the state of a base just moved to the trash, then drop it from the live state."""
+        self._archive_entry_state(base)
+        self.state.cache_data["marks"].pop(base, None)
+        self._evict_pixmap_cache_entry(base)
+        # Clear calibration by removing from dict (presence = marked)
+        self.state.cache_data.setdefault("calibration", {}).pop(base, None)
+        for bucket in self.state.cache_data["reproj_errors"].values():
+            bucket.pop(base, None)
+        self.state.cache_data["extrinsic_errors"].pop(base, None)
+        self.delete_corners(base)  # Use new method to delete from disk too
+        self.state.remove_calibration_entry(base)
+        self.state.cache_data["overrides"].discard(base)
+
+    def _refresh_after_delete(self) -> bool:
+        """Bring the state in line with the loader after pairs left for the trash."""
+        if not self.loader:
+            return False
         dataset_available = self.loader.load_dataset()
         self._clear_pixmap_cache()
         self.state.signatures = {}
@@ -680,16 +715,13 @@ class DatasetSession:
             self._auto_mark_missing_pairs()
         else:
             # Clear all calibration entries (presence = marked, so clear dict)
-            calib.clear()
+            self.state.cache_data.setdefault("calibration", {}).clear()
             self.state.cache_data["extrinsic_errors"].clear()
             self.state.cache_data["overrides"].clear()
         self.state.rebuild_reason_counts()
         self.state.rebuild_calibration_summary()
         self.mark_cache_dirty()
-        log_perf(
-            f"delete_marked_entries moved={moved} failed={len(failed)} total={total} in {time.perf_counter()-start:.3f}s"
-        )
-        return DeleteOutcome(moved, failed, dataset_available)
+        return dataset_available
 
     def restore_from_trash(self) -> int:
         start = time.perf_counter()
@@ -698,17 +730,44 @@ class DatasetSession:
         restored_pairs = self.loader.restore_from_trash()
         if restored_pairs == 0:
             return 0
+        self._refresh_after_restore()
+        log_perf(f"restore_from_trash restored={restored_pairs} in {time.perf_counter()-start:.3f}s")
+        return restored_pairs
+
+    def restore_from_trash_by_reason(self, reason: str) -> int:
+        """Restore only the trashed pairs that were deleted with ``reason``.
+
+        The files come back as in restore_from_trash, and the archived state of each
+        restored pair is reinstated. Pairs deleted for other reasons stay in the trash
+        and keep their archived state.
+        """
+        start = time.perf_counter()
+        if not self.loader:
+            return 0
+        restored_pairs = self.loader.restore_from_trash_by_reason(reason)
+        if restored_pairs == 0:
+            return 0
+        self._refresh_after_restore()
+        log_perf(
+            f"restore_from_trash_by_reason reason={reason} restored={restored_pairs} "
+            f"in {time.perf_counter()-start:.3f}s"
+        )
+        return restored_pairs
+
+    def _refresh_after_restore(self) -> None:
+        """Bring the state in line with the loader after files came back from the trash."""
+        if not self.loader:
+            return
         dataset_available = self.loader.load_dataset()
         self._clear_pixmap_cache()
         if dataset_available:
             self._filter_state_by_loader()
+            # Only archived bases that are back in the loader are reinstated.
             self._reinstate_archived_entries()
             self._auto_mark_missing_pairs()
         self.state.rebuild_reason_counts()
         self.state.rebuild_calibration_summary()
         self.mark_cache_dirty()
-        log_perf(f"restore_from_trash restored={restored_pairs} in {time.perf_counter()-start:.3f}s")
-        return restored_pairs
 
     def reset_dataset_pristine(self) -> bool:
         start = time.perf_counter()
@@ -719,8 +778,10 @@ class DatasetSession:
         try:
             if self.count_trash_pairs() > 0:
                 self.restore_from_trash()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            # The trash dir is rmtree'd right below, so a swallowed restore failure
+            # would silently lose those images — at least make it observable.
+            log_warning(f"reset_dataset_pristine: restore_from_trash failed before clearing trash: {exc}", "SESSION")
         # Remove any lingering delete markers and reasons so counts reset to zero.
         to_delete_dir = dataset_path / "to_delete"
         try:
@@ -736,7 +797,7 @@ class DatasetSession:
 
         config = get_config()
         cache_files_to_remove = [
-            DATASET_CACHE_FILENAME,  # image_labels.yaml
+            get_config().dataset_cache_filename,  # image_labels.yaml
             config.calibration_intrinsic_filename,  # calibration_intrinsic.yaml
             config.calibration_extrinsic_filename,  # calibration_extrinsic.yaml
             config.summary_cache_filename,  # .summary_cache.yaml
@@ -790,14 +851,14 @@ class DatasetSession:
         )
         store_signature(self.state.signatures, base, "lwir", lwir_signature)
         store_signature(self.state.signatures, base, "visible", vis_signature)
-        window = 3
+        config = get_config()
+        window = config.duplicate_window
         changed = False
         if current_index <= 0:
             return cache_changed, changed
         if not (lwir_signature and vis_signature):
             return cache_changed, changed
         start = max(0, current_index - window)
-        config = get_config()
         for idx in range(current_index - 1, start - 1, -1):
             prev_base = self.loader.image_bases[idx]
             if prev_base == base:
@@ -806,7 +867,7 @@ class DatasetSession:
             prev_vis = get_signature(self.state.signatures, prev_base, "visible")
             if not (prev_lwir and prev_vis):
                 continue
-            threshold = getattr(config, "signature_threshold", 0.005)
+            threshold = config.signature_threshold
             if signature_distance(lwir_signature, prev_lwir) <= threshold and signature_distance(vis_signature, prev_vis) <= threshold:
                 self.state.set_mark_reason(base, REASON_DUPLICATE, REASON_DUPLICATE, auto=True)
                 self.state.set_mark_reason(prev_base, REASON_DUPLICATE, REASON_DUPLICATE, auto=True)
@@ -922,21 +983,19 @@ class DatasetSession:
                 self._pixmap_cache_order.remove(key)
 
     def _check_and_fix_cache_consistency(self) -> None:
-        """Verify and repair cache consistency after dataset load.
+        """Scan on-disk corner files before the cache is hydrated.
 
-        Bottom-up validation hierarchy:
-        1. calibration/*.yaml (corners per image) - LOWEST LEVEL
-        2. image_labels.yaml (labels per image)
-        3. .cache.yaml (marks, calibration marks)
-        4. .summary_cache.yaml (aggregated stats)
-        5. collection cache (if exists) - HIGHEST LEVEL
-
-        Each level must be consistent with the levels below it.
+        Runs before _hydrate_from_cache() (which populates cache_data), so it only
+        collects the ground truth from disk — the calibration/*.yaml corner files —
+        and stashes it for _validate_bottom_up_consistency() to reconcile against the
+        cache once it is loaded (restoring calibration marks whose corner file exists
+        but is missing from the cache).
         """
         if not self.dataset_path:
             return
 
-        # === Level 1: Scan calibration/*.yaml for corner files ===
+        # Scan calibration/*.yaml for corner files (the authoritative source for
+        # which images have detected chessboard corners).
         corners_dir = self.dataset_path / "calibration"
         images_with_corners = set()
         if corners_dir.exists() and corners_dir.is_dir():
@@ -946,24 +1005,8 @@ class DatasetSession:
                 images_with_corners.add(base)
             log_debug(f"[CONSISTENCY] Found {len(images_with_corners)} images with corner files", "SESSION")
 
-        # === Level 2: Load image_labels.yaml ===
-        labels_file = self.dataset_path / "image_labels.yaml"
-        images_with_labels = set()
-        if labels_file.exists():
-            try:
-                labels_data = load_yaml(labels_file)
-                images_with_labels = set(labels_data.keys())
-                log_debug(f"[CONSISTENCY] Found {len(images_with_labels)} images in image_labels.yaml", "SESSION")
-            except Exception as e:
-                log_warning(f"[CONSISTENCY] Could not load image_labels.yaml: {e}", "SESSION")
-
-        # === Level 3: Cache will be loaded by _hydrate_from_cache() ===
-        # We can't check it here because cache_data isn't populated yet.
-        # Instead, we'll validate AFTER _hydrate_from_cache() is called.
-
-        # Store discovered images for later validation
+        # Store discovered images for later validation (after _hydrate_from_cache()).
         self._bottom_up_corners = images_with_corners
-        self._bottom_up_labels = images_with_labels
 
     def _hydrate_from_cache(self) -> None:
         """Load dataset cache and populate state."""
@@ -987,7 +1030,7 @@ class DatasetSession:
             if key == "sweep_flags" and isinstance(value, dict) and isinstance(base_data.get(key), dict):
                 base_data[key].update(value)
             elif key == "overrides":
-                base_data[key] = set(value) if isinstance(value, (list, set)) else set()
+                base_data[key] = overrides_from_yaml(value)
             else:
                 base_data[key] = value
 
@@ -1127,21 +1170,17 @@ class DatasetSession:
                 log_warning(f"Failed to load calibration errors: {e}", "SESSION")
 
     def _validate_bottom_up_consistency(self) -> None:
-        """Validate cache consistency with lower-level YAML files.
+        """Reconcile the hydrated cache with the corner files found on disk.
 
-        Bottom-up validation: ensure cache reflects reality on disk.
-        - If corners exist for an image, it should be in calibration dict
-        - If labels exist for an image, they should match cache marks
-
-        RESTORATION: If corners exist but not in cache, automatically add them.
+        If a calibration/*.yaml corner file exists but the image is missing from the
+        cache's calibration dict, restore the calibration mark (self-heals a cache
+        that lost a mark whose corner file survived).
         """
         if not self.dataset_path:
             return
 
         corners_found: Set[str] = getattr(self, '_bottom_up_corners', set())
-        labels_found: Set[str] = getattr(self, '_bottom_up_labels', set())
-
-        if not corners_found and not labels_found:
+        if not corners_found:
             return
 
         # Check calibration consistency and RESTORE missing entries
@@ -1161,23 +1200,20 @@ class DatasetSession:
 
             # Mark cache as dirty so it gets saved
             self.mark_cache_dirty()
-
-        # Verify labels consistency with marks
-        marks = self.state.cache_data.get("marks", {})
-        for base in labels_found:
-            # If image has label, check if it's marked in cache
-            if base not in marks:
-                log_debug(f"[CONSISTENCY] Image {base} has label but no mark in cache", "SESSION")
-
-        log_info(f"[CONSISTENCY] Bottom-up validation: {len(corners_found)} corners (restored {len(missing_in_cache)}), {len(labels_found)} labels checked", "SESSION")
+            log_info(f"[CONSISTENCY] Bottom-up validation: {len(corners_found)} corners (restored {len(missing_in_cache)})", "SESSION")
 
     def _archive_entry_state(self, base: str) -> None:
         """Archive the state of an entry before deleting it, so it can be restored later."""
         if not base:
             return
 
-        # Use unified image entry (cleaner, no duplication)
-        self._archived_entries[base] = self.state.get_image_entry(base).copy()
+        # get_image_entry caches the entry on first use. Drop that copy so the snapshot
+        # holds the current mark, not the one of an earlier delete of the same base.
+        self.state.image_data.pop(base, None)
+        # Deep-copy: the entry has nested dicts (outliers, reproj_errors, …); a shallow
+        # .copy() would share them with live state, so a later mutation would corrupt
+        # this archived snapshot used to restore the image on trash-restore.
+        self._archived_entries[base] = copy.deepcopy(self.state.get_image_entry(base))
 
     def _reinstate_archived_entries(self) -> None:
         """Restore archived entries after images are restored from trash."""

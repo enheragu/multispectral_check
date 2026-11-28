@@ -210,37 +210,6 @@ class ViewerState:
                     outliers["visible"].add(base)
         return outliers
 
-    @calibration_outliers_intrinsic.setter
-    def calibration_outliers_intrinsic(self, value: Dict[str, Set[str]]) -> None:
-        """Set intrinsic outliers by updating calibration dict."""
-        calib = self.cache_data.get("calibration", {})
-        # First clear all outlier flags
-        for data in calib.values():
-            if isinstance(data, dict):
-                if "outlier" not in data:
-                    data["outlier"] = {"lwir": False, "visible": False, "stereo": False}
-                if isinstance(data["outlier"], dict):
-                    data["outlier"]["lwir"] = False
-                    data["outlier"]["visible"] = False
-
-        # Then set new outliers
-        lwir_outliers = value.get("lwir", set())
-        vis_outliers = value.get("visible", set())
-
-        for base in lwir_outliers:
-            if base not in calib:
-                calib[base] = {"auto": False, "outlier": {"lwir": False, "visible": False, "stereo": False}, "results": {}}
-            if "outlier" not in calib[base]:
-                calib[base]["outlier"] = {"lwir": False, "visible": False, "stereo": False}
-            calib[base]["outlier"]["lwir"] = True
-
-        for base in vis_outliers:
-            if base not in calib:
-                calib[base] = {"auto": False, "outlier": {"lwir": False, "visible": False, "stereo": False}, "results": {}}
-            if "outlier" not in calib[base]:
-                calib[base]["outlier"] = {"lwir": False, "visible": False, "stereo": False}
-            calib[base]["outlier"]["visible"] = True
-
     @property
     def calibration_outliers_extrinsic(self) -> Set[str]:
         """Extrinsic (stereo) outliers."""

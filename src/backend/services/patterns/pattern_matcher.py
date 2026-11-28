@@ -32,7 +32,8 @@ class PatternTemplate:
 def _read_grayscale(path: Path) -> Optional[np.ndarray]:
     try:
         img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        log_debug(f"pattern_matcher: failed to read {path}: {exc}", "PATTERN")
         return None
     if img is None or img.size == 0:
         return None

@@ -207,7 +207,7 @@ class DatasetHandler(QObject):
             return self.summary
 
         # Try to rebuild from full cache (authoritative source)
-        full_cache_path = self.dataset_path / ".image_labels.yaml"
+        full_cache_path = self.dataset_path / get_config().dataset_cache_filename
         if full_cache_path.exists():
             log_info("✓ Found .image_labels.yaml - rebuilding from full cache", "HANDLER")
             self.summary = self._rebuild_summary_from_full_cache()
@@ -226,14 +226,17 @@ class DatasetHandler(QObject):
             except Exception as e:
                 log_warning(f"Failed to load summary cache: {e}", "HANDLER")
 
-        # No cache available - return empty
-        log_info("No cache found - returning empty summary", "HANDLER")
-        self.summary = SummaryCache()
+        # No cache yet (dataset never opened): nothing tagged, but the pair count is derived from
+        # the filesystem as in the rebuild above, so the workspace table does not show 0 pairs.
+        log_info("No cache found - summary with filesystem pair count only", "HANDLER")
+        self.summary = SummaryCache(
+            derive_summary_from_entry({"total_pairs": self._count_pairs_from_filesystem()})
+        )
         return self.summary
 
     def _rebuild_summary_from_full_cache(self) -> SummaryCache:
         """Rebuild summary from .image_labels.yaml (authoritative source)."""
-        full_cache_path = self.dataset_path / ".image_labels.yaml"
+        full_cache_path = self.dataset_path / get_config().dataset_cache_filename
         try:
             cache_entry = load_yaml(full_cache_path)
         except Exception as e:

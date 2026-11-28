@@ -10,10 +10,10 @@ from typing import Tuple
 
 
 APP_NAME = "Multispectral Dataset Viewer"
-APP_VERSION = "0.11.0"
+APP_VERSION = "0.11.1"
 APP_DESCRIPTION = "GUI for multispectral dataset review, calibration, and labelling."
 SUPPORT_EMAIL = "e.heredia@umh.es"
-REPO_URL = "https://github.com/enheragu/multiespectral_check"
+REPO_URL = "https://github.com/enheragu/multispectral_check"
 ISSUES_URL = f"{REPO_URL}/issues"
 
 
@@ -45,10 +45,13 @@ class AppConfig:
 
     # Overlay settings
     overlay_cache_limit: int = 24
+    overlay_prefetch_radius: int = 2       # neighbours warmed around the current image
+    overlay_prefetch_delay_ms: int = 75    # debounce before warming neighbours
 
     # Duplicate detection
     signature_threshold: float = 0.001  # Lower = more strict (fewer duplicates), Higher = less strict
     signature_size: int = 64
+    duplicate_window: int = 3  # How many preceding images to compare against for duplicates
 
     # Cache settings
     cache_version: int = 1
@@ -155,6 +158,7 @@ class AppConfig:
     quality_motion_floor: float = 2.0
 
     # Cache files
+    dataset_cache_filename: str = ".image_labels.yaml"  # per-dataset marks, calibration, notes
     summary_cache_filename: str = ".summary_cache.yaml"
     labels_summary_cache_filename: str = ".labels_summary_cache.yaml"
     stereo_alignment_filename: str = ".stereo_alignment.yaml"

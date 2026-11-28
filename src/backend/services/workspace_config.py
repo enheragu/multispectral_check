@@ -225,37 +225,6 @@ class WorkspaceConfigService:
             )
         return None
 
-    def get_calibration_for_dataset(self, dataset_path: Path) -> Optional[CalibrationConfig]:
-        """Get calibration for a dataset, falling back to workspace default.
-
-        Priority:
-        1. Dataset's own calibration files
-        2. Workspace default calibration
-
-        Args:
-            dataset_path: Path to the dataset
-
-        Returns:
-            CalibrationConfig if found, None otherwise
-        """
-        from config import get_config
-        app_config = get_config()
-
-        # Check dataset's own calibration
-        intrinsic = dataset_path / app_config.calibration_intrinsic_filename
-        extrinsic = dataset_path / app_config.calibration_extrinsic_filename
-
-        if intrinsic.exists() or extrinsic.exists():
-            return CalibrationConfig(
-                intrinsic_path=intrinsic if intrinsic.exists() else None,
-                extrinsic_path=extrinsic if extrinsic.exists() else None,
-                source_dataset=dataset_path.name,
-            )
-
-        # Fall back to workspace default
-        return self.get_default_calibration()
-
-
 def get_workspace_config_service() -> WorkspaceConfigService:
     """Get the global workspace config service instance."""
     return WorkspaceConfigService()

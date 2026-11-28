@@ -1,6 +1,6 @@
 """Calibration services: detection, solving, and stereo extrinsics for LWIR/visible pairs.
 
-Exports background workers, mixins, and queue helpers used by the viewer to keep calibration data fresh.
+Exports the background workers and the queue helper that the viewer uses to keep calibration data fresh.
 """
 
 from .calibration_controller import CalibrationController

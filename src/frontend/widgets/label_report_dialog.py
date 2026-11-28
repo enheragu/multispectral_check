@@ -314,7 +314,7 @@ class LabelReportDialog(QDialog):
             total = cls_data.get("total", 0)
 
             display = f"{class_id}: {cls_name}" if class_id != cls_name else cls_name
-            heading = QLabel(f"<b>{display}</b> — {total} annotations")
+            heading = QLabel(f"<b>{display}</b>: {total} annotations")
             heading.setTextFormat(Qt.TextFormat.RichText)
             heading.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             vbox.addWidget(heading)
@@ -471,7 +471,7 @@ class LabelReportDialog(QDialog):
                 cls_rows += _row(attr_name, ", ".join(f"{v}: {c}" for v, c in sorted_vals))
             classes_html += (
                 f'<p style="font-weight:bold; margin:6pt 0 2pt 0;">'
-                f'{display} — {total_cls} annotations</p>'
+                f'{display}: {total_cls} annotations</p>'
                 f'<table class="data" width="100%" cellspacing="0" style="margin-left:12pt;">'
                 f'{cls_rows}</table>'
             )

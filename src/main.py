@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import QApplication, QStyleFactory
 from PyQt6.QtGui import QIcon
-from config import APP_NAME, APP_VERSION
+from config import APP_NAME, APP_VERSION, SUPPORT_EMAIL
 from common.log_utils import log_debug, log_info, log_perf
 
 
@@ -39,15 +39,6 @@ def main() -> int:
     global _START_TIME
     _START_TIME = time.perf_counter()
 
-    # Register shutdown handler
-    def _on_shutdown():
-        if _START_TIME is not None:
-            elapsed = time.perf_counter() - _START_TIME
-            log_info(f"Shutting down after {elapsed:.1f}s uptime", "APP")
-            log_info("===== SESSION END =====", "APP")
-    atexit.register(_on_shutdown)
-
-    log_info("===== STARTUP BEGIN =====", "APP")
     try:
         import subprocess
         _commit = subprocess.check_output(
@@ -57,6 +48,29 @@ def main() -> int:
         ).strip()
     except Exception:
         _commit = ""
+
+    # Crash reporting first: opens the always-on session log (so the bundle ships
+    # a complete log) and installs the excepthook that writes a sendable bundle.
+    try:
+        from common.crash_reporter import init_crash_reporting
+        init_crash_reporting(Path(__file__).resolve().parent.parent, APP_VERSION, _commit)
+    except Exception:
+        pass
+
+    # Register shutdown handler
+    def _on_shutdown():
+        if _START_TIME is not None:
+            elapsed = time.perf_counter() - _START_TIME
+            log_info(f"Shutting down after {elapsed:.1f}s uptime", "APP")
+            log_info(
+                "To report a problem, run ./scripts/make_report.sh: it bundles the "
+                f"logs + system info into reports/ to email to {SUPPORT_EMAIL}.",
+                "APP",
+            )
+            log_info("===== SESSION END =====", "APP")
+    atexit.register(_on_shutdown)
+
+    log_info("===== STARTUP BEGIN =====", "APP")
     _version_line = f"{APP_NAME} v{APP_VERSION}" + (f" ({_commit})" if _commit else "")
     log_info(_version_line, "APP")
     log_info("Initializing Qt application...", "APP")

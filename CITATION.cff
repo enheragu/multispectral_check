@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "Multispectral Dataset Viewer: a GUI for multispectral dataset review, calibration and labeling"
+abstract: >-
+  Desktop application for reviewing, calibrating and labeling multispectral
+  datasets made of synchronized pairs of LWIR and visible images. Large
+  datasets are organized as sets grouped in collections inside a workspace,
+  which shares the calibration and the configuration. The application flags
+  common image problems by automatic sweeps (duplicates, missing pairs,
+  calibration patterns) and manual tagging, detects chessboard patterns and
+  computes the intrinsic and extrinsic calibration with outlier filtering, so
+  that both images can be aligned and labels can be reprojected between them.
+  Labels are drawn by hand or suggested by configurable detection models, with
+  an acceptance workflow and per-class label reports.
+authors:
+  - family-names: Heredia-Aguado
+    given-names: Enrique
+    orcid: "https://orcid.org/0009-0001-7717-1428"
+    affiliation: "University Institute for Engineering Research, Miguel Hernández University"
+  - family-names: Valiente
+    given-names: David
+    orcid: "https://orcid.org/0000-0002-2245-0542"
+    affiliation: "University Institute for Engineering Research, Miguel Hernández University"
+  - family-names: Gil
+    given-names: Arturo
+    orcid: "https://orcid.org/0000-0001-7811-8955"
+    affiliation: "University Institute for Engineering Research, Miguel Hernández University"
+repository-code: "https://github.com/enheragu/multispectral_check"
+license: MIT
+keywords:
+  - multispectral images
+  - thermal images
+  - image labeling
+  - camera calibration
+  - dataset tools
+  - open-source software

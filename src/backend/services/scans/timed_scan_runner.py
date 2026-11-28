@@ -12,6 +12,8 @@ from typing import Callable, Deque, Optional, Set
 
 from PyQt6.QtCore import QObject, QTimer
 
+from common.log_utils import log_warning
+
 
 class TimedScanRunner(QObject):
     def __init__(
@@ -96,6 +98,6 @@ class TimedScanRunner(QObject):
         if self.on_progress:
             try:
                 self.on_progress()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log_warning(f"progress callback failed: {exc}", "SCAN")
 

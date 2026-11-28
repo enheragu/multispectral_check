@@ -13,6 +13,7 @@ FILTER_DELETE_BLURRY = "delete_blurry"
 FILTER_DELETE_MOTION = "delete_motion"
 FILTER_DELETE_SYNC = "delete_sync"
 FILTER_DELETE_MISSING = "delete_missing_pair"
+FILTER_DELETE_PATTERN = "delete_pattern"
 
 FILTER_ACTION_NAMES = {
     FILTER_ALL: "action_filter_all",
@@ -27,6 +28,7 @@ FILTER_ACTION_NAMES = {
     FILTER_DELETE_MOTION: "action_filter_delete_motion",
     FILTER_DELETE_SYNC: "action_filter_delete_sync",
     FILTER_DELETE_MISSING: "action_filter_delete_missing_pair",
+    FILTER_DELETE_PATTERN: "action_filter_delete_pattern",
 }
 
 FILTER_STATUS_TITLES = {
@@ -41,6 +43,7 @@ FILTER_STATUS_TITLES = {
     FILTER_DELETE_MOTION: "Motion blur",
     FILTER_DELETE_SYNC: "Sync mismatch",
     FILTER_DELETE_MISSING: "Missing pair",
+    FILTER_DELETE_PATTERN: "Pattern match",
 }
 
 FILTER_MESSAGE_LABELS = {
@@ -55,4 +58,5 @@ FILTER_MESSAGE_LABELS = {
     FILTER_DELETE_MOTION: "motion-blur candidates",
     FILTER_DELETE_SYNC: "sync-mismatch candidates",
     FILTER_DELETE_MISSING: "missing-pair candidates",
+    FILTER_DELETE_PATTERN: "pattern-match candidates",
 }

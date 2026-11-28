@@ -1,7 +1,6 @@
 """Helpers to inspect workspace datasets and persist per-dataset notes."""
 from __future__ import annotations
 
-import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -9,8 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
-from backend.services.cache_service import (DATASET_CACHE_FILENAME,
-                                            empty_dataset_entry,
+from backend.services.cache_service import (empty_dataset_entry,
                                             load_dataset_cache_file,
                                             save_dataset_cache_file)
 from backend.services.stats_manager import DatasetStats
@@ -19,6 +17,7 @@ from backend.utils.cache import DatasetCache
 from common.dict_helpers import get_dict_path, normalize_int_dict
 from common.log_utils import log_debug, log_perf
 from common.yaml_utils import load_yaml
+from config import get_config
 
 if TYPE_CHECKING:
     from backend.services.thread_pool_manager import ThreadPoolManager
@@ -146,7 +145,7 @@ def collect_dataset_info(dataset_dir: Path, parent: Optional[str] = None) -> Wor
     if not _is_dataset_dir(dataset_dir):
         return None
     start = time.perf_counter()
-    cache_path = dataset_dir / DATASET_CACHE_FILENAME
+    cache_path = dataset_dir / get_config().dataset_cache_filename
     cache_entry: DatasetCache = load_dataset_cache_file(cache_path)
     cache_mtime = cache_path.stat().st_mtime if cache_path.exists() else 0.0
 
@@ -193,7 +192,7 @@ def collect_dataset_info(dataset_dir: Path, parent: Optional[str] = None) -> Wor
 
 
 def save_dataset_note(dataset_dir: Path, note: str) -> None:
-    cache_path = dataset_dir / DATASET_CACHE_FILENAME
+    cache_path = dataset_dir / get_config().dataset_cache_filename
     entry: DatasetCache = load_dataset_cache_file(cache_path)
     if not isinstance(entry, dict):
         entry = empty_dataset_entry()
@@ -202,38 +201,10 @@ def save_dataset_note(dataset_dir: Path, note: str) -> None:
 
 
 def _load_dataset_note(dataset_dir: Path) -> str:
-    cache_path = dataset_dir / DATASET_CACHE_FILENAME
+    cache_path = dataset_dir / get_config().dataset_cache_filename
     entry: DatasetCache = load_dataset_cache_file(cache_path)
     note = entry.get("note") if isinstance(entry, dict) else ""
     return note if isinstance(note, str) else ""
-
-
-def _load_reason_counts(
-    dataset_dir: Path,
-    cache_entry: DatasetCache,
-    cache_valid: bool,
-) -> tuple[Dict[str, int], Dict[str, int], bool]:
-    cache_dirty = False
-    cached_reasons = cache_entry.get("reason_counts") if isinstance(cache_entry, dict) else {}
-    cached_auto = cache_entry.get("auto_counts") if isinstance(cache_entry, dict) else {}
-    normalized_auto = normalize_int_dict(cached_auto)
-    reason_files = _reason_files(dataset_dir)
-    has_reason_files = bool(reason_files)
-    if cache_valid and (isinstance(cached_reasons, dict) or isinstance(cached_auto, dict)):
-        normalized_reasons = normalize_int_dict(cached_reasons)
-        if not normalized_reasons and normalized_auto:
-            normalized_reasons = dict(normalized_auto)
-        if normalized_reasons or not has_reason_files:
-            return normalized_reasons, normalized_auto, False
-
-    reason_counts = _load_delete_reasons(dataset_dir, reason_files)
-    cache_entry["reason_counts"] = reason_counts
-    cache_entry["auto_counts"] = normalized_auto
-    cache_dirty = True
-    normalized_reasons = normalize_int_dict(reason_counts)
-    if not normalized_reasons and normalized_auto:
-        normalized_reasons = dict(normalized_auto)
-    return normalized_reasons, normalized_auto, cache_dirty
 
 
 def _load_total_pairs(dataset_dir: Path, cache_entry: DatasetCache, cache_valid: bool) -> tuple[int, bool]:
@@ -247,53 +218,6 @@ def _load_total_pairs(dataset_dir: Path, cache_entry: DatasetCache, cache_valid:
     return total_pairs, False  # Never dirty (not persisted)
 
 
-def _load_delete_reasons(dataset_dir: Path, reason_files: Optional[List[Path]] = None) -> Tuple[Dict[str, int], Dict[str, int]]:
-    """Load delete reasons separated by source (user vs auto).
-
-    Returns:
-        Tuple of (user_reasons, auto_reasons) dicts with counts per reason
-    """
-    reasons_dir = dataset_dir / "to_delete" / "reasons"
-    if reason_files is None:
-        reason_files = _reason_files(dataset_dir)
-    if not reasons_dir.exists() or not reasons_dir.is_dir() or not reason_files:
-        return {}, {}
-    user_counts: Dict[str, int] = {}
-    auto_counts: Dict[str, int] = {}
-    for yaml_path in reason_files:
-        payload = load_yaml(yaml_path)
-        if payload=={} or payload is None:
-            continue
-        reason_value = payload.get("reason") if isinstance(payload, dict) else None
-        if not isinstance(reason_value, str):
-            reason_value = "unknown"
-        # Read source field (defaults to "user" for old YAMLs without source)
-        source = payload.get("source", "user") if isinstance(payload, dict) else "user"
-        if source == "auto":
-            auto_counts[reason_value] = auto_counts.get(reason_value, 0) + 1
-        else:
-            user_counts[reason_value] = user_counts.get(reason_value, 0) + 1
-    return user_counts, auto_counts
-
-
-def _count_deleted_pairs(dataset_dir: Path) -> int:
-    to_delete_dir = dataset_dir / "to_delete"
-    lwir_dir = to_delete_dir / "lwir"
-    vis_dir = to_delete_dir / "visible"
-    counts = []
-    for folder in (lwir_dir, vis_dir):
-        if not folder.exists() or not folder.is_dir():
-            counts.append(0)
-            continue
-        counts.append(len([p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}]))
-    if not counts:
-        return 0
-    # Use the minimum to approximate paired removals; fall back to the max if one side is empty.
-    if counts[0] == 0 or counts[1] == 0:
-        return max(counts)
-    return min(counts)
-
-
 # Folders that should NOT be treated as datasets even if they have lwir/visible structure
 _EXCLUDED_DATASET_NAMES = frozenset({
     "labels",
@@ -305,6 +229,7 @@ _EXCLUDED_DATASET_NAMES = frozenset({
     "output",
     "outputs",
     "results",
+    "to_delete",
     "trash",
     ".trash",
 })
@@ -346,6 +271,17 @@ def _workspace_signature(workspace_dir: Path) -> float:
 def _dataset_signature(dataset_dir: Path) -> float:
     try:
         mtimes = [dataset_dir.stat().st_mtime]
+        # Watch the cache files too: marks/sweep-flag/calibration changes rewrite
+        # .image_labels.yaml without moving any image, so folder mtimes alone would
+        # not change and the workspace-table cache would serve a stale row. (Mirrors
+        # _quick_signature, which already watches these.)
+        for cache_name in (get_config().dataset_cache_filename, get_config().labels_summary_cache_filename):
+            cache_path = dataset_dir / cache_name
+            if cache_path.exists():
+                try:
+                    mtimes.append(cache_path.stat().st_mtime)
+                except OSError:
+                    pass
         for folder in (
             dataset_dir / "lwir",
             dataset_dir / "visible",
@@ -390,7 +326,7 @@ def invalidate_workspace_cache(workspace_dir: Path) -> None:
 def _quick_signature(dataset_dir: Path) -> float:
     try:
         sigs = [dataset_dir.stat().st_mtime]
-        for cache_name in (DATASET_CACHE_FILENAME, ".labels_summary_cache.yaml"):
+        for cache_name in (get_config().dataset_cache_filename, get_config().labels_summary_cache_filename):
             cache_path = dataset_dir / cache_name
             if cache_path.exists():
                 try:
@@ -507,48 +443,6 @@ def _aggregate_collection(collection_dir: Path, children: List[WorkspaceDatasetI
     )
 
 
-def _info_to_summary(info: WorkspaceDatasetInfo, workspace_dir: Path) -> Dict[str, object]:
-    """Convert WorkspaceDatasetInfo to summary dict for index storage."""
-    return {
-        "name": info.name,
-        "rel": str(info.path.relative_to(workspace_dir)),
-        "note": info.note,
-        "parent": info.parent,
-        "is_collection": info.is_collection,
-        "stats": info.stats.to_dict(),  # Direct dict serialization!
-    }
-
-
-def _summary_to_info(summary: Dict[str, object], workspace_dir: Path, parent_hint: Optional[str]) -> Optional[WorkspaceDatasetInfo]:
-    """Convert summary dict to WorkspaceDatasetInfo."""
-    if not isinstance(summary, dict):
-        return None
-
-    # Basic fields with safe access
-    rel = get_dict_path(summary, "rel", expected_type=str)
-    name = get_dict_path(summary, "name", expected_type=str)
-    if not rel or not name:
-        return None
-
-    path = workspace_dir / rel
-    parent = parent_hint if parent_hint is not None else get_dict_path(summary, "parent", expected_type=str)
-    is_coll = get_dict_path(summary, "is_collection", False, expected_type=bool)
-    note = get_dict_path(summary, "note", "", expected_type=str)
-
-    # Stats from dict - much simpler!
-    stats_data = get_dict_path(summary, "stats", {}, expected_type=dict) or {}
-    stats = DatasetStats(stats_data)
-
-    return WorkspaceDatasetInfo(
-        name=name,
-        path=path,
-        note=note,
-        is_collection=is_coll,
-        parent=parent,
-        stats=stats,
-    )
-
-
 # NOTE: _load_workspace_index and _save_workspace_index removed.
 # We no longer cache workspace index to disk - scanning is fast enough
 # and the disk cache was causing synchronization issues.
@@ -568,12 +462,11 @@ def _load_labels_total(dataset_dir: Path) -> int:
     worker, so it won't block the UI.
     """
     from backend.services.labels.label_summary_derivation import (
-        LABELS_SUMMARY_CACHE_FILENAME,
         derive_labels_summary_from_disk,
         save_labels_summary_cache,
     )
 
-    cache_path = dataset_dir / LABELS_SUMMARY_CACHE_FILENAME
+    cache_path = dataset_dir / get_config().labels_summary_cache_filename
     if cache_path.exists():
         try:
             data = load_yaml(cache_path)

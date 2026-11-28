@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 from PyQt6.QtWidgets import QMessageBox
 
+from common.ui_messages import MSG_LOAD_DATASET_FIRST
+
 if TYPE_CHECKING:  # pragma: no cover
     from frontend.image_viewer import ImageViewer
 
@@ -22,7 +24,7 @@ def require_dataset(viewer: "ImageViewer", title: str = "Action") -> bool:
     """
     # Check for dataset (loader) or collection
     if not viewer.session.loader and not viewer.session.collection:
-        QMessageBox.information(viewer, title, "Load a dataset first.")
+        QMessageBox.information(viewer, title, MSG_LOAD_DATASET_FIRST)
         return False
     return True
 
@@ -38,6 +40,6 @@ def require_images(viewer: "ImageViewer", title: str = "Action") -> bool:
         True if images are available, False otherwise
     """
     if not viewer.session.has_images():
-        QMessageBox.information(viewer, title, "Load a dataset first.")
+        QMessageBox.information(viewer, title, MSG_LOAD_DATASET_FIRST)
         return False
     return True

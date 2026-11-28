@@ -2,8 +2,30 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from datetime import datetime
+
+# Optional session-log file sink. When set (by the app at startup via
+# set_log_file), every line that passes LOG_LEVEL is also written here, ANSI-stripped,
+# regardless of any shell redirection, so a crash bundle can ship the session log.
+# DEBUG lines reach the file only with LOG_LEVEL=DEBUG.
+_LOG_FILE = None
+_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+def set_log_file(path) -> None:
+    """Mirror all subsequent log output to *path* (in addition to stdout)."""
+    global _LOG_FILE
+    try:
+        _LOG_FILE = open(path, "a", encoding="utf-8", buffering=1)  # line-buffered
+    except Exception:
+        _LOG_FILE = None
+
+
+def get_log_file_path():
+    """Path of the active session-log file, or None."""
+    return getattr(_LOG_FILE, "name", None) if _LOG_FILE is not None else None
 
 # Check if tqdm is available
 try:
@@ -43,7 +65,9 @@ DEBUG_TIMING = os.environ.get("DEBUG_TIMING", "").lower() in {"1", "true", "on"}
 
 def get_timestamp() -> str:
     """Get current timestamp in [HH:MM:SS.mmm] format."""
-    return datetime.now().strftime("[%H:%M:%S.%f]")[:-3]
+    # Keep the closing bracket OUTSIDE the format: putting it inside and slicing
+    # [:-3] to trim microseconds also ate the ']', so every log line was malformed.
+    return datetime.now().strftime("[%H:%M:%S.%f")[:-3] + "]"
 
 
 def _format_message(message: str, prefix: str = "", level: str = "", color: str = "") -> str:
@@ -72,8 +96,14 @@ def _write(message: str, file=None) -> None:
     else:
         print(message, file=file, flush=True)
 
+    if _LOG_FILE is not None:
+        try:
+            _LOG_FILE.write(_ANSI_RE.sub("", message) + "\n")
+        except Exception:
+            pass
+
 def log_perf(message: str, prefix: str = "PERF") -> None:
-    if not os.environ.get("PERF_LOG", "").lower() not in {"", "0", "false", "off"}:
+    if os.environ.get("PERF_LOG", "").lower() in {"", "0", "false", "off"}:
         return
     log_debug(message, prefix)
 

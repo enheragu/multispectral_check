@@ -1,26 +1,26 @@
 <p align="center">
   <img
     src="./src/frontend/resources/media/banner.png"
-    alt="Multiespectral Check GUI"
+    alt="Multispectral Dataset Viewer"
     width="70%"
   />
 </p>
 
 GUI for multispectral dataset review, calibration, and labeling for detection tasks.
 
-¿Are there any other labelling softwares? Yes. A lot. But I needed a multiespectral labelling software. In this case two images can be handled at the same time, and once the calibration is computed (intrinsinc and extrinsic), both images can be aligned and labels can be reprojected between them.
+Many labeling tools already exist, but I needed one for multispectral data. This one works with two images at the same time. Once the intrinsic and extrinsic calibration is computed, it aligns both images and projects the labels from one to the other.
 
 <p align="center">
   <img
     src="./docs/media/gui_general_view.png"
-    alt="Image of the GUI with calibration images loaded, in both images the calibration pattern is detected, the corners are highligted and the result of the calibration reprojection error displayed in the overlay."
+    alt="Image of the GUI with calibration images loaded. The calibration pattern is detected in both images, the corners are highlighted, and the overlay shows the reprojection error of the calibration."
     title="General view of the GUI with calibration results."
     width="45%"
   />
   <img
     src="./docs/media/gui_general_view_labelling.png"
-    alt="Image of the GUI with labelling mode, a set of labels are displayed in both images."
-    title="General view of the GUI with labelling results."
+    alt="Image of the GUI in labeling mode, with a set of labels displayed in both images."
+    title="General view of the GUI with labeling results."
     width="45%"
   />
 </p>
@@ -29,17 +29,17 @@ GUI for multispectral dataset review, calibration, and labeling for detection ta
 ## ⚙️ Requirements
 
 - **OS**: Linux (tested on Ubuntu 24.04 and 20.04)
-- **Python**: >= 3.12
-- Main dependencies: PyQt6, OpenCV, NumPy (see `requirements.txt` for full list)
+- **Python**: 3.12 (the tested version, see `.python-version`)
+- Main dependencies: PyQt6, OpenCV, and NumPy. `requirements.txt` lists the supported version ranges (OpenCV 4.x and 5.x are both supported), and `requirements.lock` lists the exact tested versions.
 
 ## 🚀 Installation
 
-It is recommended to work in a virtual environment so that dependencies match. [UV](https://docs.astral.sh/uv/) is a nice match for that and allows easy management of different Python versions along with their dependencies.
+Work in a virtual environment so that the dependencies match. [UV](https://docs.astral.sh/uv/) works well for this, as it manages several Python versions and their dependencies.
 
 ```sh
 # Clone the repository
-git clone https://github.com/enheragu/multiespectral_check.git
-cd multiespectral_check
+git clone https://github.com/enheragu/multispectral_check.git
+cd multispectral_check
 
 # Install UV package manager
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -50,31 +50,35 @@ uv venv --python 3.12 .venv
 source .venv/bin/activate
 python --version  # Should show 3.12.x
 
-# Install dependencies
-uv pip install -r requirements.txt
+# Install the exact tested dependency versions
+uv pip install -r requirements.lock
 ```
+
+Alternatively, once UV is installed, `./scripts/install.sh` does the rest. It creates the virtual environment with the tested Python and the dependencies from `requirements.lock`, and registers the app in the system launcher (add `--no-desktop` to skip the launcher entry). `./scripts/install.sh --latest` installs the newest versions that `requirements.txt` allows instead. After testing an upgrade, run `scripts/update_lock.sh` to regenerate the lock.
 
 ## ▶️ Usage
 
-The main entry point is `src/main.py`. Although it can be executed directly, it is recommended to use `scripts/run_debug.sh`, which enables extra logging stored into a file along with coverage tools. This way any error or crash can be better debugged.
+The main entry point is `src/main.py`. It can run directly, but the recommended way to start the app is `scripts/run_debug.sh`. This script writes extra logs to a file and enables the coverage tools, which makes errors and crashes easier to debug.
 
-From the root directory of the repository:
+Run it from the root directory of the repository:
 ```sh
-source scripts/run_debug.sh
+./scripts/run_debug.sh
 ```
 
 ### First steps with the GUI
 
-1. **Set a workspace**: Open a folder containing your datasets/collections. The workspace panel shows dataset statistics at a glance.
-2. **Open a dataset**: Double-click a dataset in the workspace table or use Dataset > Load dataset.
-3. **Browse images**: Use ← / → arrows or Space to navigate LWIR/Visible pairs.
-4. **Filter & clean**: Run sweep tools (Dataset > Detect delete candidates) to flag duplicates, missing pairs, or blurry images. Review and tag manually via right-click or keyboard shortcuts. ⚠ Blur/motion sweep is still experimental.
-5. **Calibrate**: If you have calibration images (with chessboard), use the Calibration menu to detect corners, compute intrinsic/extrinsic matrices, and check the calibration report. Different view settings (undistort, stereo alignment) become available after calibration.
-6. **Label**: Configure a detection model and labels YAML (Labelling menu), then run automatic labelling on individual images or the full dataset. Manual labelling mode (Ctrl+L) lets you draw and edit bounding boxes directly.
+[GETTING_STARTED.md](docs/GETTING_STARTED.md) walks through each task step by step, with screenshots of the interface. In short:
+
+1. **Set a workspace**: click **Open workspace…** on the start screen (or use *Workspace › Open workspace…*) and choose the folder that contains your datasets and collections. The *Workspace view* tab shows the statistics of each dataset.
+2. **Open a dataset**: select it in the workspace table and click **Open selected**; the app switches to the *Dataset / Collection view* tab. *Dataset › Load recent* reopens a recent one.
+3. **Browse images**: use ← / → or Space to move between LWIR/visible pairs.
+4. **Filter and clean**: the sweeps in *Workspace › Detect delete candidates* (or *Dataset › Detect delete candidates* for the open dataset) flag duplicates, blurry images, and test patterns. Missing pairs are flagged automatically when a dataset loads. Tag images by hand with right-click or the keyboard shortcuts. ⚠ The blur/motion sweep is still experimental.
+5. **Calibrate**: with chessboard images, the Calibration menu detects the corners, computes the intrinsic and extrinsic matrices, and shows the calibration report. After calibration, the undistorted and stereo-aligned views become available.
+6. **Label**: configure a detection model and a labels YAML file in the Labelling menu, then run automatic labeling on one image or on the whole dataset. *Manual labelling mode* (Ctrl+L) lets you draw and edit bounding boxes directly.
 
 ## 📁 Dataset expected structure
 
-Once the GUI is started, a Workspace can be loaded. A workspace is a folder that contains one or more collections of sets. Each collection can contain one or more sets, and each set contains the actual images and metadata. The expected structure is as follows:
+Once the GUI starts, load a workspace. A workspace is a folder that contains one or more collections of datasets. Each collection can contain one or more datasets, and each dataset contains the images and their metadata. The expected structure is as follows:
 
 ```text
 workspace/
@@ -89,32 +93,48 @@ workspace/
 └── standalone_set/       # Treated as single-set collection
 ```
 
-Note that collections are optional and can be used to group specific sets (all calibration sets, all daylight sets, etc). If a set is not inside a collection, it will be treated as a single-set collection.
+Collections are optional. Use them to group related datasets, such as all calibration datasets or all daylight datasets. A dataset outside any collection is treated as a single-dataset collection.
+
+Some folder names are reserved for the data that the app writes, so the workspace scan does not treat them as datasets. The scan skips `labels`, `corners`, `calibration`, `calibration_corners`, `annotations`, `masks`, `output`, `outputs`, and `results` with a warning banner, and skips `to_delete`, `trash`, and `.git` silently.
 
 ## ✨ Core features
 
-- ✅ Review multispectral datasets (two synchronized images).
-- ✅ Handle big datasets split as multiple sets grouped as collections inside a workspace. Share calibration and useful configuration within the workspace.
-- ✅ Filter common image problems by automatic search (duplicates, missing pairs, calibration patterns) and manual tagging (problems in synchronization, blurry images, etc). ⚠ Blur/motion detection is still experimental.
-- ✅ Tag calibration image pairs (those with chessboard pattern) either manually or through calibration search sweep. Chessboard detection with subpixel corner adjustment (not always better, check thoroughly).
-- ✅ Generate intrinsic and extrinsic calibration, with option to filter outliers (auto-detected or manually selected) to refine calibration.
-- ✅ Different options to check image rectification to match images field of view through calibration.
-- ✅ Manual labelling with bounding box drawing (crosshair guides), class selection (autocomplete), and per-label editing/deletion. Check `config/labels_multiespectral_dataset.yaml` for an example of label configuration.
-- ✅  Automatic label suggestion using configurable detection models. Run on individual images or batch across the full dataset (based on [GroundingDino](https://github.com/IDEA-Research/Grounding-DINO-1.5-API), [Ultralitics-YOLO](https://github.com/ultralytics/ultralytics) and with template to integrate other detectors). Includes acceptance workflow (auto/reviewed/manual), ensemble mode (GDINO + YOLO with IoU fusion).
-- ✅ Label report with per-class statistics, channel/source breakdown, attribute distributions, and YOLO-style charts (class histogram, bbox overlay, centre heatmap, size distribution heatmap). Available at dataset and workspace level with per-class filtering.
-- ⏳ [TBD] Dataset export with matching images and specific label format (YOLO, PascalVOC, etc).
-- ⏳ [TBD] Coverage and log for debug tracking and code quality control.
+- ✅ Review multispectral datasets of two synchronized images.
+- ✅ Handle large amounts of data split into many datasets, grouped in collections inside a workspace. The calibration and other useful settings are shared across the workspace.
+- ✅ Filter out common image problems with automatic sweeps (duplicates, missing pairs, and calibration patterns) and with manual tags (such as synchronization problems or blurry images). ⚠ Blur/motion detection is still experimental.
+- ✅ Tag the calibration image pairs (those with a chessboard pattern) by hand or with the calibration search sweep. The chessboard detector returns subpixel-accurate corners.
+- ✅ Compute the intrinsic and extrinsic calibration, and refine it by excluding outliers (detected automatically or selected by hand).
+- ✅ Several views to check the rectification that matches the field of view of both images through the calibration.
+- ✅ Manual labeling with bounding box drawing (crosshair guides), class selection (autocomplete), and editing or deletion of each label. `config/labels_multispectral_dataset.yaml` is an example of label configuration.
+- ✅ Automatic label suggestions from configurable detection models, on one image or on the whole dataset. The models are based on [Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-base) and [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), and a template helps integrate other detectors. The suggestions go through an acceptance workflow (auto, reviewed, and manual labels), and an ensemble mode combines GDINO and YOLO with IoU fusion.
+- ✅ Label report with per-class statistics, channel and source breakdown, attribute distributions, and YOLO-style charts (class histogram, bbox overlay, center heatmap, and size distribution heatmap). It is available for a dataset and for the whole workspace, with a filter per class.
+- ✅ Dataset export (*File › Export…*) of undistorted and aligned images, with their labels in the project's own YAML format.
+- ✅ Session log, problem reports (*Help › Report a problem…*), and coverage tracking for debugging.
+- ⏳ [TBD] Label export in other formats, such as YOLO or Pascal VOC.
 
 
 ## 📚 Extra documentation
 
-- [GUI_FUNCTIONALITIES.md](docs/GUI_FUNCTIONALITIES.md) — Detailed information about the functionalities included in the GUI.
-- [CALIBRATION.md](docs/CALIBRATION.md) — Chessboard calibration pipeline: corner detection and the intrinsic/extrinsic solve.
-- [DESIGN_PHILOSOPHY.md](docs/DESIGN_PHILOSOPHY.md) — Design and coding philosophy followed (at least tried to) in this project.
-- [CHANGELOG.md](CHANGELOG.md) — Semantic history of the project and the current version baseline used by the About dialog.
+- [GETTING_STARTED.md](docs/GETTING_STARTED.md): step-by-step guide to the main tasks, with screenshots of the interface.
+- [GUI_FUNCTIONALITIES.md](docs/GUI_FUNCTIONALITIES.md): reference of every panel, menu, and shortcut of the GUI.
+- [CALIBRATION.md](docs/CALIBRATION.md): chessboard calibration pipeline, from corner detection to the intrinsic and extrinsic solve.
+- [DESIGN_PHILOSOPHY.md](docs/DESIGN_PHILOSOPHY.md): design and coding principles of the project.
+- [CHANGELOG.md](CHANGELOG.md): history of changes by version.
+
+## 📝 How to cite
+
+If you use this software, please cite it. The citation metadata are in [`CITATION.cff`](CITATION.cff), and
+GitHub's *Cite this repository* button exports them as APA or BibTeX.
+
+## ⚖️ License
+
+The code in this repository is released under the [MIT License](LICENSE). Its dependencies keep their own
+licenses. In particular, Riverbank Computing distributes PyQt6 under the GNU GPL v3 or a commercial
+license. The installation steps above install it as a separate package, so a distribution that bundles it,
+such as a packaged executable, is subject to the GPL.
 
 ## 🐛 Bug reports & Contact
 
-If you find a bug or have a feature request, please [open an issue](https://github.com/enheragu/multiespectral_check/issues) on GitHub or contact the maintainer via [email](mailto:e.heredia@umh.es).
+If you find a bug or have a feature request, please [open an issue](https://github.com/enheragu/multispectral_check/issues) on GitHub or contact the maintainer by [email](mailto:e.heredia@umh.es).
 
-For general questions, feel free to reach out via the repository's issue tracker.
+General questions are also welcome in the issue tracker of the repository.

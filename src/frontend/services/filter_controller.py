@@ -23,6 +23,7 @@ from backend.services.filter_modes import (
     FILTER_DELETE_MANUAL,
     FILTER_DELETE_MISSING,
     FILTER_DELETE_MOTION,
+    FILTER_DELETE_PATTERN,
     FILTER_DELETE_SYNC,
     FILTER_STATUS_TITLES,
 )
@@ -31,8 +32,10 @@ from common.reasons import (
     REASON_DUPLICATE,
     REASON_MISSING_PAIR,
     REASON_MOTION,
+    REASON_PATTERN,
     REASON_SYNC,
     REASON_USER,
+    reason_matches,
 )
 
 if TYPE_CHECKING:
@@ -210,23 +213,23 @@ class FilterController(QObject):
             return bool(detected == 2)
         elif mode == FILTER_DELETE:
             return base in self.state.cache_data["marks"]
+        # marks[base] is the unified {reason, auto} dict; compare on the reason
+        # (get_mark_reason extracts it) — comparing the dict to a reason string was
+        # always False, so every per-reason delete filter showed nothing.
         elif mode == FILTER_DELETE_MANUAL:
-            reason = self.state.cache_data["marks"].get(base)
-            return bool(reason == REASON_USER)
+            return self.state.get_mark_reason(base) == REASON_USER
         elif mode == FILTER_DELETE_BLURRY:
-            reason = self.state.cache_data["marks"].get(base)
-            return bool(reason == REASON_BLURRY)
+            return self.state.get_mark_reason(base) == REASON_BLURRY
         elif mode == FILTER_DELETE_MOTION:
-            reason = self.state.cache_data["marks"].get(base)
-            return bool(reason == REASON_MOTION)
+            return self.state.get_mark_reason(base) == REASON_MOTION
         elif mode == FILTER_DELETE_SYNC:
-            reason = self.state.cache_data["marks"].get(base)
-            return bool(reason == REASON_SYNC)
+            return self.state.get_mark_reason(base) == REASON_SYNC
         elif mode == FILTER_DELETE_DUP:
-            reason = self.state.cache_data["marks"].get(base)
-            return bool(reason == REASON_DUPLICATE)
+            return self.state.get_mark_reason(base) == REASON_DUPLICATE
         elif mode == FILTER_DELETE_MISSING:
-            reason = self.state.cache_data["marks"].get(base)
-            return bool(reason == REASON_MISSING_PAIR)
+            return self.state.get_mark_reason(base) == REASON_MISSING_PAIR
+        elif mode == FILTER_DELETE_PATTERN:
+            # The pattern sweep stores "pattern:<name>"; the P key stores "pattern".
+            return reason_matches(self.state.get_mark_reason(base), REASON_PATTERN)
         else:
             return True

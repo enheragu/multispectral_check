@@ -76,6 +76,9 @@ class StatsPanel(QWidget):
             self.label_extrinsic_errors,
         ):
             label.setStyleSheet("background: transparent;")
+            # Wrap instead of forcing the window wider: with collections, the per-image
+            # error lines name child/base pairs and get long.
+            label.setWordWrap(True)
             label.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse
                 | Qt.TextInteractionFlag.TextSelectableByKeyboard
@@ -232,6 +235,11 @@ class StatsPanel(QWidget):
             "visible": vis_mat.get("reprojection_error") if isinstance(vis_mat, dict) else None,
             "stereo": extrinsic.get("reprojection_error") if isinstance(extrinsic, dict) else None,
         }
+        # Results the solve flagged as unreliable are shown in red (see outlier_rejection.unreliable_reason).
+        self._unreliable_rms = {
+            key for key, source in (("lwir", lwir_mat), ("visible", vis_mat), ("stereo", extrinsic))
+            if isinstance(source, dict) and source.get("reliable") is False
+        }
         if is_debug_enabled("stats"):
             log_debug(
                 f"stats:rms lwir={calibration_rms['lwir']} vis={calibration_rms['visible']} stereo={calibration_rms['stereo']}",
@@ -263,7 +271,12 @@ class StatsPanel(QWidget):
         parts = []
         for key, label in [("lwir", "LWIR"), ("visible", "Visible"), ("stereo", "Stereo")]:
             val = rms.get(key)
-            if val is not None:
+            if val is not None and key in getattr(self, "_unreliable_rms", set()):
+                parts.append(
+                    f'{label} <span style="color: {style.TEXT_ERROR}; font-weight: 600;">'
+                    f"{val:.3f} px (unreliable)</span>"
+                )
+            elif val is not None:
                 parts.append(f"{label} {val:.3f} px")
             else:
                 parts.append(f"{label} –")
@@ -297,5 +310,5 @@ class StatsPanel(QWidget):
             return
         worst_base, worst_err = max(numeric_errors.items(), key=lambda item: item[1])
         self.label_extrinsic_errors.setText(
-            f"<b>Stereo max:</b> dT {worst_err:.2f} (squares) at {worst_base}"
+            f"<b>Stereo max:</b> {worst_err:.2f} px ({worst_base})"
         )

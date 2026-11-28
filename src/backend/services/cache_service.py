@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 from backend.utils.cache import (CacheData, DatasetCache,
                                  deserialize_dataset_entry,
                                  ensure_dataset_entry, load_cache, save_cache,
-                                 serialize_dataset_entry, touch_dataset,
+                                 overrides_to_yaml, serialize_dataset_entry, touch_dataset,
                                  trim_cache)
 from common.log_utils import log_debug, log_info, log_perf, log_warning
 from common.yaml_utils import load_yaml, save_yaml
@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
 
 # Image labels cache (marks in unified format, reason_counts, overrides, archived)
-DATASET_CACHE_FILENAME = ".image_labels.yaml"  # Hidden file
 
 
 def _is_collection(dataset_path: Path) -> bool:
@@ -57,7 +56,6 @@ class CacheService:
         self._dataset_cache_path: Optional[Path] = None
         self._dataset_entry: DatasetCache = empty_dataset_entry()
         self._workspace_root: Optional[Path] = None  # Workspace root to exclude from recent
-        self.active_cache: Dict[str, Any] = {}  # In-memory snapshot of current dataset state
         if "dataset_kinds" not in self._cache or not isinstance(self._cache.get("dataset_kinds"), dict):
             self._cache["dataset_kinds"] = {}
 
@@ -74,7 +72,7 @@ class CacheService:
             # Don't record workspace root in recent history
             if self._workspace_root and dataset_path and dataset_path == self._workspace_root:
                 log_debug(f"Skipping workspace root {dataset_path.name} from recent history", "CACHE")
-                self._dataset_cache_path = Path(self._dataset_path) / DATASET_CACHE_FILENAME
+                self._dataset_cache_path = Path(self._dataset_path) / get_config().dataset_cache_filename
                 self._dataset_entry = load_dataset_cache_file(self._dataset_cache_path)
                 return
 
@@ -102,7 +100,7 @@ class CacheService:
             ensure_dataset_entry(self._cache, path_to_record)
             touch_dataset(self._cache, path_to_record)
             trim_cache(self._cache)
-            self._dataset_cache_path = Path(self._dataset_path) / DATASET_CACHE_FILENAME
+            self._dataset_cache_path = Path(self._dataset_path) / get_config().dataset_cache_filename
             self._dataset_entry = load_dataset_cache_file(self._dataset_cache_path)
 
             # If image_labels.yaml doesn't exist but .summary_cache.yaml does, load sweep_flags from summary cache
@@ -128,6 +126,17 @@ class CacheService:
             self._dataset_cache_path = None
             self._dataset_entry = empty_dataset_entry()
 
+    def set_dataset_note(self, dataset_path: Path, note: str) -> None:
+        """Keep the active entry's note in step with a note saved to the dataset cache file.
+
+        snapshot_state writes the active entry back, so without this the next save would
+        restore the note that was loaded with the dataset.
+        """
+        if not self._dataset_path or not isinstance(self._dataset_entry, dict):
+            return
+        if Path(self._dataset_path).resolve() == Path(dataset_path).resolve():
+            self._dataset_entry["note"] = note
+
     def last_dataset(self) -> Optional[str]:
         value = self._cache.get("last_dataset")
         return value if isinstance(value, str) else None
@@ -149,11 +158,14 @@ class CacheService:
         return value if isinstance(value, str) else "unknown"
 
     def set_dataset_kind(self, dataset_path: Path, kind: str) -> None:
-        """Set dataset kind ('dataset' or 'collection')."""
+        """Set dataset kind ('dataset' or 'collection') in memory WITHOUT persisting.
+
+        Differs from record_dataset_kind (which calls save()); used by tests that
+        must seed the kind without writing the global cache to disk.
+        """
         if "dataset_kinds" not in self._cache:
             self._cache["dataset_kinds"] = {}
         self._cache["dataset_kinds"][str(dataset_path)] = kind
-
 
     def _ensure_preferences(self) -> Dict[str, Any]:
         prefs = self._cache.get("preferences")
@@ -188,7 +200,7 @@ class CacheService:
         datasets = self._cache.get("datasets")
         if isinstance(datasets, dict):
             datasets.pop(path_str, None)
-        cache_file = dataset_path / DATASET_CACHE_FILENAME
+        cache_file = dataset_path / get_config().dataset_cache_filename
         try:
             cache_file.unlink()
         except OSError:
@@ -237,24 +249,6 @@ class CacheService:
         total_pairs: int,
     ) -> None:
         """Snapshot state to cache. Uses ViewerState.cache_data as single source of truth."""
-        cd = state.cache_data
-
-        # Build active_cache for runtime access (marks now in unified format)
-        self.active_cache = {
-            "marks": cd["marks"],
-            "reason_counts": cd["reason_counts"],
-            "calibration_marked": list(state.calibration_marked),
-            "calibration_results": state.calibration_results,
-            "calibration_corners": state.calibration_corners,
-            "reproj_errors": cd["reproj_errors"],
-            "extrinsic_errors": cd["extrinsic_errors"],
-            "overrides": list(cd["overrides"]),
-            "archived": archived_entries,
-            "signatures": self.active_cache.get("signatures", {}),
-            "total_pairs": total_pairs,
-            "sweep_flags": cd.get("sweep_flags", {}),
-        }
-
         if not self._dataset_path:
             return
 
@@ -315,7 +309,8 @@ class CacheService:
         # regenerated from the dedicated .calibration_errors_cached.yaml on load (single source).
 
         # Other fields
-        entry["overrides"] = sorted(cd["overrides"])
+        # The global cache is saved as is (no serialize step), so convert here with the cache.py helper.
+        entry["overrides"] = overrides_to_yaml(cd["overrides"])
         entry["archived"] = serialize_archived_entries(archived_entries)
         entry["total_pairs"] = int(total_pairs)
 
@@ -365,11 +360,6 @@ class CacheService:
 # Simple dicts (marks, reason_counts, etc) should be used directly with type validation
 
 
-def _serialize_bytes_to_hex(data: Optional[bytes]) -> Optional[str]:
-    """Helper: Serialize bytes to hex string (only complex type serialization needed)."""
-    return data.hex() if data is not None else None
-
-
 def _deserialize_hex_to_bytes(data: Any) -> Optional[bytes]:
     """Helper: Deserialize hex string to bytes."""
     if isinstance(data, str):
@@ -378,17 +368,6 @@ def _deserialize_hex_to_bytes(data: Any) -> Optional[bytes]:
         except ValueError:
             return None
     return None
-
-
-def serialize_signatures(signatures: Dict[str, Dict[str, Optional[bytes]]]) -> Dict[str, Dict[str, Optional[str]]]:
-    """✅ NECESSARY: Handles bytes type (bytes -> hex)."""
-    payload: Dict[str, Dict[str, Optional[str]]] = {}
-    for base, bucket in signatures.items():
-        payload[base] = {
-            type_dir: _serialize_bytes_to_hex(signature)
-            for type_dir, signature in bucket.items()
-        }
-    return payload
 
 
 def deserialize_signatures(raw: Any) -> Dict[str, Dict[str, Optional[bytes]]]:
@@ -596,52 +575,6 @@ def _deserialize_corners_bucket(raw: Any) -> Dict[str, Optional[List[List[float]
     return bucket
 
 
-def serialize_matrices(matrices: Dict[str, Optional[Dict[str, Any]]]) -> Dict[str, Any]:
-    """✅ NECESSARY: Handles numpy array serialization for camera matrices."""
-    payload: Dict[str, Any] = {}
-    for key, data in matrices.items():
-        if data:
-            entry: Dict[str, Any] = {
-                "camera_matrix": data.get("camera_matrix"),
-                "distortion": data.get("distortion"),
-            }
-            if data.get("image_size"):
-                entry["image_size"] = data.get("image_size")
-            if data.get("samples") is not None:
-                entry["samples"] = data.get("samples")
-            if data.get("reprojection_error") is not None:
-                entry["reprojection_error"] = data.get("reprojection_error")
-            payload[key] = entry
-    return payload
-
-
-def deserialize_matrices(raw: Any) -> Dict[str, Optional[Dict[str, Any]]]:
-    """✅ NECESSARY: Handles numpy array deserialization for camera matrices."""
-    matrices: Dict[str, Optional[Dict[str, Any]]] = {"lwir": None, "visible": None}
-    if not isinstance(raw, dict):
-        return matrices
-    for key in matrices.keys():
-        entry = raw.get(key)
-        if not isinstance(entry, dict):
-            continue
-        camera = entry.get("camera_matrix")
-        distortion = entry.get("distortion")
-        if is_matrix3x3(camera) and is_distortion_vector(distortion):
-            matrix_data: Dict[str, Any] = {
-                "camera_matrix": camera,
-                "distortion": distortion,
-            }
-            if entry.get("image_size"):
-                matrix_data["image_size"] = entry.get("image_size")
-            if entry.get("samples") is not None:
-                matrix_data["samples"] = entry.get("samples")
-            if entry.get("reprojection_error") is not None:
-                matrix_data["reprojection_error"] = entry.get("reprojection_error")
-            matrices[key] = matrix_data
-    return matrices
-
-
-
 def is_matrix3x3(value: Any) -> bool:
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         return False
@@ -666,13 +599,13 @@ def is_vector3(value: Any) -> bool:
 
 
 def empty_dataset_entry() -> DatasetCache:
+    # Schema must match _normalize_dataset_entry (backend/utils/cache.py). The
+    # 'signatures'/'matrices'/'extrinsic' keys were never read, persisted, or
+    # produced by normalize — dropped to keep the empty and loaded shapes equal.
     return {
         "marks": {},  # Unified format: {base: {reason: str, auto: bool}}
         "reason_counts": {},
-        "signatures": {},
         "calibration": {},
-        "matrices": {},
-        "extrinsic": {},
         "extrinsic_errors": {},
         "overrides": [],
         "note": "",
@@ -711,7 +644,6 @@ def save_dataset_cache_file(cache_path: Path, entry: DatasetCache) -> None:
 __all__ = [
     "CachePersistPayload",
     "CacheService",
-    "serialize_signatures",
     "deserialize_signatures",
     "serialize_calibration",
     "deserialize_calibration",

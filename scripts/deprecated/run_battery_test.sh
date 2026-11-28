@@ -20,7 +20,7 @@ else
 fi
 
 echo "======================================================"
-echo "Running multiespectral_check test battery"
+echo "Running multispectral_check test battery"
 echo "======================================================"
 echo "Test log: $TEST_LOG"
 echo "Project: $PROJECT_DIR"

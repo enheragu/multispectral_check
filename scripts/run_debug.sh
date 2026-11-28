@@ -24,7 +24,7 @@ fi
 
 # Mostrar información
 echo "======================================================"
-echo "Launching multiespectral_check with debug logging + coverage"
+echo "Launching multispectral_check with debug logging + coverage"
 echo "======================================================"
 echo "Log file: $LOG_FILE"
 echo "Latest log symlink: $LATEST_LOG"
@@ -47,14 +47,12 @@ DEBUG_MARKS=1 \
 DEBUG_TIMING=1 \
 DEBUG_STATS=1 \
 DEBUG_PATTERN=1 \
+COVERAGE_FILE="$COVERAGE_DIR/.coverage" \
 python3 -m coverage run -a main.py 2>&1 | tee "$LOG_FILE")
 
-# Coverage guarda automáticamente al salir
-# Mover coverage al directorio de datos si existe
-if [ -f ".coverage" ]; then
-    mv .coverage "$COVERAGE_DIR/.coverage"
-    echo "✓ Coverage data saved to $COVERAGE_DIR/.coverage"
-fi
+# Coverage writes straight to $COVERAGE_DIR/.coverage (COVERAGE_FILE above), so the data does
+# not depend on the folder the app runs from.
+echo "✓ Coverage data saved to $COVERAGE_DIR/.coverage"
 
 # Crear symlink al último log
 ln -sf "$LOG_FILE" "$LATEST_LOG"

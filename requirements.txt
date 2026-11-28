@@ -1,19 +1,31 @@
+# Supported dependency ranges.
+#
+# Each lower bound is a version the app has been run and tested with. Each upper bound is the next
+# major release, which has not been validated (a major release can change APIs: e.g. OpenCV 5
+# changed the chessboard corner array layout). Widen a range only after testing the new version
+# (at least `scripts/run_tests.sh`, plus a chessboard auto-search and a calibration solve).
+#
+# For a reproducible install use the exact versions in requirements.lock (what scripts/install.sh
+# does). Regenerate the lock with scripts/update_lock.sh after changing this file.
+
 # ── GUI ──────────────────────────────────────────────
-PyQt6
+PyQt6>=6.9,<7
 
 # ── Core ─────────────────────────────────────────────
-PyYAML
-opencv-python
-numpy
-tqdm
-tabulate
-Pillow
+PyYAML>=6.0,<7
+# 4.x and 5.x are both supported (tested 4.13 and 5.1). Keep opencv-python only: installing
+# opencv-contrib-python or opencv-python-headless in the same venv clashes on the cv2 module.
+opencv-python>=4.13,<6
+numpy>=2.2,<3
+tqdm>=4.67,<5
+tabulate>=0.9,<1
+Pillow>=12,<14
 
 # ── Detection models (optional – only needed for auto-labelling) ─
-torch
-torchvision
-transformers
-ultralytics
+torch>=2.10,<3
+torchvision>=0.25,<1
+transformers>=5.3,<6
+ultralytics>=8.4,<9
 
 # ── Type stubs ───────────────────────────────────────
 types-PyYAML
@@ -21,9 +33,9 @@ types-tqdm
 types-tabulate
 
 # ── Dev / testing ────────────────────────────────────
-pytest
-pytest-cov
-coverage
+pytest>=9,<10
+pytest-cov>=7,<8
+coverage>=7.13,<8
 pipx
 pycln
 vulture

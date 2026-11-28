@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 
-from frontend.utils.ui_messages import DELETE_BUTTON_TEXT, RESTORE_ACTION_TEXT
+from common.ui_messages import DELETE_BUTTON_TEXT, RESTORE_ACTION_TEXT
 
 
 class UiStateHelper:
@@ -43,7 +43,7 @@ class UiStateHelper:
         self.ui.action_restore_images.setEnabled(self.session.loader is not None)
 
     def update_stats_panel(self) -> None:
-        if not hasattr(self, "stats_panel") or self.stats_panel is None:
+        if self.stats_panel is None:
             return
         # Delegate to stats_panel.update_stats() - single source of truth
         self.stats_panel.update_stats(self.session, self.state)

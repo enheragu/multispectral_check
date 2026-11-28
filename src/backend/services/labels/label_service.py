@@ -1,4 +1,4 @@
-"""Label Service - Orchestrates label operations for multiespectral datasets.
+"""Label Service - Orchestrates label operations for multispectral datasets.
 
 This is the main entry point for labelling functionality, coordinating:
 - LabelStorage: Persistence layer
@@ -14,13 +14,10 @@ Follows DESIGN_PHILOSOPHY.md:
 
 Usage:
     service = LabelService(dataset_path)
-    service.load_config("config/labels_multiespectral_dataset.yaml")
+    service.load_config("config/labels_multispectral_dataset.yaml")
 
     # Auto-detect on visible channel
     annotations = service.auto_detect("image_001", "visible", image)
-
-    # Project to LWIR
-    lwir_annotations = service.project_to_channel("image_001", "visible", "lwir")
 
     # User reviews
     service.mark_reviewed("image_001", "visible", annotation_indices=[0, 1])
@@ -31,11 +28,12 @@ Usage:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from common.log_utils import log_debug, log_info, log_warning
+from config import get_config
 
 from .label_types import (
     Annotation,
@@ -51,13 +49,6 @@ from .detection import (
     detections_to_annotations,
     get_default_coco_mapper,
 )
-from .bbox_transform import (
-    project_annotations_to_other_channel,
-    project_bbox_to_other_channel,
-)
-
-if TYPE_CHECKING:
-    from backend.services.calibration.calibration_controller import CalibrationController
 
 
 # =============================================================================
@@ -164,12 +155,6 @@ class LabelService:
         # Detection model (lazy loaded)
         self._detector: Optional[DetectionModel] = None
         self._class_mapper: Optional[ClassMapper] = None
-
-        # Calibration data for projection (injected)
-        self._homography_visible_to_lwir: Optional[np.ndarray] = None
-        self._homography_lwir_to_visible: Optional[np.ndarray] = None
-        self._visible_size: Optional[Tuple[int, int]] = None
-        self._lwir_size: Optional[Tuple[int, int]] = None
 
         # Initialize if paths provided
         if dataset_path:
@@ -358,88 +343,6 @@ class LabelService:
                         f"not found in YAML schema attributes: "
                         f"{list(cls_def.attributes.keys())}"
                     )
-
-    # =========================================================================
-    # Calibration / Projection Setup
-    # =========================================================================
-
-    def set_projection_params(
-        self,
-        homography_visible_to_lwir: np.ndarray,
-        homography_lwir_to_visible: np.ndarray,
-        visible_size: Tuple[int, int],
-        lwir_size: Tuple[int, int],
-    ) -> None:
-        """Set homographies for cross-channel bbox projection.
-
-        Args:
-            homography_visible_to_lwir: 3x3 homography matrix
-            homography_lwir_to_visible: 3x3 homography matrix (inverse)
-            visible_size: (width, height) of visible images
-            lwir_size: (width, height) of LWIR images
-        """
-        self._homography_visible_to_lwir = homography_visible_to_lwir
-        self._homography_lwir_to_visible = homography_lwir_to_visible
-        self._visible_size = visible_size
-        self._lwir_size = lwir_size
-        log_debug("Projection parameters set")
-
-    def load_projection_from_calibration(
-        self,
-        calibration_controller: "CalibrationController",
-    ) -> bool:
-        """Load projection parameters from calibration controller.
-
-        Args:
-            calibration_controller: Controller with computed calibration
-
-        Returns:
-            True if projection params were loaded successfully
-        """
-        try:
-            # Get homography from calibration
-            # This depends on how calibration stores the data
-            calib_data = calibration_controller.get_calibration_data()
-            if not calib_data:
-                log_warning("No calibration data available for projection")
-                return False
-
-            # Extract homography - this may need adjustment based on actual structure
-            H_v2l = calib_data.get("homography_visible_to_lwir")
-            H_l2v = calib_data.get("homography_lwir_to_visible")
-
-            if H_v2l is None or H_l2v is None:
-                log_warning("Calibration missing homography matrices")
-                return False
-
-            visible_size = calib_data.get("visible_image_size")
-            lwir_size = calib_data.get("lwir_image_size")
-
-            if not visible_size or not lwir_size:
-                log_warning("Calibration missing image sizes")
-                return False
-
-            self.set_projection_params(
-                np.array(H_v2l),
-                np.array(H_l2v),
-                tuple(visible_size),
-                tuple(lwir_size),
-            )
-            return True
-
-        except Exception as e:
-            log_warning(f"Failed to load projection from calibration: {e}")
-            return False
-
-    @property
-    def can_project(self) -> bool:
-        """Check if cross-channel projection is available."""
-        return (
-            self._homography_visible_to_lwir is not None and
-            self._homography_lwir_to_visible is not None and
-            self._visible_size is not None and
-            self._lwir_size is not None
-        )
 
     # =========================================================================
     # Label Operations - Read
@@ -808,58 +711,6 @@ class LabelService:
                 return False
         return False
 
-    def reject_annotation(
-        self,
-        image_base: str,
-        channel: str,
-        index: int,
-    ) -> Optional[Annotation]:
-        """Reject (remove) an AUTO annotation.
-
-        This removes the annotation entirely. Use for false positives.
-
-        Returns:
-            Removed annotation or None
-        """
-        labels = self.get_labels(image_base, channel)
-        if not labels or index < 0 or index >= len(labels.annotations):
-            return None
-
-        ann = labels.annotations[index]
-        if ann.source != AnnotationSource.AUTO:
-            log_warning(f"Rejecting non-AUTO annotation at index {index}")
-
-        return self.remove_annotation(image_base, channel, index)
-
-    def add_manual_annotation(
-        self,
-        image_base: str,
-        channel: str,
-        class_id: int,
-        bbox: Tuple[float, float, float, float],
-        attributes: Optional[Dict[str, Any]] = None,
-    ) -> Annotation:
-        """Add a user-drawn manual annotation.
-
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            class_id: Class ID from schema
-            bbox: Normalized bbox (cx, cy, w, h)
-            attributes: Optional additional attributes
-
-        Returns:
-            Created annotation
-        """
-        annotation = Annotation(
-            class_id=class_id,
-            bbox=bbox,
-            source=AnnotationSource.MANUAL,
-            attributes=attributes or {},
-        )
-        self.add_annotation(image_base, channel, annotation)
-        return annotation
-
     # =========================================================================
     # Auto Detection
     # =========================================================================
@@ -1044,104 +895,6 @@ class LabelService:
         return results
 
     # =========================================================================
-    # Cross-Channel Projection
-    # =========================================================================
-
-    def project_to_channel(
-        self,
-        image_base: str,
-        source_channel: str,
-        target_channel: str,
-        mark_as_auto: bool = True,
-    ) -> List[Annotation]:
-        """Project annotations from one channel to another.
-
-        Args:
-            image_base: Image base name
-            source_channel: Source channel ('visible' or 'lwir')
-            target_channel: Target channel
-            mark_as_auto: If True, projected annotations are marked AUTO
-
-        Returns:
-            List of projected annotations added to target channel
-        """
-        if not self.can_project:
-            raise RuntimeError("Projection not configured. Call set_projection_params()")
-        storage, local_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
-
-        # Get source annotations  (use original base — get_labels resolves)
-        source_labels = self.get_labels(image_base, source_channel)
-        if not source_labels or not source_labels.annotations:
-            return []
-
-        # Determine direction
-        if source_channel == "visible" and target_channel == "lwir":
-            H = self._homography_visible_to_lwir
-            src_size = self._visible_size
-            dst_size = self._lwir_size
-        elif source_channel == "lwir" and target_channel == "visible":
-            H = self._homography_lwir_to_visible
-            src_size = self._lwir_size
-            dst_size = self._visible_size
-        else:
-            raise ValueError(f"Invalid channel pair: {source_channel} -> {target_channel}")
-
-        # Project annotations
-        projected = project_annotations_to_other_channel(
-            annotations=source_labels.annotations,
-            homography=H,
-            src_size=src_size,
-            dst_size=dst_size,
-        )
-
-        # Optionally change source
-        if mark_as_auto:
-            for ann in projected:
-                ann.source = AnnotationSource.AUTO
-                ann.attributes["projected_from"] = source_channel
-
-        # Add to target channel
-        self.add_annotations(image_base, target_channel, projected)
-
-        return projected
-
-    def project_single_bbox(
-        self,
-        bbox: Tuple[float, float, float, float],
-        source_channel: str,
-        target_channel: str,
-    ) -> Optional[Tuple[float, float, float, float]]:
-        """Project a single bbox between channels.
-
-        Useful for real-time preview during annotation.
-
-        Args:
-            bbox: Normalized bbox (cx, cy, w, h)
-            source_channel: Source channel
-            target_channel: Target channel
-
-        Returns:
-            Projected bbox or None if projection fails
-        """
-        if not self.can_project:
-            return None
-
-        if source_channel == "visible" and target_channel == "lwir":
-            H = self._homography_visible_to_lwir
-            src_size = self._visible_size
-            dst_size = self._lwir_size
-        elif source_channel == "lwir" and target_channel == "visible":
-            H = self._homography_lwir_to_visible
-            src_size = self._lwir_size
-            dst_size = self._visible_size
-        else:
-            return None
-
-        return project_bbox_to_other_channel(bbox, H, src_size, dst_size)
-
-    # =========================================================================
     # Persistence
     # =========================================================================
 
@@ -1164,18 +917,6 @@ class LabelService:
 
         Returns:
             Number of files saved
-        """
-        saved = 0
-        for storage in self._all_storages():
-            saved += storage.save_all_dirty()
-        if saved:
-            self.invalidate_labels_summary_cache()
-        return saved
-
-    def save_all_sync(self) -> int:
-        """Synchronously save all dirty labels.
-
-        Use this before shutdown to ensure all data is persisted.
         """
         saved = 0
         for storage in self._all_storages():
@@ -1276,10 +1017,6 @@ class LabelService:
         In collection mode, also invalidates per-child caches since
         workspace-level tools read those directly.
         """
-        from backend.services.labels.label_summary_derivation import (
-            LABELS_SUMMARY_CACHE_FILENAME,
-        )
-
         if not self._dataset_path:
             return
 
@@ -1288,7 +1025,7 @@ class LabelService:
             paths_to_invalidate.extend(self._collection_children.values())
 
         for path in paths_to_invalidate:
-            cache_path = path / LABELS_SUMMARY_CACHE_FILENAME
+            cache_path = path / get_config().labels_summary_cache_filename
             if cache_path.exists():
                 try:
                     cache_path.unlink()

@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import yaml
 
@@ -13,11 +14,23 @@ from common.yaml_utils import get_metadata_fields, load_yaml, save_yaml
 from common.log_utils import log_warning
 from config import get_config
 
-CACHE_DIR = Path.home() / ".config" / "multiespectral_viewer"
+CACHE_DIR = Path.home() / ".config" / "multispectral_viewer"
+# Folder used before the project was renamed (misspelled); its contents are copied over once.
+_LEGACY_CACHE_DIR = Path.home() / ".config" / "multiespectral_viewer"
 CACHE_FILE = CACHE_DIR / "cache.yaml"
 
 CacheData = Dict[str, Any]
 DatasetCache = Dict[str, Any]
+
+
+def overrides_from_yaml(value: Any) -> Set[str]:
+    """List→Set for the `overrides` field when loading (YAML has no sets)."""
+    return set(value) if isinstance(value, (list, set)) else set()
+
+
+def overrides_to_yaml(value: Any) -> List[str]:
+    """Set→sorted List for the `overrides` field when saving (YAML has no sets)."""
+    return sorted(value) if isinstance(value, (set, list)) else []
 
 
 def _default_cache() -> CacheData:
@@ -72,8 +85,7 @@ def _normalize_dataset_entry(raw: Any) -> DatasetCache:
     # .calibration_errors_cached.yaml (single source), loaded in dataset_session.
 
     # overrides: List→Set conversion at load boundary
-    raw_overrides = raw.get("overrides", [])
-    entry["overrides"] = set(raw_overrides) if isinstance(raw_overrides, (list, set)) else set()
+    entry["overrides"] = overrides_from_yaml(raw.get("overrides", []))
 
     note = raw.get("note")
     entry["note"] = note if isinstance(note, str) else ""
@@ -112,8 +124,7 @@ def serialize_dataset_entry(entry: DatasetCache) -> DatasetCache:
     result.setdefault("sweep_flags", {})
 
     # Set→List conversions at save boundary
-    overrides = result.get("overrides", set())
-    result["overrides"] = sorted(overrides) if isinstance(overrides, (set, list)) else []
+    result["overrides"] = overrides_to_yaml(result.get("overrides", set()))
 
     # Add timestamp for traceability
     result.update(get_metadata_fields())
@@ -147,7 +158,18 @@ def _normalize_cache(raw: Any) -> CacheData:
     return cache
 
 
+def _migrate_legacy_cache_dir() -> None:
+    """Copy the preferences from the old, misspelled config folder the first time (it is kept)."""
+    if CACHE_DIR.exists() or not _LEGACY_CACHE_DIR.is_dir():
+        return
+    try:
+        shutil.copytree(_LEGACY_CACHE_DIR, CACHE_DIR)
+    except OSError as exc:
+        log_warning(f"Could not copy preferences from {_LEGACY_CACHE_DIR}: {exc}", "CACHE")
+
+
 def load_cache() -> CacheData:
+    _migrate_legacy_cache_dir()
     if not CACHE_FILE.exists():
         return _default_cache()
 

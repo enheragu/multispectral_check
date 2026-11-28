@@ -18,10 +18,8 @@ class WorkerLimits:
     cpu_count: int
     calibration_detect: int
     workspace_scan: int
-    workspace_sweep: int
     signature_scan_inflight: int
     quality_scan_inflight: int
-    enhancement: int
 
     @classmethod
     def calculate(cls, cpu_override: Optional[int] = None) -> "WorkerLimits":
@@ -53,30 +51,12 @@ class WorkerLimits:
         # Lightweight inflight limits (IO-bound)
         lightweight_limit = max(4, min(8, available))
 
-        # Image enhancement (CPU-bound but low priority)
-        enhancement_pool = max(1, min(2, available // 4))
-
         return cls(
             cpu_count=cpu,
             calibration_detect=calibration_workers,
             workspace_scan=workspace_workers,
-            workspace_sweep=workspace_workers,
             signature_scan_inflight=lightweight_limit,
             quality_scan_inflight=lightweight_limit,
-            enhancement=enhancement_pool,
-        )
-
-    def total_potential_workers(self) -> int:
-        """Calculate maximum potential concurrent workers.
-
-        This is a theoretical maximum if all systems are active simultaneously.
-        """
-        return (
-            self.calibration_detect +
-            self.workspace_scan +
-            self.signature_scan_inflight +
-            self.quality_scan_inflight +
-            self.enhancement
         )
 
 

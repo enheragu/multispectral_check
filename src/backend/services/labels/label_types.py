@@ -1,4 +1,4 @@
-"""Label schema types and dataclasses for multiespectral annotation system.
+"""Label schema types and dataclasses for multispectral annotation system.
 
 This module defines the core types for the labeling system:
 - LabelConfig: Schema configuration loaded from YAML
@@ -78,7 +78,7 @@ class AttributeDefinition:
             name=name,
             attr_type=attr_type,
             options=options,
-            range=range_tuple,  # type: ignore[arg-type]
+            range=range_tuple,
             description=data.get("description"),
         )
 
@@ -340,7 +340,7 @@ class Annotation:
             source = AnnotationSource.MANUAL
         return cls(
             class_id=str(data["class_id"]),  # Ensure string
-            bbox=tuple(bbox),  # type: ignore[arg-type]
+            bbox=tuple(bbox),
             source=source,
             attributes=data.get("attributes", {}),
             annotation_id=data.get("id"),

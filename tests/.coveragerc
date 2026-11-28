@@ -1,0 +1,19 @@
+# Coverage settings for the test suite (scripts/run_tests.sh --cov passes this file explicitly).
+# It lives here, not at the repository root, so it does not change scripts/run_app_coverage.sh,
+# which measures real app usage with line coverage only.
+[run]
+source = src
+branch = true
+omit =
+    */tests/*
+    */__pycache__/*
+
+[report]
+exclude_lines =
+    pragma: no cover
+    def __repr__
+    raise NotImplementedError
+    if TYPE_CHECKING:
+    @abstractmethod
+show_missing = true
+precision = 2

@@ -18,15 +18,14 @@ class WorkspaceCacheCoordinator:
 
     Ensures that when a dataset changes:
     1. Its own cache is marked for save
-    2. Parent collection cache is invalidated
-    3. Workspace cache is invalidated
-    4. Prevents cascading invalidations during batch operations
+    2. The workspace in-memory cache is evicted on flush, which also refreshes any
+       parent collection's aggregated stats (collections have no cache file; they
+       re-aggregate from child datasets on read)
     """
 
     def __init__(self):
         self._lock = Lock()
         self._dirty_datasets: Set[Path] = set()
-        self._invalidated_collections: Set[Path] = set()
         self._workspace_path: Optional[Path] = None
         self._workspace_dirty = False
 
@@ -45,39 +44,11 @@ class WorkspaceCacheCoordinator:
         with self._lock:
             self._dirty_datasets.add(dataset_path)
 
-            # Invalidate collection caches (aggregation) when a dataset changes.
-            # Layouts supported:
-            # - workspace/dataset
-            # - workspace/collection/dataset
-            # - workspace/collection (collection itself may also have a cache)
-            if self._workspace_path:
-                # Dataset inside a collection
-                if dataset_path.parent != self._workspace_path and dataset_path.parent.parent == self._workspace_path:
-                    collection_path = dataset_path.parent
-                    if collection_path not in self._invalidated_collections:
-                        self._invalidated_collections.add(collection_path)
-                        collection_cache = collection_path / ".cache.yaml"
-                        if collection_cache.exists():
-                            if debug:
-                                log_debug(f"Invalidating collection cache: {collection_path.name}", "CACHE_COORD")
-                            try:
-                                collection_cache.unlink()
-                            except OSError:
-                                pass
-
-                # Collection path itself (direct child of workspace)
-                if dataset_path.parent == self._workspace_path:
-                    collection_path = dataset_path
-                    if collection_path not in self._invalidated_collections:
-                        collection_cache = collection_path / ".cache.yaml"
-                        if collection_cache.exists():
-                            self._invalidated_collections.add(collection_path)
-                            if debug:
-                                log_debug(f"Invalidating collection cache: {collection_path.name}", "CACHE_COORD")
-                            try:
-                                collection_cache.unlink()
-                            except OSError:
-                                pass
+            # Collections have no cache file of their own: DatasetHandler skips cache
+            # save for collections, and Collection re-aggregates its stats from the
+            # child datasets' .image_labels.yaml on every read. So there is nothing to
+            # unlink here — the aggregated view is refreshed by evicting the in-memory
+            # workspace cache in flush_workspace() (invalidate_workspace_cache).
 
             # Mark workspace as dirty
             if not self._workspace_dirty:
@@ -99,7 +70,6 @@ class WorkspaceCacheCoordinator:
                 invalidate_workspace_cache(self._workspace_path)
                 self._workspace_dirty = False
                 self._dirty_datasets.clear()
-                self._invalidated_collections.clear()
 
     def is_dirty(self) -> bool:
         """Check if there are pending cache changes."""
@@ -110,7 +80,6 @@ class WorkspaceCacheCoordinator:
         """Reset all dirty flags (used when closing/switching workspaces)."""
         with self._lock:
             self._dirty_datasets.clear()
-            self._invalidated_collections.clear()
             self._workspace_dirty = False
 
 

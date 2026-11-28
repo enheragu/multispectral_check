@@ -6,8 +6,9 @@ Discovers LWIR/visible pairs, caches metadata, and handles moving or restoring f
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
+from common.reasons import reason_matches
 from common.yaml_utils import load_yaml, save_yaml
 
 
@@ -151,9 +152,10 @@ class DatasetLoader:
 
         if yaml_path.exists():
             try:
-                data = load_yaml(yaml_path)
+                # Raw: shown as written ("imgName: 000730", not the octal 472).
+                data = load_yaml(yaml_path, raw=True)
                 self.metadata_cache[cache_key] = data
-                return data  # type: ignore[return-value]
+                return data
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to parse metadata %s: %s", yaml_path, exc)
         return None
@@ -234,13 +236,46 @@ class DatasetLoader:
             self.load_dataset()
         return restored_pairs
 
+    def restore_from_trash_by_reason(self, reason: str) -> int:
+        """Restore only the trashed bases whose recorded delete reason matches ``reason``.
+
+        Moves back the files that delete_entry recorded for each base (both channels,
+        their metadata, and the companion files) in the same way as restore_from_trash,
+        then removes the record of each restored base. Returns the number of bases restored.
+        """
+        restored = 0
+        for record_path, files in self._trash_records_for_reason(reason):
+            if not self._restore_recorded_files(files):
+                continue
+            restored += 1
+            try:
+                record_path.unlink()
+            except OSError as exc:
+                logger.error("Failed to remove delete reason %s: %s", record_path, exc)
+        if restored:
+            self.load_dataset()
+        return restored
+
+    def has_trashed_images(self) -> bool:
+        """True if to_delete/ holds any image, even when the dataset has no pair left."""
+        return self.to_delete_dir.is_dir() and any(
+            path.is_file() and path.suffix.lower() in IMAGE_EXTS
+            for path in self.to_delete_dir.rglob("*")
+        )
+
     def count_trash_pairs(self) -> int:
         lwir_count = self._count_trash_images("lwir")
         vis_count = self._count_trash_images("visible")
         return min(lwir_count, vis_count)
 
     def _compute_to_delete_destination(self, file_path: Path, category: str) -> Optional[Path]:
-        target_dir = self.to_delete_dir / category
+        # Keep the subfolder that the file has inside its channel or companion folder
+        # (to_delete/lwir/seq1/b1.png), so that a restore puts it back there.
+        try:
+            relative_dir = file_path.parent.relative_to(self._category_dir(category))
+        except ValueError:
+            relative_dir = Path()
+        target_dir = self.to_delete_dir / category / relative_dir
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -261,7 +296,8 @@ class DatasetLoader:
     def _write_delete_reason(self, base: str, reason: str, files: List[Path], auto: bool = False) -> None:
         reasons_dir = self.to_delete_dir / "reasons"
         try:
-            reasons_dir.mkdir(parents=True, exist_ok=True)
+            # A nested base ("sub/base") keeps its record under reasons/sub/.
+            (reasons_dir / base).parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             logger.error("Failed to create reasons dir %s: %s", reasons_dir, exc)
             return
@@ -291,62 +327,149 @@ class DatasetLoader:
         except ValueError:
             return str(path)
 
-    def _restore_companion(self, companion: str) -> None:
-        """Restore all files from to_delete/{companion}/ back to {companion}/."""
-        src_dir = self.to_delete_dir / companion
-        target_dir = self.root_dir / companion
-        if not src_dir.is_dir():
-            return
-        try:
-            target_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            logger.error("Failed to create companion dir %s: %s", target_dir, exc)
-            return
-        for src in src_dir.iterdir():
-            if not src.is_file():
-                continue
-            destination = self._unique_destination(target_dir / src.name)
-            try:
-                src.rename(destination)
-            except OSError as exc:
-                logger.error("Failed to restore companion file %s: %s", src, exc)
+    def _category_dir(self, category: str) -> Path:
+        """Folder of a trash category in the dataset: a channel or a companion folder."""
+        if category == "lwir":
+            return self.lwir_dir
+        if category == "visible":
+            return self.vis_dir
+        return self.root_dir / category
 
-    def _restore_category(self, category: str) -> int:
-        src_dir = self.to_delete_dir / category
-        target_dir = self.lwir_dir if category == "lwir" else self.vis_dir
-        if not src_dir.exists():
-            return 0
-        restored = 0
-        image_paths = [p for p in src_dir.iterdir() if p.suffix.lower() in IMAGE_EXTS]
-        if not image_paths:
-            return 0
+    def _restore_dir_for(self, trash_path: Path) -> Optional[Path]:
+        """Return (and create) the folder a trashed file goes back to.
+
+        A file at to_delete/{category}/{subfolders}/{name} goes back to the same subfolders of
+        its category folder. Trash written by earlier versions has no subfolders.
+        """
+        parts = trash_path.relative_to(self.to_delete_dir).parts
+        target_dir = self._category_dir(parts[0]).joinpath(*parts[1:-1])
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             logger.error("Failed to create target dir %s: %s", target_dir, exc)
-            return 0
-        for image_path in image_paths:
-            destination = self._unique_destination(target_dir / image_path.name)
-            try:
-                image_path.rename(destination)
-                restored += 1
-            except OSError as exc:
-                logger.error("Failed to restore %s: %s", image_path, exc)
-                continue
-            yaml_name = image_path.with_suffix('.yaml').name
-            yaml_path = src_dir / yaml_name
-            if yaml_path.exists():
-                yaml_destination = destination.with_suffix('.yaml')
-                if yaml_destination.exists():
-                    yaml_destination = self._unique_destination(yaml_destination)
-                try:
-                    yaml_path.rename(yaml_destination)
-                except OSError as exc:
-                    logger.error("Failed to restore metadata %s: %s", yaml_path, exc)
-        return restored
+            return None
+        return target_dir
 
-    def _count_trash_images(self, category: str) -> int:
+    def _restore_file(self, src: Path, target_dir: Path) -> bool:
+        """Move one trashed companion file back into target_dir."""
+        destination = self._unique_destination(target_dir / src.name)
+        try:
+            src.rename(destination)
+        except OSError as exc:
+            logger.error("Failed to restore companion file %s: %s", src, exc)
+            return False
+        return True
+
+    def _restore_image(self, image_path: Path, yaml_path: Optional[Path], target_dir: Path) -> bool:
+        """Move one trashed image back into target_dir, with its metadata YAML next to it."""
+        destination = self._unique_destination(target_dir / image_path.name)
+        try:
+            image_path.rename(destination)
+        except OSError as exc:
+            logger.error("Failed to restore %s: %s", image_path, exc)
+            return False
+        if yaml_path is not None and yaml_path.exists():
+            yaml_destination = destination.with_suffix('.yaml')
+            if yaml_destination.exists():
+                yaml_destination = self._unique_destination(yaml_destination)
+            try:
+                yaml_path.rename(yaml_destination)
+            except OSError as exc:
+                logger.error("Failed to restore metadata %s: %s", yaml_path, exc)
+        return True
+
+    def _restore_companion(self, companion: str) -> None:
+        """Restore all files from to_delete/{companion}/ back to {companion}/."""
+        src_dir = self.to_delete_dir / companion
+        if not src_dir.is_dir():
+            return
+        for src in [p for p in src_dir.rglob("*") if p.is_file()]:
+            target_dir = self._restore_dir_for(src)
+            if target_dir is not None:
+                self._restore_file(src, target_dir)
+
+    def _restore_category(self, category: str) -> int:
         src_dir = self.to_delete_dir / category
         if not src_dir.exists():
             return 0
-        return sum(1 for path in src_dir.iterdir() if path.suffix.lower() in IMAGE_EXTS)
+        restored = 0
+        for image_path in self._trash_images(category):
+            target_dir = self._restore_dir_for(image_path)
+            if target_dir is None:
+                continue
+            if self._restore_image(image_path, image_path.with_suffix('.yaml'), target_dir):
+                restored += 1
+        return restored
+
+    def _trash_images(self, category: str) -> List[Path]:
+        """Images in to_delete/{category}/, including its subfolders."""
+        src_dir = self.to_delete_dir / category
+        if not src_dir.is_dir():
+            return []
+        return [p for p in src_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+
+    def _trash_records_for_reason(self, reason: str) -> List[Tuple[Path, List[Path]]]:
+        """Return (record path, trashed files) for each trashed base deleted with ``reason``.
+
+        delete_entry writes one record per base under to_delete/reasons/. A full restore
+        leaves the records in place, so a base deleted again later has an older record
+        that names the same trash files. Records are read newest first and each trashed
+        file belongs only to the newest record that names it.
+        """
+        reasons_dir = self.to_delete_dir / "reasons"
+        if not reasons_dir.is_dir():
+            return []
+        records = []
+        for record_path in reasons_dir.rglob("*.yaml"):
+            payload = load_yaml(record_path)
+            if payload:
+                records.append((str(payload.get("timestamp", "")), record_path, payload))
+        records.sort(key=lambda item: item[0], reverse=True)
+
+        claimed: Set[Path] = set()
+        matching: List[Tuple[Path, List[Path]]] = []
+        for _timestamp, record_path, payload in records:
+            files: List[Path] = []
+            for item in payload.get("files") or []:
+                rel = item.get("path") if isinstance(item, dict) else None
+                if not isinstance(rel, str):
+                    continue
+                path = Path(rel) if Path(rel).is_absolute() else self.root_dir / rel
+                # Only to_delete/{category}/.../{file} entries that are still in the trash.
+                try:
+                    parts = path.relative_to(self.to_delete_dir).parts
+                except ValueError:
+                    continue
+                if len(parts) < 2 or parts[0] == "reasons":
+                    continue
+                if path in claimed or not path.is_file():
+                    continue
+                claimed.add(path)
+                files.append(path)
+            if files and reason_matches(payload.get("reason"), reason):
+                matching.append((record_path, files))
+        return matching
+
+    def _restore_recorded_files(self, files: List[Path]) -> bool:
+        """Restore the trashed files of one base. Returns True if an image was restored."""
+        image_restored = False
+        by_category: Dict[str, List[Path]] = {}
+        for path in files:
+            by_category.setdefault(path.relative_to(self.to_delete_dir).parts[0], []).append(path)
+        for category, paths in by_category.items():
+            if category not in ("lwir", "visible"):
+                for src in paths:
+                    target_dir = self._restore_dir_for(src)
+                    if target_dir is not None:
+                        self._restore_file(src, target_dir)
+                continue
+            # One base has at most one image and one metadata YAML per channel.
+            yaml_path = next((p for p in paths if p.suffix.lower() == ".yaml"), None)
+            for image_path in (p for p in paths if p.suffix.lower() in IMAGE_EXTS):
+                target_dir = self._restore_dir_for(image_path)
+                if target_dir is not None and self._restore_image(image_path, yaml_path, target_dir):
+                    image_restored = True
+        return image_restored
+
+    def _count_trash_images(self, category: str) -> int:
+        return len(self._trash_images(category))

@@ -4,7 +4,8 @@ from __future__ import annotations
 import atexit
 import math
 import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -12,11 +13,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from PyQt6.QtGui import QImage, QPixmap
 
 from config import get_config
-from common.log_utils import log_debug
+from common.log_utils import log_debug, log_warning
 
 try:  # pragma: no cover - optional dependency
-    import cv2  # type: ignore
-    import numpy as np  # type: ignore
+    import cv2
+    import numpy as np
 except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore
     np = None  # type: ignore
@@ -37,7 +38,7 @@ EnhancerFunc = Callable[[Any, Optional["_ColorSpaceCache"]], Optional[Any]]
 
 def _default_enhancement_worker_cap() -> int:
     cpu_count = os.cpu_count() or 2
-    # Image-level threads mostly wait on as_completed, so enhancement workers can
+    # Image-level threads mostly wait on the enhancer futures, so enhancement workers can
     # use most available cores. Leave 2 for UI + OS; cap at 8 on high-core machines.
     return max(2, min(8, cpu_count - 2))
 
@@ -129,7 +130,7 @@ def _run_enhanced_detection(
     try:
         enhanced = enhancer(source, cache)
     except TypeError:
-        enhanced = enhancer(source, None)  # type: ignore[call-arg]
+        enhanced = enhancer(source, None)
     except Exception:  # noqa: BLE001
         return label, (False, None, None, None)
     if enhanced is None:
@@ -206,6 +207,49 @@ def _downscale_for_detection(array: Any, max_edge: int) -> Any:
     return cv2.resize(array, new_size, interpolation=cv2.INTER_AREA)
 
 
+# The exhaustive search of findChessboardCornersSB samples at random (OpenCV's thread-local RNG),
+# so the same image could give a different result from one run to the next, even single-threaded.
+# Re-seeding right before each call makes every detection reproducible for a given OpenCV version.
+_SB_RNG_SEED = 20240611
+
+
+def _find_chessboard_sb(gray: Any, pattern_size: Tuple[int, int], flags: int) -> Tuple[bool, Any]:
+    """findChessboardCornersSB with a fixed RNG seed (see _SB_RNG_SEED). Flags go by keyword:
+    the third positional argument of the OpenCV function is the output corners array."""
+    cv2.setRNGSeed(_SB_RNG_SEED)
+    return cv2.findChessboardCornersSB(gray, pattern_size, flags=flags)
+
+
+def _find_chessboard_sb_meta(gray: Any, pattern_size: Tuple[int, int], flags: int) -> Tuple[bool, Any, Any]:
+    """findChessboardCornersSBWithMeta with the same fixed RNG seed."""
+    cv2.setRNGSeed(_SB_RNG_SEED)
+    return cv2.findChessboardCornersSBWithMeta(gray, pattern_size, flags=flags)
+
+
+def _corners_px(corners: Any) -> Any:
+    """Return OpenCV chessboard corners as an (N, 2) float32 pixel array.
+
+    The corner array layout differs between OpenCV versions: 4.x returns (N, 1, 2) and 5.x
+    returns (N, 2). Every chessboard result goes through here (or `_normalize_corners`) so the
+    rest of the pipeline never depends on the layout.
+    """
+    return np.asarray(corners, dtype=np.float32).reshape(-1, 2)
+
+
+def _normalize_corners(
+    corners: Any,
+    width: int,
+    height: int,
+    offset: Tuple[float, float] = (0.0, 0.0),
+) -> List[List[float]]:
+    """Map OpenCV corners (any layout) to normalized [0, 1] coordinates.
+
+    `offset` shifts ROI-crop coordinates back to full-image pixels before normalizing.
+    """
+    dx, dy = offset
+    return [[(float(x) + dx) / width, (float(y) + dy) / height] for x, y in _corners_px(corners)]
+
+
 def _min_direct_corners(pattern_size: Tuple[int, int]) -> int:
     cols, rows = pattern_size
     return max(1, math.ceil(cols * rows * _META_MIN_DIRECT_RATIO))
@@ -269,12 +313,12 @@ def _try_roi_based_sb(
     full_h, full_w = gray.shape[:2]
 
     old_flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
-    ret_old, corners_old = cv2.findChessboardCorners(gray, pattern_size, old_flags)
+    ret_old, corners_old = cv2.findChessboardCorners(gray, pattern_size, flags=old_flags)
     if not ret_old or corners_old is None:
         return False, None, None, fallback_debug
 
     cols, rows = pattern_size
-    pts = corners_old.reshape(-1, 2)
+    pts = _corners_px(corners_old)
     x1f, y1f = pts.min(axis=0)
     x2f, y2f = pts.max(axis=0)
     board_w, board_h = x2f - x1f, y2f - y1f
@@ -307,19 +351,14 @@ def _try_roi_based_sb(
 
     corners_sb = None
     for roi_variant in roi_variants:
-        ret_sb, corners_sb = cv2.findChessboardCornersSB(roi_variant, pattern_size, sb_flags)
+        ret_sb, corners_sb = _find_chessboard_sb(roi_variant, pattern_size, sb_flags)
         if ret_sb and corners_sb is not None:
             break
     if not ret_sb or corners_sb is None:
         return False, None, None, fallback_debug
 
     # Map corners back to full-image coordinates and normalize
-    corners_full = corners_sb.reshape(-1, 2).copy()
-    corners_full[:, 0] += rx1
-    corners_full[:, 1] += ry1
-    normalized: List[List[float]] = [
-        [float(p[0]) / full_w, float(p[1]) / full_h] for p in corners_full
-    ]
+    normalized = _normalize_corners(corners_sb, full_w, full_h, (rx1, ry1))
     return True, normalized, None, fallback_debug
 
 
@@ -361,7 +400,7 @@ def _try_with_meta(
             continue
         gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
         h, w = gray.shape[:2]
-        ret, corners, meta_arr = cv2.findChessboardCornersSBWithMeta(gray, pattern_size, flags)
+        ret, corners, meta_arr = _find_chessboard_sb_meta(gray, pattern_size, flags)
         if not ret or corners is None or meta_arr is None:
             continue
         m = meta_arr.ravel()
@@ -381,7 +420,7 @@ def _try_with_meta(
             refine_gray = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(raw_g) if raw_g is not None else gray
         except Exception:  # noqa: BLE001
             refine_gray = gray
-        all_pts = corners.reshape(-1, 2)
+        all_pts = _corners_px(corners)
         x1c, y1c = all_pts.min(axis=0)
         x2c, y2c = all_pts.max(axis=0)
         bw, bh = x2c - x1c, y2c - y1c
@@ -393,23 +432,27 @@ def _try_with_meta(
         ry2 = min(h, int(y2c) + margin)
         roi_g = refine_gray[ry1:ry2, rx1:rx2]
         sb_flags = cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY
-        for roi_variant in [
-            roi_g,
-            cv2.createCLAHE(clipLimit=5.0, tileGridSize=(4, 4)).apply(roi_g),
-            cv2.equalizeHist(roi_g),
-        ]:
-            ret_sb, corners_sb = cv2.findChessboardCornersSB(roi_variant, pattern_size, sb_flags)
+        # A degenerate ROI (corners clamped to an empty region) would make CLAHE/SB
+        # raise; skip the zoomed refinement and fall through to the interpolated
+        # WithMeta result below. Every other CLAHE site in this file is likewise guarded.
+        roi_variants: List[Any] = []
+        if roi_g.size > 0:
+            try:
+                roi_variants = [
+                    roi_g,
+                    cv2.createCLAHE(clipLimit=5.0, tileGridSize=(4, 4)).apply(roi_g),
+                    cv2.equalizeHist(roi_g),
+                ]
+            except Exception:  # noqa: BLE001
+                roi_variants = [roi_g]
+        for roi_variant in roi_variants:
+            ret_sb, corners_sb = _find_chessboard_sb(roi_variant, pattern_size, sb_flags)
             if ret_sb and corners_sb is not None:
                 # Remap and normalize to full-image coordinates
-                c_full = corners_sb.reshape(-1, 2).copy()
-                c_full[:, 0] += rx1
-                c_full[:, 1] += ry1
-                norm_sb: List[List[float]] = [
-                    [float(p[0]) / w, float(p[1]) / h] for p in c_full
-                ]
+                norm_sb = _normalize_corners(corners_sb, w, h, (rx1, ry1))
                 log_debug("stage=withmeta_refine result=found_direct", "DETECT")
                 return True, norm_sb, None, fallback_debug
-        normalized: List[List[float]] = [[float(p[0][0]) / w, float(p[0][1]) / h] for p in corners]
+        normalized = _normalize_corners(all_pts, w, h)
         meta: List[float] = m.tolist()
         log_debug(f"stage=withmeta result=found_interp direct={n_direct}/{cols * rows}", "DETECT")
         return True, normalized, meta, fallback_debug
@@ -443,12 +486,12 @@ def _fast_pattern_present(array: Any, pattern_size: Tuple[int, int]) -> bool:
     except Exception:  # noqa: BLE001
         pass
     # Level 1: fast gradient check
-    ret, _ = cv2.findChessboardCorners(small, pattern_size, cv2.CALIB_CB_FAST_CHECK)
+    ret, _ = cv2.findChessboardCorners(small, pattern_size, flags=cv2.CALIB_CB_FAST_CHECK)
     if ret:
         return True
     # Level 2: adaptive threshold check (catches tilted/low-contrast boards)
     ret, _ = cv2.findChessboardCorners(
-        small, pattern_size, cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
+        small, pattern_size, flags=cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
     )
     return bool(ret)
 
@@ -490,13 +533,16 @@ def _detect_chessboard_from_array(
         for name, enh in _ENHANCEMENT_PIPELINE
     ]
     result: Optional[Tuple[bool, Any, CalibrationMeta, Any, str]] = None
-    for future in as_completed(futures):
+    # The transforms run in parallel, but the result is read in pipeline order: the first
+    # transform in the list that finds the board wins, whichever finishes first. This keeps the
+    # corners identical from run to run (taking the first to finish made them depend on thread
+    # timing). Lower-priority transforms still pending are cancelled once a winner is known.
+    for future in futures:
         enh_label, enh_result = future.result()
         enh_found, enh_corners, enh_meta, enh_debug = enh_result
         if enh_found:
             for pending in futures:
-                if pending is not future:
-                    pending.cancel()
+                pending.cancel()  # no effect on the ones already done or running
             result = (enh_found, enh_corners, enh_meta, enh_debug, enh_label)
             break
         if debug and fallback_debug is None and enh_debug is not None:
@@ -525,21 +571,18 @@ def _run_chessboard_detection(
     # WithMeta is reserved for the final fallback phase (_try_with_meta) after all SB
     # attempts have failed — it is slower on negative cases because it attempts grid fitting.
     if hasattr(cv2, "findChessboardCornersSB"):
-        found, corners = cv2.findChessboardCornersSB(gray, pattern_size, flags)
+        found, corners = _find_chessboard_sb(gray, pattern_size, flags)
     else:
         legacy_flags = (
             cv2.CALIB_CB_ADAPTIVE_THRESH
             | cv2.CALIB_CB_NORMALIZE_IMAGE
             | cv2.CALIB_CB_FAST_CHECK
         )
-        found, corners = cv2.findChessboardCorners(gray, pattern_size, legacy_flags)
+        found, corners = cv2.findChessboardCorners(gray, pattern_size, flags=legacy_flags)
 
     normalized: Optional[List[List[float]]] = None
     if found and corners is not None:
-        normalized = [
-            [float(point[0][0]) / width, float(point[0][1]) / height]
-            for point in corners
-        ]
+        normalized = _normalize_corners(corners, width, height)
     debug_payload: Optional[CalibrationDebugPayload] = None
     if debug:
         expected = pattern_size[0] * pattern_size[1]
@@ -844,6 +887,35 @@ def evaluate_corner_layout(
     return True, ""
 
 
+def _detect_channel_safely(
+    detect: Callable[..., Tuple[Any, ...]],
+    *args: Any,
+    base: str,
+    channel: str,
+    **kwargs: Any,
+) -> Tuple[Tuple[Any, Any, Any, Any], Optional[str]]:
+    """Run one channel's detection so that an exception never sinks the other channel.
+
+    On error the channel reports (None, None, None, None), meaning "not evaluated", and the full
+    traceback is logged together with the OpenCV version, since the most likely cause of an
+    unexpected error here is an OpenCV API change. The pair is detected again automatically only
+    when neither channel has a result; otherwise a forced re-detection (the auto-search re-detect
+    option) retries it.
+    Returns (detection_tuple, error_message_or_None).
+    """
+    try:
+        return detect(*args, **kwargs), None
+    except Exception as exc:  # noqa: BLE001 - isolate the failure to this channel
+        message = f"{type(exc).__name__}: {exc}"
+        cv_version = getattr(cv2, "__version__", "unavailable")
+        log_warning(
+            f"Chessboard detection error for {base} [{channel}] (OpenCV {cv_version}): {message}\n"
+            f"{traceback.format_exc().rstrip()}",
+            "DETECT",
+        )
+        return (None, None, None, None), message
+
+
 def analyze_pair(
     base: str,
     lwir_pixmap: Optional[QPixmap],
@@ -852,18 +924,25 @@ def analyze_pair(
     debug: bool = False,
 ) -> Tuple[CalibrationResult, CalibrationCorners, str, CalibrationDebugBundle]:
     """Return calibration detection results, status summary, and optional debug data."""
-    lwir_result, lwir_corners, lwir_meta, lwir_debug = detect_chessboard(lwir_pixmap, pattern_size, debug=debug)
-    vis_result, vis_corners, vis_meta, vis_debug = detect_chessboard(vis_pixmap, pattern_size, debug=debug)
+    (lwir_result, lwir_corners, lwir_meta, lwir_debug), lwir_error = _detect_channel_safely(
+        detect_chessboard, lwir_pixmap, pattern_size, debug=debug, base=base, channel="lwir"
+    )
+    (vis_result, vis_corners, vis_meta, vis_debug), vis_error = _detect_channel_safely(
+        detect_chessboard, vis_pixmap, pattern_size, debug=debug, base=base, channel="visible"
+    )
     status_parts: List[str] = []
     expected = pattern_size[0] * pattern_size[1]
     if cv2 is None or np is None:
         status_parts.append("Install opencv-python to enable chessboard detection")
     else:
         specs = (
-            ("LWIR", lwir_result, lwir_corners, lwir_meta),
-            ("Visible", vis_result, vis_corners, vis_meta),
+            ("LWIR", lwir_result, lwir_corners, lwir_meta, lwir_error),
+            ("Visible", vis_result, vis_corners, vis_meta, vis_error),
         )
-        for label, result, corner_list, meta in specs:
+        for label, result, corner_list, meta, error in specs:
+            if error is not None:
+                status_parts.append(f"{label}: detection error ({error}), see log")
+                continue
             if result is True:
                 entry = f"{label}: detected"
                 if meta is not None:
@@ -884,9 +963,9 @@ def analyze_pair(
     # Build corners dict with image sizes and meta for calibration solver
     corners: CalibrationCorners = {"lwir": lwir_corners, "visible": vis_corners}
     if lwir_meta is not None:
-        corners["lwir_meta"] = lwir_meta  # type: ignore[typeddict-item]
+        corners["lwir_meta"] = lwir_meta
     if vis_meta is not None:
-        corners["visible_meta"] = vis_meta  # type: ignore[typeddict-item]
+        corners["visible_meta"] = vis_meta
 
     # Add image sizes from pixmaps (needed for calibration solver)
     image_sizes: Dict[str, Tuple[int, int]] = {}
@@ -895,7 +974,7 @@ def analyze_pair(
     if vis_pixmap and not vis_pixmap.isNull():
         image_sizes["visible"] = (vis_pixmap.width(), vis_pixmap.height())
     if image_sizes:
-        corners["image_size"] = image_sizes  # type: ignore[typeddict-item]
+        corners["image_size"] = image_sizes
 
     debug_bundle: CalibrationDebugBundle = {"lwir": lwir_debug, "visible": vis_debug}
     return {"lwir": lwir_result, "visible": vis_result}, corners, status_msg, debug_bundle
@@ -906,17 +985,31 @@ def analyze_pair_from_paths(
     lwir_path: Optional[Path],
     vis_path: Optional[Path],
     pattern_size: Tuple[int, int],
-) -> Tuple[CalibrationResult, CalibrationCorners]:
-    """Detect chessboards directly from image files (no QPixmap dependency)."""
-    lwir_result, lwir_corners, lwir_meta, lwir_size = detect_chessboard_from_path(lwir_path, pattern_size)
-    vis_result, vis_corners, vis_meta, vis_size = detect_chessboard_from_path(vis_path, pattern_size)
+) -> Tuple[CalibrationResult, CalibrationCorners, Dict[str, str]]:
+    """Detect chessboards directly from image files (no QPixmap dependency).
+
+    Returns (results, corners, errors). Each channel is detected independently: an exception in
+    one channel is logged, reported in `errors` ({channel: message}) and leaves that channel as
+    None, while the other channel's result is kept.
+    """
+    errors: Dict[str, str] = {}
+    (lwir_result, lwir_corners, lwir_meta, lwir_size), lwir_error = _detect_channel_safely(
+        detect_chessboard_from_path, lwir_path, pattern_size, base=base, channel="lwir"
+    )
+    (vis_result, vis_corners, vis_meta, vis_size), vis_error = _detect_channel_safely(
+        detect_chessboard_from_path, vis_path, pattern_size, base=base, channel="visible"
+    )
+    if lwir_error is not None:
+        errors["lwir"] = lwir_error
+    if vis_error is not None:
+        errors["visible"] = vis_error
 
     # Build corners dict with image sizes and meta
     corners: CalibrationCorners = {"lwir": lwir_corners, "visible": vis_corners}
     if lwir_meta is not None:
-        corners["lwir_meta"] = lwir_meta  # type: ignore[typeddict-item]
+        corners["lwir_meta"] = lwir_meta
     if vis_meta is not None:
-        corners["visible_meta"] = vis_meta  # type: ignore[typeddict-item]
+        corners["visible_meta"] = vis_meta
 
     # Add image sizes (needed for calibration solver to avoid imread)
     image_sizes: Dict[str, Tuple[int, int]] = {}
@@ -925,11 +1018,12 @@ def analyze_pair_from_paths(
     if vis_size:
         image_sizes["visible"] = vis_size
     if image_sizes:
-        corners["image_size"] = image_sizes  # type: ignore[typeddict-item]
+        corners["image_size"] = image_sizes
 
     return (
         {"lwir": lwir_result, "visible": vis_result},
         corners,
+        errors,
     )
 
 

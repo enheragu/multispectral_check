@@ -15,11 +15,11 @@ from typing import Any, Dict, List, Optional
 
 from common.log_utils import log_debug, log_info, log_warning
 from common.yaml_utils import get_metadata_fields, load_yaml, save_yaml
+from config import get_config
 
 # ---------------------------------------------------------------------------
 # Cache filename (hidden file at dataset root)
 # ---------------------------------------------------------------------------
-LABELS_SUMMARY_CACHE_FILENAME = ".labels_summary_cache.yaml"
 
 # ---------------------------------------------------------------------------
 # Types returned by derivation
@@ -127,7 +127,7 @@ def derive_labels_summary_from_disk(
 
 def load_labels_summary_cache(dataset_path: Path) -> Optional[LabelsSummaryDict]:
     """Load cached summary from disk (fast path).  Returns *None* on miss."""
-    cache_path = dataset_path / LABELS_SUMMARY_CACHE_FILENAME
+    cache_path = dataset_path / get_config().labels_summary_cache_filename
     if not cache_path.exists():
         return None
     try:
@@ -141,7 +141,7 @@ def load_labels_summary_cache(dataset_path: Path) -> Optional[LabelsSummaryDict]
 
 def save_labels_summary_cache(dataset_path: Path, summary: LabelsSummaryDict) -> None:
     """Persist summary to disk."""
-    cache_path = dataset_path / LABELS_SUMMARY_CACHE_FILENAME
+    cache_path = dataset_path / get_config().labels_summary_cache_filename
     try:
         save_yaml(cache_path, summary)
         log_debug(f"Saved labels summary cache for {dataset_path.name}", "LABEL_SUMMARY")

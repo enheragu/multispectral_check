@@ -87,8 +87,11 @@ def derive_summary_from_entry(entry: DatasetCache) -> Dict[str, Any]:
 
     for base, arch_entry in archived.items():
         if isinstance(arch_entry, dict):
-            reason = arch_entry.get("mark_reason", "unknown")
-            is_auto = arch_entry.get("auto", False)
+            # The archive stores the unified mark {reason, auto} under "mark_reason".
+            mark = arch_entry.get("mark_reason")
+            mark = mark if isinstance(mark, dict) else {}
+            reason = mark.get("reason") or "unknown"
+            is_auto = bool(mark.get("auto", False))
             if is_auto:
                 removed_auto[reason] = removed_auto.get(reason, 0) + 1
             else:

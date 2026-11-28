@@ -55,6 +55,19 @@ REASON_KEY_MAP = {
 }
 
 
+def reason_matches(stored: object, reason: str) -> bool:
+    """Return True if a stored mark or delete reason belongs to ``reason``.
+
+    The pattern sweep stores "pattern:<name>" to keep the name of the matched pattern,
+    and that value still counts as REASON_PATTERN.
+    """
+    if not isinstance(stored, str) or not stored:
+        return False
+    if stored == reason:
+        return True
+    return reason == REASON_PATTERN and stored.startswith(f"{REASON_PATTERN}:")
+
+
 def reason_text(reason: str) -> str:
     style = REASON_STYLES.get(reason, {}) if isinstance(REASON_STYLES, dict) else {}
     text = style.get("text") if isinstance(style, dict) else None

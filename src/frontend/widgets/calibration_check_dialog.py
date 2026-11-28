@@ -1,12 +1,18 @@
 """Simple dialog to inspect calibration matrices and residual errors."""
 from __future__ import annotations
 
+import html
 import math
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from backend.utils.calibration_geometry import (
+    apply_brown_conrady,
+    euler_from_rotation,
+    fov_degrees,
+)
 from common.yaml_utils import load_yaml, save_yaml
 from PyQt6.QtCore import Qt, QRect, QRectF, QSizeF, QUrl, QPointF, QMarginsF
 from PyQt6.QtGui import (
@@ -36,6 +42,27 @@ from PyQt6.QtWidgets import (
 )
 
 from frontend.widgets import style
+
+# Per-channel chart colors live in style.py (single source). Aliased here so the
+# render call sites stay short. Render helpers copy the color before mutating
+# alpha, so sharing these module-level instances is safe.
+LWIR_CHART_COLOR = style.LWIR_CHART_QCOLOR
+VISIBLE_CHART_COLOR = style.VISIBLE_CHART_QCOLOR
+LWIR_CHART_FILL = style.LWIR_CHART_FILL_QCOLOR
+VISIBLE_CHART_FILL = style.VISIBLE_CHART_FILL_QCOLOR
+
+
+def _summary_text(payload: dict, sample_str: str) -> str:
+    """'Samples … | RMS error … px', plus a red 'Unreliable' note when the solve flagged it."""
+    rms = payload.get("reprojection_error")
+    text = sample_str + (f" | RMS error: {rms:.4f} px" if rms is not None else "")
+    if payload.get("reliable") is False:
+        reason = html.escape(str(payload.get("unreliable_reason") or "check the per-view errors."))
+        text += (
+            f'<br/><span style="color: {style.TEXT_ERROR}; font-weight: 600;">'
+            f"Unreliable: {reason}</span>"
+        )
+    return text
 
 
 class CalibrationCheckDialog(QDialog):
@@ -242,16 +269,6 @@ class CalibrationCheckDialog(QDialog):
         layout.addLayout(form)
         return panel
 
-    def _dataset_list_group(self) -> Optional[QWidget]:
-        if not self.dataset_paths:
-            return None
-        panel, layout = style.make_panel("dataset_list_panel")
-        for dataset in self.dataset_paths:
-            label = QLabel(dataset)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            layout.addWidget(label)
-        return panel
-
     def _intrinsic_group(self) -> QWidget:
         panel, layout = style.make_panel("intrinsic_panel")
         grid = QGridLayout()
@@ -282,20 +299,7 @@ class CalibrationCheckDialog(QDialog):
             return panel
 
         # Resolve square size → meters for unit-aware display (done first so frame_note can reference it)
-        sq_meta = self.file_metadata.get("square_size")
-        square_size_m: Optional[float] = None
-        if isinstance(sq_meta, dict):
-            val = sq_meta.get("value")
-            unit = (sq_meta.get("unit") or "").lower()
-            if isinstance(val, (int, float)):
-                if unit == "mm":
-                    square_size_m = float(val) / 1000.0
-                elif unit == "cm":
-                    square_size_m = float(val) / 100.0
-                elif unit in ("m", "meters"):
-                    square_size_m = float(val)
-        elif isinstance(sq_meta, (int, float)):
-            square_size_m = float(sq_meta) / 1000.0  # bare number → assume mm
+        square_size_m = self._resolve_square_size_m()
 
         if square_size_m:
             frame_note_text = (
@@ -316,21 +320,12 @@ class CalibrationCheckDialog(QDialog):
         form.addRow(self._field_label("Frame note"), frame_note)
 
         samples = payload.get("samples", 0)
-        rms = payload.get("reprojection_error")
-        summary = f"Samples: {samples}"
-        if rms is not None:
-            summary += f" | RMS error: {rms:.4f} px"
-        summary_label = QLabel(summary)
+        summary_label = QLabel(_summary_text(payload, f"Samples: {samples}"))
         summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow(self._field_label("Summary"), summary_label)
 
         baseline = payload.get("baseline")
-        if baseline is not None and square_size_m:
-            baseline_text = f"{baseline * square_size_m:.4f} m"
-        elif baseline is not None:
-            baseline_text = f"{baseline:.4f} squares"
-        else:
-            baseline_text = "—"
+        baseline_text = self._extrinsic_baseline_text(baseline, square_size_m)
         baseline_label = QLabel(baseline_text)
         baseline_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow(self._field_label("Baseline (‖T‖)"), baseline_label)
@@ -341,11 +336,7 @@ class CalibrationCheckDialog(QDialog):
         updated_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow(self._field_label("Computed"), updated_label)
 
-        if square_size_m:
-            t_m = [v * square_size_m for v in translation]
-            translation_text = "[ " + ", ".join(f"{v:.4f}" for v in t_m) + " ]  (m)"
-        else:
-            translation_text = self._format_vector(translation) + "  (pattern squares)"
+        translation_text = self._extrinsic_translation_text(translation, square_size_m)
         translation_label = QLabel(translation_text)
         translation_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         translation_label.setStyleSheet(style.MONO_TEXT_STYLE)
@@ -357,43 +348,13 @@ class CalibrationCheckDialog(QDialog):
         rotation_label.setStyleSheet(style.MONO_TEXT_STYLE + " padding: 2px 0 8px 0;")
         form.addRow(self._field_label("Rotation matrix (LWIR → Visible)"), rotation_label)
 
-        try:
-            R = rotation
-            pitch_rad = -math.asin(max(-1.0, min(1.0, R[2][0])))
-            cos_p = math.cos(pitch_rad)
-            if abs(cos_p) > 1e-6:
-                roll_rad = math.atan2(R[2][1] / cos_p, R[2][2] / cos_p)
-                yaw_rad = math.atan2(R[1][0] / cos_p, R[0][0] / cos_p)
-            else:
-                roll_rad = math.atan2(-R[1][2], R[1][1])
-                yaw_rad = 0.0
-            euler_text = (
-                f"roll {math.degrees(roll_rad):.2f}°   "
-                f"pitch {math.degrees(pitch_rad):.2f}°   "
-                f"yaw {math.degrees(yaw_rad):.2f}°"
-            )
+        euler_text = self._euler_text(rotation)
+        if euler_text is not None:
             euler_label = QLabel(euler_text)
             euler_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             euler_label.setStyleSheet(style.MONO_TEXT_STYLE)
             form.addRow(self._field_label("Rotation (roll/pitch/yaw)"), euler_label)
-        except Exception:  # noqa: BLE001
-            pass
 
-        ## Too much information to show in the dialog
-        # per_pair = payload.get("per_pair_errors")
-        # per_pair_list: List[Any] = per_pair if isinstance(per_pair, list) else []
-        # per_pair_label = QLabel(self._format_per_pair_errors(per_pair_list))
-        # per_pair_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        # per_pair_label.setWordWrap(True)
-        # form.addRow(self._field_label("Per-pair Δtrans | Δrot (deg)"), per_pair_label)
-        # per_pair_help = QLabel(
-            # "Per-pair deltas compare each calibration image pair against the solved extrinsic: "
-            # "translation error is |t_pair - T| (in chessboard units) and rotation error is the angle between R_pair and R."
-        # )
-        # per_pair_help.setWordWrap(True)
-        # per_pair_help.setStyleSheet("color: #444;")
-        # per_pair_help.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        # form.addRow(self._field_label("Per-pair note"), per_pair_help)
         layout.addLayout(form)
         return panel
 
@@ -414,11 +375,8 @@ class CalibrationCheckDialog(QDialog):
         samples = payload.get("samples", 0)
         _rejected = payload.get("rejected_views", payload.get("rejected_pairs", []))
         rejected = len(_rejected) if isinstance(_rejected, list) else int(_rejected or 0)
-        error = payload.get("reprojection_error")
         sample_str = f"Samples: {samples} used" + (f", {rejected} rejected" if rejected else "")
-        header = QLabel(
-            f"{sample_str} | RMS error: {error:.4f} px" if error is not None else sample_str
-        )
+        header = QLabel(_summary_text(payload, sample_str))
         form.addRow(self._field_label("Summary"), header)
         matrix = QLabel(self._format_matrix(payload.get("camera_matrix")))
         matrix.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -457,7 +415,7 @@ class CalibrationCheckDialog(QDialog):
         lwir_label = QLabel()
         lwir_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lwir_pix = _render_chessboard_coverage(
-            lwir_quads, chart_w, chart_h, "LWIR", QColor(220, 60, 60, 50),
+            lwir_quads, chart_w, chart_h, "LWIR", LWIR_CHART_FILL,
         )
         lwir_label.setPixmap(lwir_pix)
         layout.addWidget(lwir_label)
@@ -466,7 +424,7 @@ class CalibrationCheckDialog(QDialog):
         vis_label = QLabel()
         vis_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         vis_pix = _render_chessboard_coverage(
-            vis_quads, chart_w, chart_h, "Visible", QColor(60, 120, 220, 50),
+            vis_quads, chart_w, chart_h, "Visible", VISIBLE_CHART_FILL,
         )
         vis_label.setPixmap(vis_pix)
         layout.addWidget(vis_label)
@@ -484,8 +442,8 @@ class CalibrationCheckDialog(QDialog):
         outer, layout = style.make_panel("pose_diversity_panel", spacing=8)
 
         chart_w, chart_h = style.CHART_W_PAIR, style.CHART_H_GRID
-        lwir_color = QColor(220, 60, 60)
-        vis_color = QColor(60, 120, 220)
+        lwir_color = LWIR_CHART_COLOR
+        vis_color = VISIBLE_CHART_COLOR
 
         def _row(lwir_pix: QPixmap, vis_pix: QPixmap) -> QWidget:
             row = QWidget()
@@ -514,18 +472,18 @@ class CalibrationCheckDialog(QDialog):
             return container
 
         layout.addWidget(_row_with_caption(
-            _render_tilt_scatter(lwir_poses, chart_w, chart_h, "LWIR — Tilt distribution", lwir_color),
-            _render_tilt_scatter(vis_poses, chart_w, chart_h, "Visible — Tilt distribution", vis_color),
+            _render_tilt_scatter(lwir_poses, chart_w, chart_h, "LWIR: Tilt distribution", lwir_color),
+            _render_tilt_scatter(vis_poses, chart_w, chart_h, "Visible: Tilt distribution", vis_color),
             "Each dot = one image. Good coverage: cloud spread broadly around the origin, not clustered at zero.",
         ))
         layout.addWidget(_row_with_caption(
-            _render_distance_histogram(lwir_poses, chart_w, chart_h, "LWIR — Pattern distance distribution", lwir_color, dist_unit),
-            _render_distance_histogram(vis_poses, chart_w, chart_h, "Visible — Pattern distance distribution", vis_color, dist_unit),
+            _render_distance_histogram(lwir_poses, chart_w, chart_h, "LWIR: Pattern distance distribution", lwir_color, dist_unit),
+            _render_distance_histogram(vis_poses, chart_w, chart_h, "Visible: Pattern distance distribution", vis_color, dist_unit),
             "Good coverage: bars spanning a wide range. All bars at the same distance limits depth diversity.",
         ))
         layout.addWidget(_row_with_caption(
-            _render_tilt_vs_distance(lwir_poses, chart_w, chart_h, "LWIR — Tilt magnitude (Y) vs. Distance (X)", lwir_color, dist_unit),
-            _render_tilt_vs_distance(vis_poses, chart_w, chart_h, "Visible — Tilt magnitude (Y) vs. Distance (X)", vis_color, dist_unit),
+            _render_tilt_vs_distance(lwir_poses, chart_w, chart_h, "LWIR: Tilt magnitude (Y) vs. Distance (X)", lwir_color, dist_unit),
+            _render_tilt_vs_distance(vis_poses, chart_w, chart_h, "Visible: Tilt magnitude (Y) vs. Distance (X)", vis_color, dist_unit),
             "Good coverage: dots spread across both axes with no strong diagonal correlation.",
         ))
 
@@ -550,14 +508,14 @@ class CalibrationCheckDialog(QDialog):
         lwir_label = QLabel()
         lwir_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lwir_label.setPixmap(
-            _render_distortion_map(lwir_payload, chart_w, chart_h, "LWIR", QColor(220, 60, 60))
+            _render_distortion_map(lwir_payload, chart_w, chart_h, "LWIR", LWIR_CHART_COLOR)
         )
         layout.addWidget(lwir_label)
 
         vis_label = QLabel()
         vis_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         vis_label.setPixmap(
-            _render_distortion_map(vis_payload, chart_w, chart_h, "Visible", QColor(60, 120, 220))
+            _render_distortion_map(vis_payload, chart_w, chart_h, "Visible", VISIBLE_CHART_COLOR)
         )
         layout.addWidget(vis_label)
 
@@ -580,6 +538,50 @@ class CalibrationCheckDialog(QDialog):
             return "—"
         return "[ " + ", ".join(f"{value:.5f}" for value in vector) + " ]"
 
+    # --- Shared extrinsic value computations (used by both the interactive panel and
+    #     the PDF export, which render them differently) ---
+
+    def _resolve_square_size_m(self) -> Optional[float]:
+        """Chessboard square size in meters from file metadata, or None if unavailable.
+
+        Accepts a {"value", "unit"} dict (mm/cm/m) or a bare number (assumed mm).
+        """
+        sq_meta = self.file_metadata.get("square_size")
+        if isinstance(sq_meta, dict):
+            val = sq_meta.get("value")
+            unit = (sq_meta.get("unit") or "").lower()
+            if isinstance(val, (int, float)):
+                if unit == "mm":
+                    return float(val) / 1000.0
+                if unit == "cm":
+                    return float(val) / 100.0
+                if unit in ("m", "meters"):
+                    return float(val)
+        elif isinstance(sq_meta, (int, float)):
+            return float(sq_meta) / 1000.0  # bare number → assume mm
+        return None
+
+    def _extrinsic_translation_text(self, translation, square_size_m: Optional[float]) -> str:
+        if square_size_m:
+            t_m = [v * square_size_m for v in translation]
+            return "[ " + ", ".join(f"{v:.4f}" for v in t_m) + " ]  (m)"
+        return self._format_vector(translation) + "  (pattern squares)"
+
+    def _extrinsic_baseline_text(self, baseline, square_size_m: Optional[float]) -> str:
+        if baseline is not None and square_size_m:
+            return f"{baseline * square_size_m:.4f} m"
+        if baseline is not None:
+            return f"{baseline:.4f} squares"
+        return "—"
+
+    def _euler_text(self, rotation) -> Optional[str]:
+        """ZYX Euler angles as a formatted string, or None if decomposition fails."""
+        try:
+            roll_deg, pitch_deg, yaw_deg = euler_from_rotation(rotation)
+        except Exception:  # noqa: BLE001
+            return None
+        return f"roll {roll_deg:.2f}°   pitch {pitch_deg:.2f}°   yaw {yaw_deg:.2f}°"
+
     def _format_fov(self, camera_matrix, image_size) -> str:
         if not camera_matrix or not image_size or len(image_size) < 2:
             return ""
@@ -587,24 +589,10 @@ class CalibrationCheckDialog(QDialog):
             fx = float(camera_matrix[0][0])
             fy = float(camera_matrix[1][1])
             w, h = float(image_size[0]), float(image_size[1])
-            hfov = math.degrees(2 * math.atan(w / (2 * fx)))
-            vfov = math.degrees(2 * math.atan(h / (2 * fy)))
+            hfov, vfov = fov_degrees(fx, fy, w, h)
             return f"{hfov:.1f}° × {vfov:.1f}°   (fx={fx:.0f} px,  fy={fy:.0f} px)"
         except Exception:  # noqa: BLE001
             return ""
-
-    def _format_per_pair_errors(self, rows) -> str:
-        if not rows:
-            return "— (no per-pair estimates were produced by the solver)"
-        lines = []
-        for row in rows:
-            base = row.get("base", "?")
-            trans = row.get("translation_error")
-            rot = row.get("rotation_error_deg")
-            if trans is None or rot is None:
-                continue
-            lines.append(f"{base}: {trans:.4f} | {rot:.2f} deg")
-        return "\n".join(lines) if lines else "—"
 
     def _build_extrinsic_html_rows(self) -> str:
         """Return HTML table rows for the extrinsic calibration section."""
@@ -620,72 +608,31 @@ class CalibrationCheckDialog(QDialog):
         def _mono(text: str) -> str:
             return f'<span style="font-family:monospace;">{text}</span>'
 
-        sq_meta = self.file_metadata.get("square_size")
-        square_size_m: Optional[float] = None
-        if isinstance(sq_meta, dict):
-            val = sq_meta.get("value")
-            unit = (sq_meta.get("unit") or "").lower()
-            if isinstance(val, (int, float)):
-                if unit == "mm":
-                    square_size_m = float(val) / 1000.0
-                elif unit == "cm":
-                    square_size_m = float(val) / 100.0
-                elif unit in ("m", "meters"):
-                    square_size_m = float(val)
-        elif isinstance(sq_meta, (int, float)):
-            square_size_m = float(sq_meta) / 1000.0
+        square_size_m = self._resolve_square_size_m()
 
         rows = ""
         samples = payload.get("samples", 0)
         _rejected = payload.get("rejected_views", payload.get("rejected_pairs", []))
         rejected = len(_rejected) if isinstance(_rejected, list) else int(_rejected or 0)
-        rms = payload.get("reprojection_error")
         summary = f"Samples: {samples} used" + (f", {rejected} rejected" if rejected else "")
-        if rms is not None:
-            summary += f" | RMS error: {rms:.4f} px"
-        rows += _row("Summary", summary)
+        rows += _row("Summary", _summary_text(payload, summary))
 
         updated = payload.get("updated_at")
         updated_str = str(updated) if updated and not isinstance(updated, dict) else None
         rows += _row("Computed", self._format_timestamp(updated_str))
 
         baseline = payload.get("baseline")
-        if baseline is not None and square_size_m:
-            baseline_text = f"{baseline * square_size_m:.4f} m"
-        elif baseline is not None:
-            baseline_text = f"{baseline:.4f} squares"
-        else:
-            baseline_text = "—"
-        rows += _row("Baseline (‖T‖)", baseline_text)
+        rows += _row("Baseline (‖T‖)", self._extrinsic_baseline_text(baseline, square_size_m))
 
-        if square_size_m:
-            t_m = [v * square_size_m for v in translation]
-            translation_text = "[ " + ", ".join(f"{v:.4f}" for v in t_m) + " ]  (m)"
-        else:
-            translation_text = self._format_vector(translation) + "  (pattern squares)"
+        translation_text = self._extrinsic_translation_text(translation, square_size_m)
         rows += _row("Translation (LWIR → Visible)", _mono(translation_text))
 
         mat_str = self._format_matrix(rotation).replace("\n", "<br/>")
         rows += _row("Rotation matrix (LWIR → Visible)", _mono(mat_str))
 
-        try:
-            R = rotation
-            pitch_rad = -math.asin(max(-1.0, min(1.0, R[2][0])))
-            cos_p = math.cos(pitch_rad)
-            if abs(cos_p) > 1e-6:
-                roll_rad = math.atan2(R[2][1] / cos_p, R[2][2] / cos_p)
-                yaw_rad = math.atan2(R[1][0] / cos_p, R[0][0] / cos_p)
-            else:
-                roll_rad = math.atan2(-R[1][2], R[1][1])
-                yaw_rad = 0.0
-            euler_text = (
-                f"roll {math.degrees(roll_rad):.2f}°   "
-                f"pitch {math.degrees(pitch_rad):.2f}°   "
-                f"yaw {math.degrees(yaw_rad):.2f}°"
-            )
+        euler_text = self._euler_text(rotation)
+        if euler_text is not None:
             rows += _row("Rotation (roll/pitch/yaw)", _mono(euler_text))
-        except Exception:  # noqa: BLE001
-            pass
 
         note = (
             "Extrinsic transform maps points from the LWIR camera frame into the visible camera frame. "
@@ -779,11 +726,8 @@ class CalibrationCheckDialog(QDialog):
             samples = payload.get("samples", 0)
             _rej = payload.get("rejected_views", payload.get("rejected_pairs", []))
             rejected = len(_rej) if isinstance(_rej, list) else int(_rej or 0)
-            err = payload.get("reprojection_error")
             summary = f"Samples: {samples} used" + (f", {rejected} rejected" if rejected else "")
-            if err is not None:
-                summary += f" | RMS error: {err:.4f} px"
-            h += _row("Summary", summary)
+            h += _row("Summary", _summary_text(payload, summary))
             mat_str = self._format_matrix(payload.get("camera_matrix")).replace("\n", "<br/>")
             h += _row("Camera matrix", _mono(mat_str))
             h += _row("Distortion", _mono(self._format_vector(payload.get("distortion"))))
@@ -805,8 +749,8 @@ class CalibrationCheckDialog(QDialog):
         coverage_html = ""
         if lwir_quads or vis_quads:
             cw, ch = style.CHART_W_PAIR, style.CHART_H_PAIR
-            lwir_pix = _render_chessboard_coverage(lwir_quads, cw, ch, "LWIR", QColor(220, 60, 60, 50))
-            vis_pix = _render_chessboard_coverage(vis_quads, cw, ch, "Visible", QColor(60, 120, 220, 50))
+            lwir_pix = _render_chessboard_coverage(lwir_quads, cw, ch, "LWIR", LWIR_CHART_FILL)
+            vis_pix = _render_chessboard_coverage(vis_quads, cw, ch, "Visible", VISIBLE_CHART_FILL)
             imgs = (
                 f'<table width="100%" cellspacing="0"><tr>'
                 f'<td align="center"><img src="{_pix_url(lwir_pix)}" width="{disp_w}"/></td>'
@@ -821,8 +765,8 @@ class CalibrationCheckDialog(QDialog):
         distortion_html = ""
         if lwir_payload or vis_payload:
             cw, ch = style.CHART_W_PAIR, style.CHART_H_PAIR
-            lwir_dpix = _render_distortion_map(lwir_payload, cw, ch, "LWIR", QColor(220, 60, 60))
-            vis_dpix = _render_distortion_map(vis_payload, cw, ch, "Visible", QColor(60, 120, 220))
+            lwir_dpix = _render_distortion_map(lwir_payload, cw, ch, "LWIR", LWIR_CHART_COLOR)
+            vis_dpix = _render_distortion_map(vis_payload, cw, ch, "Visible", VISIBLE_CHART_COLOR)
             imgs = (
                 f'<table width="100%" cellspacing="0"><tr>'
                 f'<td align="center"><img src="{_pix_url(lwir_dpix)}" width="{disp_w}"/></td>'
@@ -851,18 +795,18 @@ class CalibrationCheckDialog(QDialog):
                 )
 
             pose_rows = _pose_row(
-                _render_tilt_scatter(lwir_poses, cw, ch, "LWIR — Tilt distribution", QColor(220, 60, 60)),
-                _render_tilt_scatter(vis_poses, cw, ch, "Visible — Tilt distribution", QColor(60, 120, 220)),
+                _render_tilt_scatter(lwir_poses, cw, ch, "LWIR: Tilt distribution", LWIR_CHART_COLOR),
+                _render_tilt_scatter(vis_poses, cw, ch, "Visible: Tilt distribution", VISIBLE_CHART_COLOR),
                 "Each dot = one image. Good coverage: cloud spread broadly around the origin, not clustered at zero.",
             )
             pose_rows += _pose_row(
-                _render_distance_histogram(lwir_poses, cw, ch, "LWIR — Pattern distance distribution", QColor(220, 60, 60), dist_unit),
-                _render_distance_histogram(vis_poses, cw, ch, "Visible — Pattern distance distribution", QColor(60, 120, 220), dist_unit),
+                _render_distance_histogram(lwir_poses, cw, ch, "LWIR: Pattern distance distribution", LWIR_CHART_COLOR, dist_unit),
+                _render_distance_histogram(vis_poses, cw, ch, "Visible: Pattern distance distribution", VISIBLE_CHART_COLOR, dist_unit),
                 "Good coverage: bars spanning a wide range. All bars at the same distance limits depth diversity.",
             )
             pose_rows += _pose_row(
-                _render_tilt_vs_distance(lwir_poses, cw, ch, "LWIR — Tilt (Y) vs. Distance (X)", QColor(220, 60, 60), dist_unit),
-                _render_tilt_vs_distance(vis_poses, cw, ch, "Visible — Tilt (Y) vs. Distance (X)", QColor(60, 120, 220), dist_unit),
+                _render_tilt_vs_distance(lwir_poses, cw, ch, "LWIR: Tilt (Y) vs. Distance (X)", LWIR_CHART_COLOR, dist_unit),
+                _render_tilt_vs_distance(vis_poses, cw, ch, "Visible: Tilt (Y) vs. Distance (X)", VISIBLE_CHART_COLOR, dist_unit),
                 "Good coverage: dots spread across both axes with no strong diagonal correlation.",
             )
             imgs = f'<table width="100%" cellspacing="0">{pose_rows}</table>'
@@ -1222,25 +1166,11 @@ def _render_distortion_map(
     img_w = float(img_size[0])
     img_h = float(img_size[1])
 
-    k1 = float(dist_coeffs[0]) if len(dist_coeffs) > 0 else 0.0
-    k2 = float(dist_coeffs[1]) if len(dist_coeffs) > 1 else 0.0
-    td1 = float(dist_coeffs[2]) if len(dist_coeffs) > 2 else 0.0  # p1 tangential
-    td2 = float(dist_coeffs[3]) if len(dist_coeffs) > 3 else 0.0  # p2 tangential
-    k3 = float(dist_coeffs[4]) if len(dist_coeffs) > 4 else 0.0
-
     def to_canvas(px: float, py: float):
         return ml + (px / img_w) * pw, mt + (py / img_h) * ph
 
     def apply_distortion(px: float, py: float):
-        xn = (px - cx) / fx
-        yn = (py - cy) / fy
-        r2 = xn * xn + yn * yn
-        r4 = r2 * r2
-        r6 = r4 * r2
-        radial = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
-        xd = xn * radial + 2.0 * td1 * xn * yn + td2 * (r2 + 2.0 * xn * xn)
-        yd = yn * radial + td1 * (r2 + 2.0 * yn * yn) + 2.0 * td2 * xn * yn
-        return xd * fx + cx, yd * fy + cy
+        return apply_brown_conrady(px, py, fx=fx, fy=fy, cx=cx, cy=cy, dist=dist_coeffs)
 
     N_GRID = 8   # grid lines per axis
     N_SAMP = 40  # sample points per grid line for smooth curves
@@ -1283,7 +1213,9 @@ def _render_distortion_map(
     painter.setPen(QPen(style.CHART_PLACEHOLDER_QCOLOR, 1))
     painter.drawRect(QRectF(ml, mt, pw, ph))
 
-    # Distortion type and magnitude label
+    # Distortion type and magnitude label (radial terms of [k1, k2, p1, p2, k3]; missing ones are 0,
+    # as in apply_brown_conrady).
+    k1, k2, k3 = (float(dist_coeffs[i]) if len(dist_coeffs) > i else 0.0 for i in (0, 1, 4))
     corner_r2 = ((img_w / 2.0) / fx) ** 2 + ((img_h / 2.0) / fy) ** 2
     corner_r4 = corner_r2 ** 2
     corner_r6 = corner_r4 * corner_r2

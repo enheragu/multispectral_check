@@ -1,4 +1,4 @@
-"""Label storage and persistence for multiespectral annotation system.
+"""Label storage and persistence for multispectral annotation system.
 
 This module handles loading/saving labels per dataset and channel.
 
@@ -24,7 +24,7 @@ Storage structure:
 
 Config resolution:
     1. ``{workspace}/labels_config.yaml``  (single source per workspace)
-    2. ``config/labels_multiespectral_dataset.yaml``  (repo default)
+    2. ``config/labels_multispectral_dataset.yaml``  (repo default)
 
 Source of Truth:
     _cache: Dict[(channel, base) -> ImageLabels] is the in-memory truth.
@@ -291,7 +291,7 @@ class LabelStorage:
         if "class_id" in updates:
             ann.class_id = updates["class_id"]
         if "bbox" in updates:
-            ann.bbox = tuple(updates["bbox"])  # type: ignore
+            ann.bbox = tuple(updates["bbox"])
         if "attributes" in updates:
             ann.attributes.update(updates["attributes"])
 

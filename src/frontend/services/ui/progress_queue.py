@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional, TYPE_CHECKING
 
-from frontend.services.ui.cancel_controller import CancelController
+from common.cancel_controller import CancelController
 from backend.services.progress_tracker import ProgressTracker
 
 if TYPE_CHECKING:

@@ -92,7 +92,7 @@ def compute_auto_parallax(
     translation: Dict[str, Any],
     square_size_mm: float,
     depth_m: float = 10.0,
-) -> float:
+) -> Tuple[float, float]:
     """Compute the parallax correction for a given scene depth.
 
     The infinite-plane homography (from ``stereoRectify``) is exact for
@@ -1610,9 +1610,6 @@ def align_max_overlap(
         # Crop LWIR to only the visible portion
         lwir_visible = lwir_cropped[lwir_crop_y1:lwir_crop_y2, lwir_crop_x1:lwir_crop_x2]
 
-        # Now calculate uniform scale to preserve aspect ratio
-        lwir_aspect = lwir_visible_w / lwir_visible_h if lwir_visible_h > 0 else 1.0
-        vis_aspect = overlap_w / overlap_h if overlap_h > 0 else 1.0
 
         # Output size: use the visible overlap dimensions, both images will match
         out_w = overlap_w

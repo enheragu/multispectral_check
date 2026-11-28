@@ -10,14 +10,16 @@ from __future__ import annotations
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Tuple, Union
+from typing import Any, Dict, Union
 
 import yaml
 
+from common.log_utils import log_warning
 from config import APP_NAME, APP_VERSION, REPO_URL
 
 # Prefer the C-extension SafeLoader when available (much faster parsing).
 _SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_BaseLoader = getattr(yaml, "CBaseLoader", yaml.BaseLoader)
 
 
 def get_metadata_fields() -> Dict[str, Any]:
@@ -33,35 +35,6 @@ def get_metadata_fields() -> Dict[str, Any]:
         "app_version": APP_VERSION,
         "generated_by": f"{APP_NAME} {REPO_URL}",
     }
-
-
-def get_timestamp_fields() -> Dict[str, Any]:
-    """Generate last_updated timestamp fields for YAML persistence.
-
-    Returns:
-        Dict with 'last_updated' (float epoch) and 'last_updated_str' (human readable).
-
-    Example output:
-        {
-            "last_updated": 1768477715.2098563,
-            "last_updated_str": "2026-01-15 12:48:35"
-        }
-    """
-    now = time.time()
-    return {
-        "last_updated": now,
-        "last_updated_str": datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
-    }
-
-
-def get_timestamp_tuple() -> Tuple[float, str]:
-    """Generate last_updated timestamp as tuple.
-
-    Returns:
-        Tuple of (epoch_float, human_readable_str).
-    """
-    now = time.time()
-    return now, datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _is_basic_types(values: Any) -> bool:
@@ -119,18 +92,20 @@ CompactDumper.add_representer(dict, _represent_dict)
 CompactDumper.add_representer(list, _represent_list)
 
 
-def load_yaml(file_path: Union[str, Path]) -> dict:
+def load_yaml(file_path: Union[str, Path], *, raw: bool = False) -> dict:
     """Load a YAML file and return its contents as a dict.
 
     Args:
         file_path: Path to the YAML file.
+        raw: Keep every scalar as the string written in the file, with no int, float or
+            date resolution (YAML 1.1 would read ``000730`` as the octal number 472).
 
     Returns:
         Parsed YAML content as dict. Returns empty dict on error.
     """
     try:
         with open(file_path, "r", encoding="utf-8") as f:
-            result = yaml.load(f, Loader=_SafeLoader)
+            result = yaml.load(f, Loader=_BaseLoader if raw else _SafeLoader)
             return result if isinstance(result, dict) else {}
     except (OSError, yaml.YAMLError):
         return {}
@@ -160,25 +135,10 @@ def save_yaml(file_path: Union[str, Path], data: Any, *, sort_keys: bool = False
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(content)
         return True
-    except (OSError, yaml.YAMLError):
+    except (OSError, yaml.YAMLError) as exc:
+        # Single low-level write point: surfacing it covers every persistence
+        # failure (cache, calibration, labels) that callers otherwise drop silently.
+        log_warning(f"Failed to write YAML to {file_path}: {exc}", "YAML")
         return False
 
 
-def dumps_yaml(data: Any, *, sort_keys: bool = False) -> str:
-    """Serialize data to a YAML string with compact formatting.
-
-    Args:
-        data: Data structure to serialize.
-        sort_keys: Whether to sort dictionary keys.
-
-    Returns:
-        YAML string representation.
-    """
-    return yaml.dump(
-        data,
-        Dumper=CompactDumper,
-        default_flow_style=False,
-        sort_keys=sort_keys,
-        allow_unicode=True,
-        width=5000,
-    )

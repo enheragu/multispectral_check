@@ -1,4 +1,4 @@
-"""Label services for multiespectral annotation system.
+"""Label services for multispectral annotation system.
 
 Provides:
 - LabelService: Main orchestrator for all label operations

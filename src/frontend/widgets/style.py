@@ -19,6 +19,7 @@ TEXT_TITLE = "#0f1115"
 TEXT_LIGHT = "#1c2230"
 TEXT_SECONDARY = "#444444"  # muted / helper text
 TEXT_CAPTION = "#666666"    # small captions and hints
+TEXT_ERROR = "#a61b1b"      # results that need attention (e.g. an unreliable calibration)
 BODY_FONT_SIZE = "14.5px"
 HEADING_FONT_SIZE = 16.0
 MENU_BG = "#2d333d"
@@ -61,6 +62,13 @@ CHART_AXIS_QCOLOR = QColor(CHART_AXIS_COLOR)
 CHART_PLOT_BG_QCOLOR = QColor(CHART_PLOT_BG)
 CHART_BG_QCOLOR = QColor(CARD_BG)
 CHART_PLACEHOLDER_QCOLOR = QColor("#999999")  # "no data" borders and placeholder outlines
+
+# Per-channel chart colors: LWIR = warm red, Visible = cool blue.
+# The *_FILL variants add alpha for translucent coverage/scatter overlays.
+LWIR_CHART_QCOLOR = QColor(220, 60, 60)
+VISIBLE_CHART_QCOLOR = QColor(60, 120, 220)
+LWIR_CHART_FILL_QCOLOR = QColor(220, 60, 60, 50)
+VISIBLE_CHART_FILL_QCOLOR = QColor(60, 120, 220, 50)
 
 SECTION_TITLE_STYLE = (
     f"font-size: 12.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.55px;"

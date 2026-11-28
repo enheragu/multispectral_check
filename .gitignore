@@ -5,4 +5,10 @@
 logs
 .coverage_data
 .coverage
-TODO.md*.pt
+htmlcov
+htmlcov_usage_*
+.coverage_usage
+coverage_*.tar.gz
+reports
+TODO.md
+*.pt

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from backend.services.filter_modes import FILTER_ALL
 from common.log_utils import log_debug
 
 if TYPE_CHECKING:
@@ -65,8 +66,6 @@ class NavigationController(QObject):
             return False
         if not self._navigate(-1, step):
             filter_mode = self._get_filter_mode()
-            # Import here to avoid circular dependency
-            from backend.services.filter_modes import FILTER_ALL
             if filter_mode != FILTER_ALL:
                 self.navigationBlocked.emit(f"No previous {message_label}.")
             return False
@@ -86,8 +85,6 @@ class NavigationController(QObject):
             return False
         if not self._navigate(1, step):
             filter_mode = self._get_filter_mode()
-            # Import here to avoid circular dependency
-            from backend.services.filter_modes import FILTER_ALL
             if filter_mode != FILTER_ALL:
                 self.navigationBlocked.emit(f"No more {message_label}.")
             return False
@@ -133,7 +130,6 @@ class NavigationController(QObject):
             return False
 
         filter_mode = self._get_filter_mode()
-        from backend.services.filter_modes import FILTER_ALL
 
         # No filter - simple circular navigation
         if filter_mode == FILTER_ALL:
@@ -181,7 +177,6 @@ class NavigationController(QObject):
             Tuple of (current_index_in_filtered, total_filtered_count)
         """
         filter_mode = self._get_filter_mode()
-        from backend.services.filter_modes import FILTER_ALL
 
         total = self.session.total_pairs()
         if filter_mode == FILTER_ALL or total == 0:

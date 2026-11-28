@@ -238,10 +238,8 @@ class OverlayOrchestrator(QObject):
             stereo_error = None
             lwir_corners_primary = None
             lwir_meta_primary = None
-            lwir_corners_secondary = None
             vis_corners_primary = None
             vis_meta_primary = None
-            vis_corners_secondary = None
 
         # Render LWIR with overlays
         # Pass corners based on display mode - transformation happens inside render

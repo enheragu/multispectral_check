@@ -83,17 +83,20 @@ def main() -> int:
     def detect(base: str):
         lw = _channel_path(dataset, "lwir", base)
         vs = _channel_path(dataset, "visible", base)
-        results, corners = analyze_pair_from_paths(base, lw, vs, pattern)
-        return base, results, corners
+        # Per-channel exceptions are logged (with traceback) inside analyze_pair_from_paths.
+        results, corners, errors = analyze_pair_from_paths(base, lw, vs, pattern)
+        return base, results, corners, errors
 
-    stats = {"both": 0, "lwir_only": 0, "visible_only": 0, "none": 0, "saved": 0}
+    stats = {"both": 0, "lwir_only": 0, "visible_only": 0, "none": 0, "saved": 0, "errors": 0}
     start = time.perf_counter()
     bar = tqdm(total=len(bases), unit="img", ncols=100) if tqdm else None
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(detect, b) for b in bases]
         for fut in as_completed(futures):
-            base, results, corners = fut.result()
+            base, results, corners, errors = fut.result()
+            if errors:
+                stats["errors"] += 1
             lw_ok = results.get("lwir") is True
             vs_ok = results.get("visible") is True
             if lw_ok and vs_ok:
@@ -120,6 +123,8 @@ def main() -> int:
         f"(both={stats['both']}, lwir_only={stats['lwir_only']}, visible_only={stats['visible_only']}, "
         f"none={stats['none']})"
     )
+    if stats["errors"]:
+        print(f"WARNING: {stats['errors']} bases had detection errors (traceback in the log above).")
     print(f"Corner files written to: {calib_dir}")
     print("Open the dataset in the GUI — bases with corner files are auto-marked as calibration candidates.")
     return 0

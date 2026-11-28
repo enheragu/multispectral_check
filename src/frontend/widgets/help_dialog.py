@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
 
 from frontend.resources import icon_path
 from config import APP_DESCRIPTION, APP_NAME, APP_VERSION, ISSUES_URL, REPO_URL, SUPPORT_EMAIL
-from frontend.utils.ui_messages import (
+from common.ui_messages import (
     HELP_CONTEXT_MENUS,
     HELP_DATASET_VIEW,
     HELP_MENU_SECTIONS,
@@ -87,13 +87,11 @@ class HelpDialog(QDialog):
         # ============ MENUS SECTION ============
         content_layout.addWidget(self._major_section_header("Menus"))
 
-        # Menus in menubar order: File, View, Workspace, Dataset, Calibration, Labelling, Help
-        menu_order = ["File", "View", "Workspace", "Dataset", "Calibration", "Labelling", "Help"]
-        menu_dict = {title: entries for title, entries in HELP_MENU_SECTIONS}
-        for menu_name in menu_order:
-            if menu_name in menu_dict:
-                content_layout.addWidget(self._section_header(f"{menu_name} Menu"))
-                content_layout.addWidget(self._build_entry_group(menu_dict[menu_name]))
+        # HELP_MENU_SECTIONS lists the menus in menu bar order: File, Workspace, View, Dataset,
+        # Calibration, Labelling, Help (Workspace is inserted before View at runtime).
+        for menu_name, entries in HELP_MENU_SECTIONS:
+            content_layout.addWidget(self._section_header(f"{menu_name} Menu"))
+            content_layout.addWidget(self._build_entry_group(entries))
 
         # ============ SHORTCUTS SECTION ============
         content_layout.addWidget(self._major_section_header("Keyboard Shortcuts"))
@@ -104,9 +102,8 @@ class HelpDialog(QDialog):
         contact_box, contact_layout = style.make_panel("contact_box", margins=(10, 8, 10, 8))
         contact = QLabel(
             f'Maintainer: <a href="mailto:{SUPPORT_EMAIL}">{SUPPORT_EMAIL}</a><br>'
-            'Repository: <a href="https://github.com/enheragu/multiespectral_check">'
-            'github.com/enheragu/multiespectral_check</a><br>'
-            'Issues: <a href="https://github.com/enheragu/multiespectral_check/issues">'
+            f'Repository: <a href="{REPO_URL}">{REPO_URL.removeprefix("https://")}</a><br>'
+            f'Issues: <a href="{ISSUES_URL}">'
             'Report a problem or request a feature</a>',
             contact_box,
         )

@@ -10,8 +10,9 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 
+from backend.services.calibration.outlier_rejection import compute_reject_threshold, unreliable_reason
 from backend.services.dataset_session import DatasetSession
-from common.log_utils import log_info
+from common.log_utils import log_debug, log_info, log_warning
 from common.yaml_utils import load_yaml, save_yaml
 from config import get_config
 
@@ -136,18 +137,13 @@ class _CalibrationSolverTask(QRunnable):
             finite = [e for e in view_err if np.isfinite(e)]
             if not finite:
                 break
-            # Ceiling-first: drop absolute-absurd views BEFORE the robust stats so gross outliers
-            # don't inflate median/MAD and loosen the band. This makes the descent more aggressive;
-            # the per-view floor still protects genuinely low-error views.
-            plausible = [e for e in finite if e <= config.intrinsic_reject_ceiling_px] or finite
-            med = float(np.median(plausible))
-            mad = float(np.median([abs(e - med) for e in plausible]))
-            threshold = min(
-                max(
-                    med + config.intrinsic_reject_k_mad * 1.4826 * mad,
-                    config.intrinsic_reject_floor_px,
-                ),
-                config.intrinsic_reject_ceiling_px,
+            # Ceiling-first robust band (shared with the extrinsic solve): drop absurd
+            # views before computing median/MAD so they don't loosen the cutoff.
+            threshold = compute_reject_threshold(
+                view_err,
+                k_mad=config.intrinsic_reject_k_mad,
+                floor_px=config.intrinsic_reject_floor_px,
+                ceiling_px=config.intrinsic_reject_ceiling_px,
             )
             keep = [i for i, e in zip(active, view_err) if e <= threshold]
             if (
@@ -180,15 +176,23 @@ class _CalibrationSolverTask(QRunnable):
                 per_view_errors[base] = float(np.sqrt(np.mean(reproj ** 2)))
 
         # Return clean calibration data + errors separately
+        calibration = {
+            "camera_matrix": camera_matrix.tolist(),
+            "distortion": distortion.reshape(-1).tolist(),
+            "image_size": list(image_size),
+            "samples": len(active),
+            "rejected_views": len(rejected_ids),
+            "reprojection_error": float(retval),
+        }
+        reason = unreliable_reason(
+            float(retval), ceiling_px=config.intrinsic_reject_ceiling_px, kept=len(active), unit="views"
+        )
+        calibration["reliable"] = reason is None
+        if reason:
+            calibration["unreliable_reason"] = reason
+            log_warning(f"Intrinsic calibration ({channel}) flagged as unreliable: {reason}", "CALIB")
         return {
-            "calibration": {
-                "camera_matrix": camera_matrix.tolist(),
-                "distortion": distortion.reshape(-1).tolist(),
-                "image_size": list(image_size),
-                "samples": len(active),
-                "rejected_views": len(rejected_ids),
-                "reprojection_error": float(retval),
-            },
+            "calibration": calibration,
             "per_view_errors": per_view_errors,
             "rejected_views": rejected_ids,
         }
@@ -237,9 +241,10 @@ class _CalibrationSolverTask(QRunnable):
                                     "reprojection_error": solved["calibration"]["reprojection_error"],
                                     "rejected_views": solved.get("rejected_views", []),
                                 }
-                        except Exception:
-                            # Channel failed, continue with other
-                            pass
+                        except Exception as exc:  # noqa: BLE001
+                            # Channel failed; continue with the other, but log so a
+                            # channel silently missing from the output is diagnosable.
+                            log_warning(f"Calibration channel '{channel}' failed: {exc}", "CALIB")
             else:
                 # Single channel - run sequentially
                 for channel, channel_samples in channels_to_solve:
@@ -284,8 +289,10 @@ class _CalibrationSolverTask(QRunnable):
                     matrices={ch: v for ch, v in final_payload.get("channels", {}).items()},
                     file_metadata=final_payload,
                 )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                # Report cache is a non-essential chart pre-compute; the calibration
+                # itself already succeeded and was saved.
+                log_debug(f"Report cache pre-compute failed (non-fatal): {exc}", "CALIB")
 
             # Save errors to separate cache file (hidden)
             errors_path = self.dataset_path / config.calibration_errors_filename

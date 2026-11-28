@@ -13,14 +13,15 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 
+from backend.services.calibration.outlier_rejection import compute_reject_threshold, unreliable_reason
 from backend.services.dataset_session import DatasetSession
-from common.log_utils import log_info
+from common.log_utils import log_info, log_warning
 from common.yaml_utils import load_yaml, save_yaml
 from config import get_config
 
 try:  # pragma: no cover - optional dependency
-    import cv2  # type: ignore
-    import numpy as np  # type: ignore
+    import cv2
+    import numpy as np
 except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore
     np = None  # type: ignore
@@ -300,18 +301,13 @@ class _CalibrationExtrinsicTask(QRunnable):
                 finite = [e for e in errs if np.isfinite(e)]
                 if not finite:
                     break
-                # Ceiling-first: drop absolute-absurd pairs BEFORE the robust stats so gross outliers
-                # don't inflate median/MAD and loosen the band. More aggressive descent; the per-pair
-                # floor still protects genuinely low-error pairs.
-                plausible = [e for e in finite if e <= config.extrinsic_reject_ceiling_px] or finite
-                med = float(np.median(plausible))
-                mad = float(np.median([abs(e - med) for e in plausible]))
-                threshold = min(
-                    max(
-                        med + config.extrinsic_reject_k_mad * 1.4826 * mad,
-                        config.extrinsic_reject_floor_px,
-                    ),
-                    config.extrinsic_reject_ceiling_px,
+                # Ceiling-first robust band (shared with the intrinsic solve): drop absurd
+                # pairs before computing median/MAD so they don't loosen the cutoff.
+                threshold = compute_reject_threshold(
+                    errs,
+                    k_mad=config.extrinsic_reject_k_mad,
+                    floor_px=config.extrinsic_reject_floor_px,
+                    ceiling_px=config.extrinsic_reject_ceiling_px,
                 )
                 keep = [i for i, e in zip(active, errs) if e <= threshold]
                 if (
@@ -392,6 +388,13 @@ class _CalibrationExtrinsicTask(QRunnable):
                 "reprojection_error": reproj_rms,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
+            reason = unreliable_reason(
+                reproj_rms, ceiling_px=config.extrinsic_reject_ceiling_px, kept=len(active), unit="pairs"
+            )
+            calibration_payload["reliable"] = reason is None
+            if reason:
+                calibration_payload["unreliable_reason"] = reason
+                log_warning(f"Extrinsic calibration flagged as unreliable: {reason}", "CALIB")
 
             # Save clean extrinsic file
             enriched = self._persist_results(calibration_payload)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 import os
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
@@ -12,13 +13,13 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import (QObject, QRunnable, Qt, QThreadPool, QTimer,
                           pyqtSignal)
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtGui import QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                              QDialog, QDialogButtonBox, QHBoxLayout,
                              QHeaderView, QInputDialog, QLabel, QMessageBox,
                              QPlainTextEdit, QPushButton, QSizePolicy,
-                             QTableWidget, QTableWidgetItem, QVBoxLayout,
-                             QWidget)
+                             QStackedWidget, QTableWidget, QTableWidgetItem,
+                             QVBoxLayout, QWidget)
 from tqdm import tqdm
 
 from backend.services.cache_writer import write_cache_payload
@@ -30,9 +31,13 @@ from backend.services.workspace_inspector import (WorkspaceDatasetInfo,
                                                   save_dataset_note,
                                                   scan_workspace)
 from backend.services.workspace_manager import WorkspaceManager
-from common.log_utils import log_debug, log_info, log_perf, log_warning
-from config import get_config
+from common.log_utils import log_debug, log_error, log_info, log_perf, log_warning
+from common.ui_messages import reset_warning_message
+from config import REPO_URL, get_config
+from frontend.resources import icon_path
 from frontend.widgets import style
+
+GETTING_STARTED_URL = f"{REPO_URL}/blob/main/docs/GETTING_STARTED.md"
 
 
 class _ScanSignals(QObject):
@@ -61,11 +66,13 @@ class _ScanWorker(QRunnable):
 class _SweepSignals(QObject):
     progress = pyqtSignal(int, int, str)
     finished = pyqtSignal(int, int, int, int, int, int, int)
+    failed = pyqtSignal(str)
 
 
 class _ResetSignals(QObject):
     progress = pyqtSignal(int, int, str)
     finished = pyqtSignal(int, int)
+    failed = pyqtSignal(str)
 
 
 class _WorkspaceSweepWorker(QRunnable):
@@ -95,6 +102,19 @@ class _WorkspaceSweepWorker(QRunnable):
         self._cancelled = True
 
     def run(self) -> None:
+        # The panel and the viewer wait for "finished" to end the operation, so it is
+        # emitted even when the sweep stops with an error.
+        try:
+            self._sweep()
+        except Exception as exc:  # noqa: BLE001
+            log_error(f"Workspace sweep failed:\n{traceback.format_exc()}", "WorkspaceSweep")
+            try:
+                self.signals.failed.emit(str(exc))
+                self.signals.finished.emit(0, 0, 0, 0, 0, 0, 0)
+            except RuntimeError:
+                pass
+
+    def _sweep(self) -> None:
         """Execute sweep across workspace using batch_operations module."""
         from backend.services.batch_operations import (
             SweepConfig, run_sweeps_on_session, BatchSweepResult
@@ -229,7 +249,7 @@ class _WorkspaceSweepWorker(QRunnable):
                         position=pos,
                         leave=False,
                         ncols=120,
-                        dynamic_miniters=False,
+                        miniters=1,  # fixed refresh step; tqdm rejects "dynamic_miniters"
                         mininterval=0.5,
                         bar_format='{desc} {percentage:3.0f}%|{bar:30}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]'
                     )
@@ -360,6 +380,18 @@ class _WorkspaceResetWorker(QRunnable):
         self._cancelled = True
 
     def run(self) -> None:
+        # As for the sweep: "finished" is emitted even when the reset stops with an error.
+        try:
+            self._reset()
+        except Exception as exc:  # noqa: BLE001
+            log_error(f"Workspace reset failed:\n{traceback.format_exc()}", "WorkspaceReset")
+            try:
+                self.signals.failed.emit(str(exc))
+                self.signals.finished.emit(0, 0)
+            except RuntimeError:
+                pass
+
+    def _reset(self) -> None:
         reset_start = time.perf_counter()
         try:
             self.signals.progress.emit(0, 1, "Scanning workspace…")
@@ -473,6 +505,12 @@ class _SweepConfirmDialog(QDialog):
 
 class WorkspacePanel(QWidget):
     refreshed = pyqtSignal(int, int)  # datasets, collections
+    # Around each operation that writes dataset caches or moves files. writeStarted lists
+    # the folders the operation may change (the workspace, or one dataset); every
+    # writeStarted is followed by one writeFinished.
+    writeStarted = pyqtSignal(list)
+    writeFinished = pyqtSignal()
+    noteSaved = pyqtSignal(object, str)  # dataset folder, note as saved
     def __init__(
         self,
         parent: QWidget,
@@ -509,6 +547,7 @@ class WorkspacePanel(QWidget):
         self._closing = False
         self._has_loaded = False
         self._sweep_in_progress = False  # CRITICAL: Prevent refresh during sweeps
+        self._operation_error: Optional[str] = None  # set by a worker that failed
         self._note_timer = QTimer(self)
         self._note_timer.setSingleShot(True)
         self._note_timer.setInterval(800)
@@ -680,7 +719,19 @@ class WorkspacePanel(QWidget):
         self._reserved_banner.setVisible(True)
 
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
+        # Page 0 holds the workspace table and notes; page 1 is the start screen shown until a
+        # workspace is chosen (first launch).
+        self._stack = QStackedWidget(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self._stack)
+        content = QWidget(self._stack)
+        self._stack.addWidget(content)
+        self._on_start_open: Optional[Callable[[], None]] = None
+        self._start_screen = self._build_start_screen()
+        self._stack.addWidget(self._start_screen)
+
+        layout = QVBoxLayout(content)
         self.path_label = QLabel(f"Workspace: {self.workspace_dir}")
         font = self.path_label.font()
         font.setBold(True)
@@ -756,7 +807,75 @@ class WorkspacePanel(QWidget):
         self.note_status.setStyleSheet("color: #4b5563; font-size: 12px;")
         layout.addWidget(self.note_status)
 
+    def _build_start_screen(self) -> QWidget:
+        """Cover shown in place of the table until a workspace is chosen (first launch)."""
+        screen = QWidget(self._stack)
+        screen.setObjectName("workspace_start_screen")
+        box = QVBoxLayout(screen)
+        box.setSpacing(14)
+        box.addStretch(2)
+
+        banner = QPixmap(icon_path("banner.png"))
+        if not banner.isNull():
+            image = QLabel(screen)
+            image.setPixmap(banner.scaledToWidth(560, Qt.TransformationMode.SmoothTransformation))
+            image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            box.addWidget(image)
+            box.addSpacing(10)
+
+        title = QLabel("Open a workspace to start", screen)
+        title.setStyleSheet(style.heading_style(20))
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        box.addWidget(title)
+
+        hint = QLabel(
+            "A workspace is a folder with your datasets, each with lwir/ and visible/ subfolders, "
+            "optionally grouped into collections.",
+            screen,
+        )
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setStyleSheet(f"color: {style.TEXT_SECONDARY}; font-size: {style.BODY_FONT_SIZE};")
+        box.addWidget(hint)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        self.start_open_button = QPushButton("Open workspace…", screen)
+        self.start_open_button.setObjectName("start_open_button")
+        self.start_open_button.setStyleSheet(style.scoped_button_style("start_open_button"))
+        self.start_open_button.clicked.connect(self._handle_start_open)
+        button_row.addWidget(self.start_open_button)
+        button_row.addStretch(1)
+        box.addLayout(button_row)
+
+        guide = QLabel(f'New here? Read the <a href="{GETTING_STARTED_URL}">getting started guide</a>.', screen)
+        guide.setOpenExternalLinks(True)
+        guide.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        guide.setStyleSheet(f"color: {style.TEXT_CAPTION}; font-size: {style.BODY_FONT_SIZE};")
+        box.addWidget(guide)
+
+        box.addStretch(3)
+        return screen
+
+    def show_start_screen(self, on_open_workspace: Callable[[], None]) -> None:
+        """Show the start screen instead of the table; its button calls `on_open_workspace`."""
+        self._on_start_open = on_open_workspace
+        self._stack.setCurrentWidget(self._start_screen)
+
+    def hide_start_screen(self) -> None:
+        self._stack.setCurrentIndex(0)
+
+    def is_start_screen_shown(self) -> bool:
+        return self._stack.currentWidget() is self._start_screen
+
+    def _handle_start_open(self) -> None:
+        if self._on_start_open is not None:
+            self._on_start_open()
+
     def _refresh(self) -> None:
+        if self.is_start_screen_shown():
+            # No workspace chosen yet: nothing to scan (it would scan the current folder).
+            return
         log_info("Refresh requested, scheduling scan...", "WORKSPACE")
 
         self._has_loaded = True
@@ -896,6 +1015,7 @@ class WorkspacePanel(QWidget):
         delete_marked: bool,
         restore_all: bool,
     ) -> None:
+        self.writeStarted.emit([self.workspace_dir])
         # Cancel any existing sweep before starting a new one
         self._cancel_sweep()
         worker = _WorkspaceSweepWorker(
@@ -908,6 +1028,7 @@ class WorkspacePanel(QWidget):
             run_patterns=run_patterns,
         )
         worker.signals.progress.connect(self._handle_sweep_progress)
+        worker.signals.failed.connect(self._handle_operation_failed)
         worker.signals.finished.connect(self._handle_sweep_finished)
         self._sweep_workers.append(worker)
         self._sweep_cancelled = False
@@ -926,10 +1047,12 @@ class WorkspacePanel(QWidget):
             self.thread_pool.start(worker)
 
     def _start_reset(self) -> None:
+        self.writeStarted.emit([self.workspace_dir])
         self._cancel_reset()
         leaves = [info for info in self._infos if not info.is_collection]
         worker = _WorkspaceResetWorker(self.workspace_dir)
         worker.signals.progress.connect(self._handle_reset_progress)
+        worker.signals.failed.connect(self._handle_operation_failed)
         worker.signals.finished.connect(self._handle_reset_finished)
         self._reset_workers.append(worker)
         self._reset_cancelled = False
@@ -952,7 +1075,7 @@ class WorkspacePanel(QWidget):
     def _handle_sweep_progress(self, idx: int, total: int, label: str) -> None:
         if self._sweep_updater:
             self._sweep_updater(idx, total)
-        self.path_label.setText(f"Workspace: {self.workspace_dir} — {label}")
+        self.path_label.setText(f"Workspace: {self.workspace_dir}  ·  {label}")
 
     def _handle_sweep_finished(
         self,
@@ -973,7 +1096,10 @@ class WorkspacePanel(QWidget):
               f"deleted={deleted}, duplicates={duplicates}, blurry={blurry}, motion={motion}, patterns={patterns}", "WORKSPACE")
 
         self._cleanup_sweep_state()
+        self.writeFinished.emit()
         self.path_label.setText(f"Workspace: {self.workspace_dir}")
+        if self._show_operation_error("Workspace sweep"):
+            return
         if self._sweep_cancelled:
             self._sweep_cancelled = False
             log_info("Sweep was cancelled, refreshing table...", "WORKSPACE")
@@ -1001,11 +1127,14 @@ class WorkspacePanel(QWidget):
     def _handle_reset_progress(self, idx: int, total: int, label: str) -> None:
         if self._reset_updater:
             self._reset_updater(idx, total)
-        self.path_label.setText(f"Workspace: {self.workspace_dir} — {label}")
+        self.path_label.setText(f"Workspace: {self.workspace_dir}  ·  {label}")
 
     def _handle_reset_finished(self, success: int, failures: int) -> None:
         self._cleanup_reset_state()
+        self.writeFinished.emit()
         self.path_label.setText(f"Workspace: {self.workspace_dir}")
+        if self._show_operation_error("Reset workspace"):
+            return
         if self._reset_cancelled:
             self._reset_cancelled = False
             self._refresh()
@@ -1016,6 +1145,19 @@ class WorkspacePanel(QWidget):
             f"Reset finished. Success: {success}; Failed: {failures}.",
         )
         self._refresh()
+
+    def _handle_operation_failed(self, message: str) -> None:
+        # Delivered just before "finished" of the same worker.
+        self._operation_error = message
+
+    def _show_operation_error(self, title: str) -> bool:
+        """Show the error of a sweep or reset that stopped. Returns True if there was one."""
+        message, self._operation_error = self._operation_error, None
+        if message is None:
+            return False
+        QMessageBox.warning(self, title, f"The operation stopped with an error:\n{message}")
+        self._refresh()
+        return True
 
     def _cleanup_sweep_state(self) -> None:
         if self._sweep_updater and self._progress_tracker:
@@ -1194,6 +1336,7 @@ class WorkspacePanel(QWidget):
         info = self._infos[self._selected_index]
         note = self.note_edit.toPlainText()
         save_dataset_note(info.path, note)
+        self.noteSaved.emit(info.path, note.strip())  # save_dataset_note stores it stripped
         # replace() preserves every other field (labels_total, stats, …); rebuilding the dataclass
         # by hand silently dropped fields like labels_total to their defaults.
         self._infos[self._selected_index] = replace(info, note=note)
@@ -1215,10 +1358,7 @@ class WorkspacePanel(QWidget):
         msg = QMessageBox(self)
         msg.setWindowTitle("Reset dataset (dangerous)")
         msg.setIcon(QMessageBox.Icon.Warning)
-        msg.setText(
-            "This will restore trashed images, clear labels/marks/calibration, and wipe cached state.\n"
-            "Re-run sweeps after reset. Continue?"
-        )
+        msg.setText(f"{reset_warning_message()}\nRe-run sweeps after reset. Continue?")
         msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         msg.setDefaultButton(QMessageBox.StandardButton.No)
         if msg.exec() != QMessageBox.StandardButton.Yes:
@@ -1231,11 +1371,17 @@ class WorkspacePanel(QWidget):
         if not ok or text.strip() != dataset_name:
             QMessageBox.information(self, "Reset dataset", "Confirmation text did not match. Reset cancelled.")
             return
-        session = DatasetSession()
-        if not session.load(info.path):
+        self.writeStarted.emit([info.path])
+        try:
+            session = DatasetSession()
+            loaded = session.load(info.path)
+            reset_ok = loaded and session.reset_dataset_pristine()
+        finally:
+            self.writeFinished.emit()
+        if not loaded:
             QMessageBox.warning(self, "Reset dataset", "Could not load dataset.")
             return
-        if not session.reset_dataset_pristine():
+        if not reset_ok:
             QMessageBox.warning(self, "Reset dataset", "Reset failed.")
             return
         QMessageBox.information(self, "Reset dataset", "Dataset reset to pristine state. Re-run sweeps as needed.")
@@ -1256,9 +1402,7 @@ class WorkspacePanel(QWidget):
         msg = QMessageBox(self)
         msg.setWindowTitle("Reset entire workspace")
         msg.setIcon(QMessageBox.Icon.Warning)
-        msg.setText(
-            "This will reset every dataset: restore trashed images, clear labels/marks/calibration, and wipe cached state."
-        )
+        msg.setText(reset_warning_message(every_dataset=True))
         msg.setInformativeText("This cannot be undone. Continue?")
         msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         msg.setDefaultButton(QMessageBox.StandardButton.No)

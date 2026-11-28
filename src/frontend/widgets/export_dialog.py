@@ -459,7 +459,7 @@ class ExportDialog(QDialog):
                 self,
                 "Export",
                 "No datasets selected. Datasets without calibration are skipped when "
-                "alignment is requested — uncheck FOV alignment to include them.",
+                "alignment is requested. Uncheck FOV alignment to include them.",
             )
             return None
 
@@ -546,7 +546,7 @@ class ExportDialog(QDialog):
             if skipped_no_calib or errored:
                 detail_lines = []
                 if skipped_no_calib:
-                    detail_lines.append("Skipped — no calibration available:")
+                    detail_lines.append("Skipped (no calibration available):")
                     detail_lines.extend(f"  • {r.relative_path}" for r in skipped_no_calib)
                 if errored:
                     detail_lines.append("\nFailed during export:")

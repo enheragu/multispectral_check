@@ -57,6 +57,8 @@ class UIEventHandler(QObject):
         calibration_sequence: str,
         reason_shortcuts: Dict[str, str],
         reason_handler: Callable[[str], None],
+        rerun_detection_sequence: str,
+        rerun_detection: Callable[[], None],
     ) -> None:
         """Register keyboard shortcuts for marking operations.
 
@@ -66,6 +68,8 @@ class UIEventHandler(QObject):
             calibration_sequence: Key sequence for calibration toggle (e.g., "Ctrl+Shift+C")
             reason_shortcuts: Map of reason -> key sequence
             reason_handler: Callback that receives reason string
+            rerun_detection_sequence: Key sequence for re-running calibration detection
+            rerun_detection: Callback that re-runs detection on the current image
         """
         delete_shortcut = QShortcut(Qt.Key.Key_Delete, self.parent_widget)
         delete_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
@@ -82,6 +86,11 @@ class UIEventHandler(QObject):
         calib_shortcut.activated.connect(toggle_calibration)
         self._shortcuts.append(calib_shortcut)
 
+        rerun_shortcut = QShortcut(QKeySequence(rerun_detection_sequence), self.parent_widget)
+        rerun_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        rerun_shortcut.activated.connect(rerun_detection)
+        self._shortcuts.append(rerun_shortcut)
+
         for reason, sequence in reason_shortcuts.items():
             if not sequence or sequence.lower() == "del":
                 continue
@@ -89,18 +98,3 @@ class UIEventHandler(QObject):
             reason_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
             reason_shortcut.activated.connect(lambda r=reason: reason_handler(r))
             self._shortcuts.append(reason_shortcut)
-
-    def clear_shortcuts(self) -> None:
-        """Clear all registered shortcuts."""
-        for shortcut in self._shortcuts:
-            shortcut.setParent(None)
-            shortcut.deleteLater()
-        self._shortcuts.clear()
-
-    def shortcut_count(self) -> int:
-        """Get number of registered shortcuts.
-
-        Returns:
-            Count of active shortcuts
-        """
-        return len(self._shortcuts)

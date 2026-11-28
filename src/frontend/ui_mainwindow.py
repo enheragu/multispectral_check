@@ -286,6 +286,7 @@ class Ui_MainWindow(object):
         self.action_untag_sync = QtGui.QAction("Untag sync-mismatch", MainWindow)
         self.action_untag_missing = QtGui.QAction("Untag missing-pair", MainWindow)
         self.action_untag_duplicates = QtGui.QAction("Untag duplicates", MainWindow)
+        self.action_untag_pattern = QtGui.QAction("Untag pattern-match", MainWindow)
 
         # Delete submenu
         self.action_delete_menu = QtWidgets.QMenu("Delete marked", self.menu_dataset)
@@ -298,10 +299,12 @@ class Ui_MainWindow(object):
         self.action_restore_sync = QtGui.QAction("Restore sync-mismatch", MainWindow)
         self.action_restore_missing = QtGui.QAction("Restore missing-pair", MainWindow)
         self.action_restore_duplicates = QtGui.QAction("Restore duplicates", MainWindow)
+        self.action_restore_pattern = QtGui.QAction("Restore pattern-match", MainWindow)
         self.action_delete_blurry = QtGui.QAction("Delete blurry images", MainWindow)
         self.action_delete_motion = QtGui.QAction("Delete motion-blur images", MainWindow)
         self.action_delete_duplicates = QtGui.QAction("Delete duplicate images", MainWindow)
         self.action_delete_sync = QtGui.QAction("Delete sync-mismatch images", MainWindow)
+        self.action_delete_pattern = QtGui.QAction("Delete pattern-match images", MainWindow)
 
         # View menu actions
         self.action_toggle_rectified = QtGui.QAction("Undistort images", MainWindow)
@@ -360,6 +363,7 @@ class Ui_MainWindow(object):
         self.action_show_help = QtGui.QAction("See help", MainWindow)
         self.action_show_help.setShortcut(QtGui.QKeySequence("Ctrl+H"))
         self.action_about = QtGui.QAction("About…", MainWindow)
+        self.action_report_problem = QtGui.QAction("Report a problem…", MainWindow)
         self.action_label_config_model = QtGui.QAction("Configure model…", MainWindow)
         self.action_label_config_labels = QtGui.QAction("Configure labels YAML…", MainWindow)
         self.action_label_reload_config = QtGui.QAction("Reload labels config from source", MainWindow)
@@ -396,6 +400,7 @@ class Ui_MainWindow(object):
         self.action_filter_delete_motion = QtGui.QAction("Delete (motion)", MainWindow)
         self.action_filter_delete_sync = QtGui.QAction("Delete (sync)", MainWindow)
         self.action_filter_delete_missing_pair = QtGui.QAction("Delete (missing pair)", MainWindow)
+        self.action_filter_delete_pattern = QtGui.QAction("Delete (pattern)", MainWindow)
         self.action_delete_missing_pair = QtGui.QAction("Delete missing-pair", MainWindow)
         for action in (
             self.action_filter_all,
@@ -410,6 +415,7 @@ class Ui_MainWindow(object):
             self.action_filter_delete_motion,
             self.action_filter_delete_sync,
             self.action_filter_delete_missing_pair,
+            self.action_filter_delete_pattern,
         ):
             action.setCheckable(True)
         self.action_calibration_compute = QtGui.QAction("Compute calibration matrices", MainWindow)
@@ -451,6 +457,7 @@ class Ui_MainWindow(object):
         self.action_delete_motion.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_TrashIcon))
         self.action_delete_sync.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_TrashIcon))
         self.action_delete_missing_pair.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_TrashIcon))
+        self.action_delete_pattern.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_TrashIcon))
 
         # Untag action icons
         self.action_untag_all.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogResetButton))
@@ -459,6 +466,7 @@ class Ui_MainWindow(object):
         self.action_untag_sync.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogResetButton))
         self.action_untag_missing.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogResetButton))
         self.action_untag_duplicates.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogResetButton))
+        self.action_untag_pattern.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogResetButton))
 
         # Restore action icons
         self.action_restore_all.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_BrowserReload))
@@ -467,6 +475,7 @@ class Ui_MainWindow(object):
         self.action_restore_sync.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_BrowserReload))
         self.action_restore_missing.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_BrowserReload))
         self.action_restore_duplicates.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_BrowserReload))
+        self.action_restore_pattern.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_BrowserReload))
 
         # Submenu icons
         self.action_detect_menu.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_MediaPlay))
@@ -503,6 +512,7 @@ class Ui_MainWindow(object):
         self.action_untag_menu.addAction(self.action_untag_sync)
         self.action_untag_menu.addAction(self.action_untag_missing)
         self.action_untag_menu.addAction(self.action_untag_duplicates)
+        self.action_untag_menu.addAction(self.action_untag_pattern)
         self.menu_dataset.addMenu(self.action_untag_menu)
 
         # Delete marked submenu
@@ -513,6 +523,7 @@ class Ui_MainWindow(object):
         self.action_delete_menu.addAction(self.action_delete_sync)
         self.action_delete_menu.addAction(self.action_delete_missing_pair)
         self.action_delete_menu.addAction(self.action_delete_duplicates)
+        self.action_delete_menu.addAction(self.action_delete_pattern)
         self.menu_dataset.addMenu(self.action_delete_menu)
 
         # Restore from trash submenu
@@ -523,6 +534,7 @@ class Ui_MainWindow(object):
         self.action_restore_menu.addAction(self.action_restore_sync)
         self.action_restore_menu.addAction(self.action_restore_missing)
         self.action_restore_menu.addAction(self.action_restore_duplicates)
+        self.action_restore_menu.addAction(self.action_restore_pattern)
         self.menu_dataset.addMenu(self.action_restore_menu)
 
         self.menu_dataset.addSeparator()
@@ -568,6 +580,7 @@ class Ui_MainWindow(object):
         self.menu_filter.addAction(self.action_filter_delete_motion)
         self.menu_filter.addAction(self.action_filter_delete_sync)
         self.menu_filter.addAction(self.action_filter_delete_missing_pair)
+        self.menu_filter.addAction(self.action_filter_delete_pattern)
         self.menu_view.addMenu(self.menu_filter)
         self.menu_calibration.addAction(self.action_auto_calibration_search)
         self.menu_calibration.addAction(self.action_run_calibration)
@@ -599,6 +612,8 @@ class Ui_MainWindow(object):
         self.menu_labelling.addAction(self.action_label_report)
         self.menu_help.addAction(self.action_show_help)
         self.menu_help.addAction(self.action_about)
+        self.menu_help.addSeparator()
+        self.menu_help.addAction(self.action_report_problem)
         self.menubar.addAction(self.menu_file.menuAction())
         self.menubar.addAction(self.menu_view.menuAction())
         self.menubar.addAction(self.menu_dataset.menuAction())

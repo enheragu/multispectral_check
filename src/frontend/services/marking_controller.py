@@ -8,7 +8,10 @@ from PyQt6.QtGui import QKeySequence
 from PyQt6.QtWidgets import QApplication, QMenu
 
 from common.reasons import REASON_CHOICES, REASON_SHORTCUTS, REASON_USER
-from backend.services.dataset_actions import DatasetActions
+from frontend.services.dataset_actions import DatasetActions
+
+# Shown on the "Re-run calibration detection" entry and registered as an application shortcut.
+RERUN_DETECTION_SHORTCUT = "Ctrl+Shift+R"
 
 
 class MarkingController:
@@ -86,7 +89,8 @@ class MarkingController:
             nav_next.setShortcut(QKeySequence("Right Arrow"))
             nav_next.setShortcutVisibleInContextMenu(True)
         menu.addSeparator()
-        current_reason = self.state.cache_data["marks"].get(base)
+        # Marks are stored as {reason, auto}; compare the reason string (as filter_controller does).
+        current_reason = self.state.get_mark_reason(base)
         reason_actions = []
         for reason, label in REASON_CHOICES:
             action = menu.addAction(label)
@@ -109,7 +113,7 @@ class MarkingController:
         if base in self.state.calibration_marked:
             reanalyze_action = menu.addAction("Re-run calibration detection")
             if reanalyze_action is not None:
-                reanalyze_action.setShortcut(QKeySequence("Ctrl+Shift+R"))
+                reanalyze_action.setShortcut(QKeySequence(RERUN_DETECTION_SHORTCUT))
                 reanalyze_action.setShortcutVisibleInContextMenu(True)
         menu.addSeparator()
         labelling_action = menu.addAction("Enter manual labelling mode")
@@ -154,8 +158,7 @@ class MarkingController:
                 self.reconcile_filter_state()
             return
         if reanalyze_action and chosen is reanalyze_action:
-            if self.schedule_calibration_job(base, True):
-                self.status_message(f"Re-running calibration analysis for {base}", 4000)
+            self._rerun_calibration_detection(base)
             return
         if labelling_action and chosen is labelling_action:
             self.enter_labelling_mode()
@@ -169,6 +172,22 @@ class MarkingController:
         if copy_vis_action and chosen is copy_vis_action:
             self._copy_image_path(base, "visible")
             return
+
+    def rerun_calibration_detection_current(self) -> None:
+        """Re-run corner detection on the current image, as the context-menu entry does.
+
+        Like that entry, it only acts on a calibration candidate.
+        """
+        if not self.has_images():
+            return
+        base = self.get_current_base()
+        if not base or base not in self.state.calibration_marked:
+            return
+        self._rerun_calibration_detection(base)
+
+    def _rerun_calibration_detection(self, base: str) -> None:
+        if self.schedule_calibration_job(base, True):
+            self.status_message(f"Re-running calibration analysis for {base}", 4000)
 
     def _copy_image_path(self, base: str, channel: str) -> None:
         """Copy absolute image path to clipboard."""

@@ -1,7 +1,7 @@
 <p align="center">
   <img
     src="../src/frontend/resources/media/banner.png"
-    alt="Multiespectral Check GUI"
+    alt="Multispectral Dataset Viewer"
     width="60%"
   />
 </p>
@@ -9,14 +9,15 @@
 # Design Philosophy
 
 ## Overview
-Management and validation system for multispectral datasets (LWIR + Visible) with calibration, labeling, and quality analysis tools.
+Management and validation system for multispectral (LWIR and visible) datasets, with tools for calibration, labeling, and quality analysis.
 
-This file should be compact with all the design principles and guidelines followed in the codebase, without extensive examples that are already covered in the philosophy explanation.
+This file collects the design principles and guidelines that the codebase follows. Keep it compact, without long examples of what the principles already explain.
+
 ---
 
 ## Why Read This?
 
-This documents the key decisions that make the codebase:
+These are the key decisions that make the codebase:
 - **Maintainable**: Clear ownership, no scattered state
 - **Testable**: Atomic operations, pure backend logic
 - **Performant**: Smart caching, controlled concurrency
@@ -26,16 +27,19 @@ This documents the key decisions that make the codebase:
 ## 1. Architecture: Backend / Frontend / Common
 
 **Clear separation between business logic and GUI**:
-- **backend/**: Business logic. NO UI widgets (`QMessageBox`, `QDialog`, `QFileDialog`, `QMenu`) and NO imports from `frontend.*`. The backend↔frontend decoupling mechanism is **Qt signals** (`pyqtSignal`) plus threading (`QObject`, `QRunnable`, `QThreadPool`): backend emits, frontend connects.
-- **frontend/**: Qt-dependent UI. Widgets, dialogs, user interactions. Delegates logic to backend.
-- **common/**: Shared utilities and constants used by backend AND frontend:
-  - `log_utils.py` - Centralized logging with timestamps
-  - `dict_helpers.py` - Safe navigation of nested dicts
-  - `yaml_utils.py` - `load_yaml`/`save_yaml` and metadata field helpers
-  - `timing.py` - Performance monitoring and decorators
-  - `reasons.py` - `REASON_*` constants, `AUTO_REASONS`, `REASON_CHOICES`/`REASON_STYLES`/`REASON_SHORTCUTS`
+- **backend/**: Business logic. NO UI widgets (`QMessageBox`, `QDialog`, `QFileDialog`, `QMenu`) and NO imports from `frontend.*`. `tests/test_layering.py` enforces this boundary. It fails if any module under `src/backend` imports from `frontend` or from `PyQt6.QtWidgets`. Imaging and core Qt (`QtGui`, `QtCore`) are allowed in the backend. For example, `backend/utils/calibration.py` and `backend/utils/stereo_alignment.py` use `QtGui` (`QPixmap`, `QImage`). The backend↔frontend decoupling mechanism is **Qt signals** (`pyqtSignal`) plus threading (`QObject`, `QRunnable`, `QThreadPool`). The backend emits, and the frontend connects.
+- **frontend/**: Qt-dependent UI. Widgets, dialogs, user interactions. Delegates logic to the backend.
+- **common/**: Shared utilities and constants used by the backend AND the frontend:
+  - `log_utils.py`: centralized logging with timestamps, plus the optional session-log file sink
+  - `dict_helpers.py`: safe navigation of nested dicts
+  - `yaml_utils.py`: `load_yaml`/`save_yaml` and metadata field helpers
+  - `timing.py`: performance monitoring and decorators
+  - `reasons.py`: `REASON_*` constants, `AUTO_REASONS`, `REASON_CHOICES`/`REASON_STYLES`/`REASON_SHORTCUTS`
+  - `crash_reporter.py`: session log, crash bundle on an unhandled exception, and on-demand report bundle
+  - `ui_messages.py`: shared UI strings and message formatters
+  - `cancel_controller.py`: `CancelController`, the registry of cancellable background tasks
 
-**Rule**: If both frontend AND backend use it → goes in `common/`. If only backend → `backend/utils/`.
+**Rule**: `common/` holds modules with no Qt widgets and no imports from `backend` or `frontend`, so any layer can use them, whichever uses them today. Code that depends on backend services goes in `backend/utils/`.
 
 **Type Safety**: Backend has stricter type checking (mypy.ini). Frontend is more permissive due to Qt complexity.
 
@@ -45,7 +49,7 @@ This documents the key decisions that make the codebase:
 
 **Problem**: Distributed state caused inconsistencies, O(n) conversions on every access.
 
-**Solution**: `cache_data` dict is the only mutable source of truth. The full schema is defined once in `viewer_state.py::_empty_cache_data()` (marks, reason_counts, calibration, reproj_errors, extrinsic_errors, overrides, archived, sweep_flags, plus runtime-only `_`-prefixed fields) — read it there, do not duplicate it:
+**Solution**: `cache_data` dict is the only mutable source of truth. The full schema is defined once in `viewer_state.py::_empty_cache_data()` (marks, reason_counts, calibration, reproj_errors, extrinsic_errors, overrides, archived, sweep_flags, plus runtime-only `_`-prefixed fields). Read it there, and do not duplicate it:
 ```python
 cache_data = {
     "marks": {},           # Dict[str, Dict] - base → {reason: str, auto: bool}
@@ -70,8 +74,8 @@ marks:
 **Rules**:
 - Properties are **read-only views** computed from cache_data
 - To modify: access `cache_data` directly, NEVER through properties
-- **Set↔List conversion ONLY in `backend/utils/cache.py`**: `_normalize_dataset_entry()` (List→Set on load) and `serialize_dataset_entry()` (Set→List on save)
-- mypy detects violations (property mutations generate errors)
+- **Set↔List conversion only through `backend/utils/cache.py`**: `_normalize_dataset_entry()` (List→Set on load) and `serialize_dataset_entry()` (Set→List on save), built on `overrides_from_yaml()` and `overrides_to_yaml()`. Code that converts elsewhere (such as the dataset entry kept in the global cache) calls these helpers.
+- mypy flags an assignment to a read-only property. It does not catch in-place changes to the dict or set that a property returns.
 
 ---
 
@@ -80,8 +84,8 @@ marks:
 **Hierarchy**: Workspace (aggregates) → Collection (aggregates) → Dataset (produces)
 
 **Dataset** (low level):
-- ✅ Produces and stores: marks (with embedded auto flag), calibration corners, sweep_flags
-- ✅ Files: `.image_labels.yaml`, `.summary_cache.yaml`, `calibration/*.yaml`
+- ✅ Produces and stores: marks (with embedded auto flag), calibration corners and results, labels, sweep_flags
+- ✅ Files: the dataset-level files listed in [§9](#9-cache-files--persistence)
 
 **Collection** (mid level):
 - ✅ Aggregates child data with namespacing (`child/base`)
@@ -90,6 +94,7 @@ marks:
 
 **Workspace** (high level):
 - ✅ Unified view, coordinates sweeps
+- ✅ Files: workspace settings and the label schema at the workspace root ([§9](#9-cache-files--persistence))
 - ❌ Does NOT modify child data directly
 
 **Implementation**: See `backend/services/collection.py` which encapsulates all aggregation/distribution logic.
@@ -136,6 +141,7 @@ dataset.mark_sweep_done('duplicates')
 - ✅ Whoever produces data, validates and persists it
 - ❌ DO NOT split logically atomic operations
 - Reuse existing functionality. Don't repeat code that could introduce errors when a tested function already exists.
+
 ---
 
 ## 5. Clean Code: Functions with Purpose
@@ -146,16 +152,17 @@ dataset.mark_sweep_done('duplicates')
 **✅ Useful properties**: Derived calculations, complex aggregations.
 **❌ NO**: Getters/setters that only do `return self.x` or `self.x = value`.
 
-**Exception**: read-only properties that expose a `cache_data` slice (Principle 2) are sanctioned even when trivial — they are the typed, read-only access surface over the single source of truth.
+**Exception**: read-only properties that expose a `cache_data` slice (Principle 2) are allowed even when trivial, because they are the typed, read-only access to the single source of truth.
 
 **Rule**: If the function doesn't validate, doesn't transform, and doesn't encapsulate logic → it's probably unnecessary.
 
-We aim to keep code from growing too large in any single file, encapsulating functionality into new objects/files when appropriate. We also avoid having too many files — find a middle ground.
+We aim to keep any single file from growing too large, and move functionality into new objects or files when appropriate. We also avoid having too many files, so find a middle ground.
+
 ---
 
 ## 6. Configuration: Single Source of Truth
 
-**All configuration in `config.py`**: constants, paths, timeouts, limits, magic numbers.
+**All configuration in `config.py`**: user-facing settings, file names, paths, timeouts, and limits, especially any value that more than one module uses. A constant that tunes a single algorithm (such as the chessboard detection thresholds in `backend/utils/calibration.py`) may stay next to its code, named and documented, as long as it is defined only once.
 
 ```python
 # ✅ Direct
@@ -175,7 +182,7 @@ CHESSBOARD_SIZE = config.chessboard_size  # Unnecessary
 
 **Examples in config.py**:
 ```python
-@dataclass
+@dataclass(frozen=True)
 class AppConfig:  # authoritative field list lives in src/config.py::AppConfig
     default_dataset_dir: Path = Path("")
     chessboard_size: Tuple[int, int] = (7, 7)
@@ -228,16 +235,20 @@ def process_data(obj: Optional[Foo]) -> Result:
 **Conversion at boundaries**:
 - Memory: Set[str] (efficiency in lookups)
 - YAML: List[str] (serializable)
-- Conversion ONLY in `backend/utils/cache.py`: `_normalize_dataset_entry()` (load) and `serialize_dataset_entry()` (save)
+- Conversion only through the `backend/utils/cache.py` helpers: `_normalize_dataset_entry()` (load), `serialize_dataset_entry()` (save), and `overrides_from_yaml()` / `overrides_to_yaml()` where another module needs it
 
 ---
 
 ## 9. Cache Files & Persistence
 
 **Storage Layers**:
-- Dataset level: `.image_labels.yaml` (marks, calibration flags), `.summary_cache.yaml` (stats, sweep_flags)
+- Global app cache: `~/.config/multispectral_viewer/cache.yaml` (preferences and recently opened datasets)
+- Workspace root: `.workspace_config.yaml` (workspace settings), `labels_config.yaml` (label schema of the workspace)
+- Dataset level: `.image_labels.yaml` (marks, calibration flags), `.summary_cache.yaml` (stats, sweep_flags), `.labels_summary_cache.yaml` (label counts)
+- Labels: `labels/{lwir,visible}/{base}.yaml` (one file per image and channel)
 - Calibration: `calibration/*.yaml` (corners, image_sizes), `calibration_intrinsic.yaml`, `calibration_extrinsic.yaml` (clean, exportable)
-- Calibration cache: `.calibration_errors_cached.yaml` (per_view_errors, hidden)
+- Calibration cache: `.calibration_errors_cached.yaml` (intrinsic per-view errors and stereo per-pair errors, hidden), `.calibration_report_cache.yaml` (plot data for the calibration report, hidden)
+- Stereo alignment: `.stereo_alignment.yaml` (the active LWIR→visible alignment, written for external tools and never read back by the GUI)
 
 **Separation principle**: Clean calibration files (exportable to other tools) vs hidden cache files (GUI/debug data).
 
@@ -253,12 +264,13 @@ def process_data(obj: Optional[Foo]) -> Result:
 - `progress_lock`: shared counters during sweeps
 
 **Patterns**:
-- ThreadPoolExecutor per task type (calibration, scan, sweep)
-- `max_workers` sized by CPU cores and operation type (I/O vs CPU-bound)
+- Per-image calibration detection and the signature and quality scans run on QThreadPool-based controllers (`BaseQueueController`, `IndexedQueueController`). Per-image detection has its own pool (`ThreadPoolManager.calibration_pool`).
+- A `ThreadPoolExecutor` runs the chessboard enhancers ([CALIBRATION.md](CALIBRATION.md)), the workspace scan, and the workspace sweeps. Some short bounded jobs also use one, such as the two channels of the intrinsic solve, the loading of corner files, and the workspace reset.
+- `max_workers` sized by CPU cores and operation type (I/O vs CPU-bound), from `WorkerLimits` in `thread_pool_manager.py`
 - DatasetSession: one instance per thread, NEVER shared
 - `as_completed()` to process results as they arrive
 
-**Progress Tracking**: 3 tqdm levels (workspace → collection → operation) with fixed positions to avoid overlap
+**Progress Tracking**: two tqdm levels (one workspace bar plus one bar per dataset). Each dataset bar takes a free position from a fixed pool, so the bars do not overlap.
 
 ---
 
@@ -301,26 +313,26 @@ def reason_counts(self) -> Dict[str, int]:
 ```
 
 **Rules**:
-- ❌ NO dead code "just in case" - If it's not used, remove it
+- ❌ NO dead code "just in case". If it's not used, remove it
 - ✅ If something IS legacy and must be kept: document WHY and when it will be removed
 - ✅ When updating code: remove ALL references to old format
 - ✅ Comments that explain WHAT the code does
 
-**Example**: Remove compatibility with old formats when refactoring - code should be current, not carry legacy.
+**Example**: when refactoring, remove compatibility with old formats.
 
 ---
 
 ## 13. Code Quality & Tools
 
-**Commands**: `mypy src/`, `pylint src/`, `pycln src/`
+**Optional tools**: `mypy src/`, `pylint src/`, `pycln src/`. `requirements.txt` installs `pycln` and `vulture`. mypy and pylint are not in it, so install them separately to use them.
 
-**Coverage**: `./scripts/run_debug.sh` (accumulates), `./scripts/coverage_report.sh` (view), `./scripts/coverage_html.sh` (HTML)
+**Coverage**: `./scripts/run_debug.sh` runs the app under coverage and accumulates the data in `.coverage_data/`. In `scripts/coverage/`, `coverage_report.sh` shows that data in the terminal, `coverage_html.sh` turns it into an HTML report, and `coverage_reset.sh` clears it. `./scripts/run_app_coverage.sh` is a separate usage-coverage run, kept per app version, that shows which code real use reaches. For test coverage, see [tests/README.md](../tests/README.md).
 
 **Best Practices**:
-- Imports at top, NO dispersed imports
+- Imports at the top of the module. Two exceptions go inside the function that needs them: optional heavy dependencies (torch and the detection models) and imports that would otherwise create an import cycle
 - Centralized logging (`log_debug`, `log_perf`), NO wrapper functions checking env vars
 - Type annotations on function signatures
-- Magic numbers → `config.py`
+- Magic numbers → `config.py`, or a named constant next to the single algorithm that uses it (see section 6)
 
 ---
 
@@ -335,8 +347,9 @@ def reason_counts(self) -> Dict[str, int]:
 | Scan workspace | `workspace_inspector.py` | backend/services | `scan_workspace()` |
 | Parallel tasks | `thread_pool_manager.py` | backend/services | `get_thread_pool_manager()` |
 | Cache write | `cache_writer.py` | backend/services | `write_cache_payload()` |
-| Set↔List conversion | `cache.py` | **backend/utils/** | `_normalize_dataset_entry()`, `serialize_dataset_entry()` |
+| Set↔List conversion | `cache.py` | **backend/utils/** | `_normalize_dataset_entry()`, `serialize_dataset_entry()`, `overrides_from_yaml()`, `overrides_to_yaml()` |
 | YAML load/save | `yaml_utils.py` | **common/** | `load_yaml()`, `save_yaml()`, `get_metadata_fields()` |
 | Handler registry | `handler_registry.py` | backend/services | `get_handler_registry()` |
 | Delete reasons | `reasons.py` | **common/** | `REASON_*` constants |
+
 ---

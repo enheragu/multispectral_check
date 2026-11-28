@@ -29,6 +29,9 @@ class CalibrationWorkflow(QObject):
 
     calibrationUpdated = pyqtSignal(str)
     calibrationDetectionCompleted = pyqtSignal(str, bool)  # base, has_detection
+    # base, message. Fired for a detection error (one channel or the whole task), always
+    # before that base's calibrationDetectionCompleted. The traceback is already in the log.
+    calibrationDetectionError = pyqtSignal(str, str)
     statusMessage = pyqtSignal(str, int)
 
     def __init__(
@@ -227,9 +230,16 @@ class CalibrationWorkflow(QObject):
         # Emit detection completed signal for progress tracking
         self.calibrationDetectionCompleted.emit(base, has_detection)
 
+    def handle_calibration_channel_errors(self, base: str, errors: Dict[str, str]) -> None:
+        """Report per-channel detection errors (the other channel's result is still kept)."""
+        detail = "; ".join(f"{channel}: {message}" for channel, message in errors.items())
+        self.statusMessage.emit(f"Chessboard detection error for {base} ({detail}), see log", 6000)
+        self.calibrationDetectionError.emit(base, detail)
+
     def handle_calibration_failed(self, base: str, message: str) -> None:
         """Handle calibration failure."""
         self.statusMessage.emit(f"Calibration analysis failed for {base}: {message}", 6000)
+        self.calibrationDetectionError.emit(base, message)
         self.calibrationDetectionCompleted.emit(base, False)
 
     def _sanitize_calibration_payload(

@@ -15,12 +15,16 @@ from PyQt6.QtWidgets import QFileDialog, QMessageBox, QInputDialog
 
 from backend.dataset_loader import DatasetLoader
 from backend.services.cache_service import is_distortion_vector, is_matrix3x3, is_vector3
-from frontend.utils.ui_messages import (
+from backend.services.cache_writer import write_cache_payload
+from backend.services.dataset_session import DatasetSession
+from common.ui_messages import (
+    MSG_LOAD_DATASET_FIRST,
     calibration_removed_message,
     format_move_confirmation,
     format_move_failure,
     format_move_success,
     no_restore_items_message,
+    reset_warning_message,
     restore_prompt_message,
     restored_pairs_message,
 )
@@ -29,6 +33,7 @@ from common.reasons import (
     REASON_DUPLICATE,
     REASON_MOTION,
     REASON_SYNC,
+    reason_matches,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - import guard
@@ -90,7 +95,7 @@ class DatasetActions:
         viewer = self.viewer
         session = viewer.session
         if not session.loader:
-            QMessageBox.information(viewer, "Calibration data", "Load a dataset first.")
+            QMessageBox.information(viewer, "Calibration data", MSG_LOAD_DATASET_FIRST)
             return
         file_path, _ = QFileDialog.getOpenFileName(
             viewer,
@@ -188,15 +193,14 @@ class DatasetActions:
         viewer = self.viewer
         session = viewer.session
         if not session.loader or not session.dataset_path:
-            QMessageBox.information(viewer, "Reset dataset", "Load a dataset first.")
+            QMessageBox.information(viewer, "Reset dataset", MSG_LOAD_DATASET_FIRST)
             return
         dataset_path = Path(session.dataset_path)
         dataset_name = dataset_path.name
         reply = QMessageBox.question(
             viewer,
             "Reset dataset (dangerous)",
-            "This will restore trashed images, clear all labels/marks/calibration, and wipe cached state.\n"
-            "Re-run sweeps after reset. Continue?",
+            f"{reset_warning_message()}\nRe-run sweeps after reset. Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -281,7 +285,7 @@ class DatasetActions:
         marks = state.cache_data["marks"]
         targets = []
         for base, entry in marks.items():
-            if isinstance(entry, dict) and entry.get("reason") == reason:
+            if isinstance(entry, dict) and reason_matches(entry.get("reason"), reason):
                 targets.append(base)
         if not targets:
             QMessageBox.information(viewer, "Delete", "No images marked with that reason.")
@@ -316,7 +320,6 @@ class DatasetActions:
     def _handle_delete_by_reason_finished(self, reason: str, moved: List[str], failed: List[str]) -> None:
         viewer = self.viewer
         session = viewer.session
-        state = viewer.state
         if getattr(viewer, "_is_closing", False) or self._ignore_delete_results:
             self._teardown_delete_job()
             return
@@ -325,13 +328,11 @@ class DatasetActions:
         if not session.loader or loader_ref is not session.loader:
             viewer.statusBar().showMessage("Dataset changed before deletion completed", 6000)
             return
-        calib = state.cache_data.setdefault("calibration", {})
+        # Archive and clear the moved pairs as "Delete selected pairs" does, so a restore
+        # brings their tags back.
+        session.record_deleted_entries(moved)
         for base in moved:
-            state.set_mark_reason(base, None, reason)
-            # Clear calibration data by removing from dict (presence = marked)
-            calib.pop(base, None)
             viewer.invalidate_overlay_cache(base)
-            viewer._evict_pixmap_cache_entry(base)
         viewer._bump_signature_epoch()
         viewer._update_delete_button()
         total = session.total_pairs()
@@ -374,15 +375,22 @@ class DatasetActions:
             pass
         self._teardown_cursor_reset()
 
-    def restore_images(self) -> None:
+    def restore_images(self, reason: Optional[str] = None, reason_label: str = "") -> None:
+        """Restore the trashed pairs of the dataset, or only those deleted with ``reason``."""
         viewer = self.viewer
         session = viewer.session
+        if session.collection is not None:
+            self._restore_collection(reason, reason_label)
+            return
         if not session.loader:
             QMessageBox.information(viewer, "Restore", restore_prompt_message())
             return
-        restored_pairs = session.restore_from_trash()
+        if reason is None:
+            restored_pairs = session.restore_from_trash()
+        else:
+            restored_pairs = session.restore_from_trash_by_reason(reason)
         if restored_pairs == 0:
-            QMessageBox.information(viewer, "Restore", no_restore_items_message())
+            QMessageBox.information(viewer, "Restore", no_restore_items_message(reason_label))
             viewer._update_restore_menu()
             return
         viewer.invalidate_overlay_cache()
@@ -397,8 +405,41 @@ class DatasetActions:
             viewer._show_empty_state()
         viewer._update_delete_button()
         viewer._update_restore_menu()
-        QMessageBox.information(viewer, "Restore", restored_pairs_message(restored_pairs))
+        QMessageBox.information(viewer, "Restore", restored_pairs_message(restored_pairs, reason_label))
         viewer._mark_cache_dirty()
+
+    def _restore_collection(self, reason: Optional[str], reason_label: str) -> None:
+        """Restore the trash of every child dataset of the open collection, each in its own session.
+
+        The collection is saved first and read again afterwards, as around a workspace operation.
+        """
+        viewer = self.viewer
+        collection = viewer.session.collection
+        held = viewer._hold_open_dataset([collection.path])
+        written: List[Path] = []
+        restored_pairs = 0
+        try:
+            for child_dir in collection.child_dirs.values():
+                child = DatasetSession()
+                if not child.load(child_dir):
+                    continue
+                if reason is None:
+                    restored = child.restore_from_trash()
+                else:
+                    restored = child.restore_from_trash_by_reason(reason)
+                if not restored:
+                    continue
+                restored_pairs += restored
+                written.append(child_dir)
+                payload = child.snapshot_cache_payload()
+                if payload:
+                    write_cache_payload(payload)
+        finally:
+            viewer._finish_workspace_write(held, written)
+        if restored_pairs == 0:
+            QMessageBox.information(viewer, "Restore", no_restore_items_message(reason_label))
+            return
+        QMessageBox.information(viewer, "Restore", restored_pairs_message(restored_pairs, reason_label))
 
     def set_calibration_mark(self, base: str, enabled: bool, *, auto: Optional[bool] = None) -> bool:
         """Set or clear calibration mark for a base.
@@ -451,7 +492,9 @@ class DatasetActions:
             has_structure = any((current / name).is_dir() for name in ("lwir", "visible"))
             if has_structure:
                 loader = DatasetLoader(str(current))
-                if not loader.load_dataset():
+                # The loader ignores to_delete/. A dataset whose pairs are all in the trash is not
+                # empty: deleting it would also delete the trashed images, labels and calibration.
+                if not loader.load_dataset() and not loader.has_trashed_images():
                     empty_dirs.append(current)
                 continue
             try:

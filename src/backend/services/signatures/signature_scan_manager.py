@@ -12,7 +12,7 @@ from typing import Callable, Optional, Set
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from backend.services.scans.timed_scan_runner import TimedScanRunner
 
-from frontend.services.ui.cancel_controller import CancelController
+from common.cancel_controller import CancelController
 from backend.services.progress_tracker import ProgressTracker
 from backend.services.signatures.signature_controller import SignatureController
 from backend.services.dataset_session import DatasetSession

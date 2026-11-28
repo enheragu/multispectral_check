@@ -11,8 +11,7 @@ from a worker thread or a script.
 """
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -24,11 +23,7 @@ except ImportError:
     np = None  # type: ignore
 
 from backend.dataset_loader import DatasetLoader
-from backend.services.cache_service import DATASET_CACHE_FILENAME
 from backend.services.export.image_pipeline import (
-    RESOLUTION_DOWNSAMPLE,
-    RESOLUTION_UPSAMPLE,
-    AlignedPair,
     CalibrationBundle,
     TransformParams,
     compute_export_homography,
@@ -42,9 +37,6 @@ from backend.utils.stereo_alignment import compute_auto_parallax
 from common.log_utils import log_debug, log_info, log_warning
 from common.yaml_utils import get_metadata_fields, load_yaml, save_yaml
 from config import get_config
-
-from dataclasses import replace
-
 
 ProgressCB = Callable[[str, int, int], None]   # message, current, total
 CancelCB = Callable[[], bool]                  # returns True if user cancelled
@@ -77,6 +69,10 @@ class DatasetReport:
     skipped_no_calibration: bool = False
     skipped_marked_for_deletion: int = 0
     error: Optional[str] = None
+    # Parallax actually applied to this dataset (auto-computed from its own calibration);
+    # None when parallax correction was off or could not be computed.
+    parallax_h_px: Optional[float] = None
+    parallax_v_px: Optional[float] = None
 
 
 @dataclass
@@ -142,6 +138,9 @@ def run_export(
             # calibration so the export is correct even when the dataset
             # was never opened in the GUI.
             ds_params = _resolve_per_dataset_params(request.params, calib)
+            if ds_params.parallax and ds_params is not request.params:
+                report.parallax_h_px = float(ds_params.parallax_h)
+                report.parallax_v_px = float(ds_params.parallax_v)
 
             loader = DatasetLoader(str(plan.dataset_path))
             if not loader.load_dataset():
@@ -462,12 +461,11 @@ def _load_calibration_for(dataset_path: Path) -> Optional[CalibrationBundle]:
     extrinsic_path = dataset_path / cfg.calibration_extrinsic_filename
 
     ws = get_workspace_config_service()
+    default = ws.get_default_calibration()
     if not intrinsic_path.exists():
-        default = ws.get_default_calibration()
         if default and default.intrinsic_path and default.intrinsic_path.exists():
             intrinsic_path = default.intrinsic_path
     if not extrinsic_path.exists():
-        default = ws.get_default_calibration()
         if default and default.extrinsic_path and default.extrinsic_path.exists():
             extrinsic_path = default.extrinsic_path
 
@@ -504,7 +502,7 @@ def _load_calibration_for(dataset_path: Path) -> Optional[CalibrationBundle]:
 
 def _load_marked_bases(dataset_path: Path) -> set:
     """Return set of bases marked for deletion in .image_labels.yaml."""
-    path = dataset_path / DATASET_CACHE_FILENAME
+    path = dataset_path / get_config().dataset_cache_filename
     if not path.exists():
         return set()
     try:
@@ -550,7 +548,7 @@ def _write_export_info(
     info: Dict[str, Any] = {
         "version": 1,
         **get_metadata_fields(),
-        "tool": "multiespectral_check",
+        "tool": "multispectral_check",
         "source_workspace": str(request.workspace_path),
         "parameters": {
             "channels": list(request.channels),
@@ -560,8 +558,7 @@ def _write_export_info(
                 "parallax": bool(request.params.parallax),
             },
             "resolution_mode": request.params.resolution_mode,
-            "parallax_h_px": float(request.params.parallax_h),
-            "parallax_v_px": float(request.params.parallax_v),
+            # The applied parallax is per dataset (see each entry under "datasets").
             "label_sources": ["manual", "reviewed"],
         },
         "totals": {
@@ -577,6 +574,8 @@ def _write_export_info(
                 "labels_total": r.labels_total,
                 "skipped_no_calibration": r.skipped_no_calibration,
                 "skipped_marked_for_deletion": r.skipped_marked_for_deletion,
+                "parallax_h_px": r.parallax_h_px,
+                "parallax_v_px": r.parallax_v_px,
                 "error": r.error,
             }
             for r in result.datasets

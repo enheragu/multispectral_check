@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from threading import Event
 import time
+import traceback
 from typing import Dict, Iterable, Optional, Tuple
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
@@ -17,6 +18,7 @@ from common.log_utils import log_debug, log_info, log_warning, log_error, log_pe
 
 class CalibrationTaskSignals(QObject):
     completed = pyqtSignal(int, str, dict, dict)
+    channel_errors = pyqtSignal(int, str, dict)  # epoch, base, {channel: message}
     failed = pyqtSignal(int, str, str)
     finished = pyqtSignal(str)
 
@@ -61,7 +63,9 @@ class CalibrationTask(QRunnable):
             if lwir_path is None or vis_path is None:
                 raise FileNotFoundError(f"Missing image path(s) for {self.base}")
             self._ensure_not_cancelled()
-            results, corners = analyze_pair_from_paths(
+            # Per-channel exceptions are caught and logged inside analyze_pair_from_paths, so a
+            # failing channel no longer discards the other channel's result.
+            results, corners, errors = analyze_pair_from_paths(
                 self.base,  # Use full base for result tracking
                 lwir_path,
                 vis_path,
@@ -69,11 +73,21 @@ class CalibrationTask(QRunnable):
             )
             self._ensure_not_cancelled()
             try:
+                # Emitted before `completed` (same thread, queued in order) so listeners can
+                # account for the errors before the completion is counted.
+                if errors:
+                    self.signals.channel_errors.emit(self.epoch, self.base, errors)
                 self.signals.completed.emit(self.epoch, self.base, results, corners)
             except RuntimeError:
                 # Signals object may be deleted if GUI closed
                 pass
         except Exception as exc:  # noqa: BLE001
+            if not self._cancel_event.is_set():
+                log_warning(
+                    f"Calibration detection task failed for {self.base}: {type(exc).__name__}: {exc}\n"
+                    f"{traceback.format_exc().rstrip()}",
+                    "CALIB",
+                )
             try:
                 self.signals.failed.emit(self.epoch, self.base, str(exc))
             except RuntimeError:
@@ -95,6 +109,7 @@ class CalibrationController(BaseQueueController[str, CalibrationTask]):
     """
 
     calibrationReady = pyqtSignal(str, dict, dict)
+    calibrationChannelErrors = pyqtSignal(str, dict)  # base, {channel: message}; precedes calibrationReady
     calibrationFailed = pyqtSignal(str, str)
 
     def __init__(
@@ -137,6 +152,7 @@ class CalibrationController(BaseQueueController[str, CalibrationTask]):
             local_base=local_base,  # Pass local base for file access
         )
         task.signals.completed.connect(self._handle_task_completed)
+        task.signals.channel_errors.connect(self._handle_task_channel_errors)
         task.signals.failed.connect(self._handle_task_failed)
         task.signals.finished.connect(self._handle_task_finished)
         return task
@@ -198,6 +214,11 @@ class CalibrationController(BaseQueueController[str, CalibrationTask]):
         if epoch != self._epoch:
             return
         self.calibrationReady.emit(base, results, corners)
+
+    def _handle_task_channel_errors(self, epoch: int, base: str, errors: Dict) -> None:
+        if epoch != self._epoch:
+            return
+        self.calibrationChannelErrors.emit(base, errors)
 
     def _handle_task_failed(self, epoch: int, base: str, message: str) -> None:
         if epoch != self._epoch:

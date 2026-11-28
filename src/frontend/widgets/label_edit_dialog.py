@@ -584,10 +584,10 @@ class LabelEditDialog(QDialog):
                 if attr_name in self._propagated_keys:
                     lbl = QLabel(label_text)
                     lbl.setStyleSheet("font-weight: bold; font-style: italic;")
-                    lbl.setToolTip("Suggested from adjacent frame — verify and correct if needed")
+                    lbl.setToolTip("Suggested from an adjacent frame. Verify and correct it if needed.")
                     self._class_attrs_layout.addRow(lbl, widget)
                     widget.setStyleSheet("background-color: #b8d4ff;")
-                    widget.setToolTip("Suggested from adjacent frame — verify and correct if needed")
+                    widget.setToolTip("Suggested from the adjacent frame. Verify and correct it if needed.")
                 else:
                     self._class_attrs_layout.addRow(label_text, widget)
                 self._class_attr_widgets[attr_name] = widget
