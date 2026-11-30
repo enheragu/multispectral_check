@@ -153,6 +153,8 @@ The app starts with the label schema of `config/labels_multispectral_dataset.yam
 
 *Help › Report a problem…* saves a ZIP file with the logs and system information in the `reports/` folder of the repository. Attach it to a [GitHub issue](https://github.com/enheragu/multispectral_check/issues) or send it by email.
 
+After an unexpected error, the app saves that file on its own and shows where. If the app closed suddenly, the next start offers to create it. If the app does not start, run `./scripts/make_report.sh` in a terminal.
+
 <p align="center">
   <img src="media/getting_started/16_help_menu.png" alt="Help menu with Report a problem… outlined" width="100%">
 </p>

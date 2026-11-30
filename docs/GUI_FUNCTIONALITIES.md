@@ -250,6 +250,13 @@ With "Show labels" on, boxes appear on the images with their class name and colo
 - "About…": opens the About dialog, as the logo button does.
 - "Report a problem…": builds the diagnostic bundle `reports/report_<version>_<timestamp>.zip` inside the repository folder. A message box then shows its location, asks to email it to the maintainer, and offers an "Open folder" button.
 
+The bundle holds the session logs (the current one and the previous one), `logs/faulthandler.log` (the traceback of a native crash), and system information: app version and commit, operating system, Python, Qt and the display session (X11 or Wayland), CPU count and memory, the installed versions of the main libraries, and the installed packages whose version differs from `requirements.lock`.
+
+Reports are also created without the menu:
+- On an unexpected error, the app writes `reports/crash_<version>_<timestamp>.zip` with the traceback and shows an "Unexpected error" message with its location. The app keeps running. The same error raised again in the session creates no new report.
+- If the previous session did not close normally (a crash, a freeze closed from outside, or the system ending the process for lack of memory), the next start asks "The previous session did not close normally." and offers "Create report", which builds a report with that session's log.
+- If the app does not start at all, `./scripts/make_report.sh` builds the same report from the terminal.
+
 ## Stereo Alignment: Technical Details
 
 ### FOV Projection

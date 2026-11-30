@@ -17,8 +17,9 @@ Any other workspace with a chessboard dataset also works:
     python scripts/docs/capture_screenshots.py --workspace /path/to/workspace \\
         --calib-dataset NAME [--labels-dataset NAME] [--out DIR]
 
-The two README screenshots (docs/media/gui_general_view*.png) show images 000730 and 001060 of the
-December 2025 Bremen calibration collection, aligned (FOV Focus) with the detailed grid:
+The two README animations (docs/media/gui_general_view*.gif) step through images of the December
+2025 Bremen calibration collection, aligned (FOV Focus) with the detailed grid: a calibration
+sequence and a passer-by labelled as a person, whose face is pixelated in the copy:
 
     python scripts/docs/capture_screenshots.py --readme-root /path/to/BremenCalibration
 
@@ -53,7 +54,7 @@ def _parse_args() -> argparse.Namespace:
                         help="root of the Bremen dataset; builds the workspace listed in demo_workspace.yaml")
     source.add_argument("--workspace", type=Path, help="any workspace to copy and open")
     source.add_argument("--readme-root", type=Path,
-                        help="BremenCalibration collection folder; saves the two README screenshots instead")
+                        help="BremenCalibration collection folder; saves the two README animations instead")
     parser.add_argument("--calib-dataset", default="calibration_demo", help="dataset folder with chessboard images")
     parser.add_argument("--labels-dataset", default="detection_demo",
                         help="dataset folder used for the labelling screenshots (empty to skip)")
@@ -133,12 +134,47 @@ def _link_images_copy_rest(source: Path, target: Path) -> None:
                 shutil.copy2(src, dest / name)
 
 
+# README animations: (GIF name, frames of README_DATASET, milliseconds per frame, play back and forth).
+README_DATASET = "25-12-22_11-18"
+README_ANIMATIONS = (
+    # The board is tilted in place and detected in both channels in every frame; played forward and
+    # back, it loops without a jump.
+    ("gui_general_view", [f"{i:06d}" for i in range(327, 340)], 300, True),
+    # The passer-by crosses in 001059-001062 (the empty frames around are marked as duplicates).
+    # 001060 goes first: it is the frame shown where the animation does not play.
+    ("gui_general_view_labelling", ["001060", "001061", "001062", "001059"], 500, False),
+)
+README_GIF_WIDTH = 1000
+# Head of the passer-by (hood included) in the visible images, (x0, y0, x1, y1) in image pixels.
+README_FACES = {
+    "001059": (0, 210, 92, 325),
+    "001060": (443, 198, 547, 298),
+    "001061": (908, 178, 1020, 287),
+    "001062": (1393, 170, 1512, 287),
+}
+
+
+def _pixelate(path: Path, box: tuple, block: int = 12) -> None:
+    """Replace the image link at `path` with a copy where `box` is pixelated in `block`-pixel cells."""
+    from PIL import Image  # Pillow is a core dependency of the app
+
+    with Image.open(path) as image:
+        image.load()
+    region = image.crop(box)
+    small = region.resize((max(1, region.width // block), max(1, region.height // block)), Image.Resampling.BILINEAR)
+    image.paste(small.resize(region.size, Image.Resampling.NEAREST), box[:2])
+    path.unlink()  # the link, not the source image
+    image.save(path)
+
+
 if ARGS.bremen_root:
     print(f"Building the demo workspace from {ARGS.bremen_root} into {WORKSPACE} ...", flush=True)
     _build_demo_workspace(ARGS.bremen_root, WORKSPACE)
 elif ARGS.readme_root:
     print(f"Linking {ARGS.readme_root} into {WORKSPACE} ...", flush=True)
     _link_images_copy_rest(ARGS.readme_root, WORKSPACE / ARGS.readme_root.name)
+    for stem, box in README_FACES.items():
+        _pixelate(WORKSPACE / ARGS.readme_root.name / README_DATASET / "visible" / f"{stem}.png", box)
     # The label classes are defined at the workspace root, one level above the collection.
     labels_config = ARGS.readme_root.parent / "labels_config.yaml"
     if labels_config.is_file():
@@ -455,13 +491,35 @@ def finish() -> None:
     sys.exit(0)
 
 
-# ---------------------------------------------------------------- README screenshots
-README_SHOTS = (  # (file name, image in the collection)
-    ("gui_general_view", "25-12-22_11-18/000730"),
-    ("gui_general_view_labelling", "25-12-22_11-18/001060"),
-)
+# ---------------------------------------------------------------- README animations
+def gif_frame(width: int):
+    """Window capture resized to `width` pixels, with its own 256-color palette."""
+    from PIL import Image
+
+    pump(300)
+    path = TMP / "frame.png"
+    viewer.grab().save(str(path))
+    with Image.open(path) as image:
+        image = image.convert("RGB")
+    image = image.resize((width, round(image.height * width / image.width)), Image.Resampling.LANCZOS)
+    # One palette per frame and no dithering: a palette shared by all frames is spent on the grey
+    # window and turned the passer-by's blue jacket cyan.
+    return image.quantize(256, Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+
+
+def save_gif(frames: list, name: str, frame_ms: int, back_and_forth: bool) -> None:
+    path = ARGS.out / f"{name}.gif"
+    if back_and_forth:
+        frames = frames + frames[-2:0:-1]
+    # disposal=1 keeps each frame under the next, so the writer stores only what changed.
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=frame_ms, loop=0,
+                   optimize=True, disposal=1)
+    shown = path.relative_to(REPO) if path.is_relative_to(REPO) else path
+    print(f"  saved {shown} ({len(frames)} frames, {path.stat().st_size / 1e6:.1f} MB)", flush=True)
+
+
 if ARGS.readme_root:
-    print("README screenshots", flush=True)
+    print("README animations", flush=True)
     pump(1500)
     viewer.workspace_panel.start_open_button.click()
     wait_until(lambda: not viewer._background_jobs, "background workspace scan")
@@ -470,14 +528,19 @@ if ARGS.readme_root:
     menu_action(["View", "Show Grid", "Detailed"]).trigger()
     for entry in ("Show labels", "Show projected labels"):  # off on a first launch
         menu_action(["View", "Labels display", entry]).setChecked(True)
-    for shot_name, base in README_SHOTS:
-        bases = image_bases()
-        if base not in bases:
-            FAILURES.append(f"image {base} is not in {ARGS.readme_root.name}")
-            continue
-        viewer.navigation.jump_to(bases.index(base))
-        pump(2500)
-        shot_window(shot_name)
+    bases = image_bases()
+    for gif_name, stems, frame_ms, back_and_forth in README_ANIMATIONS:
+        frames = []
+        for stem in stems:
+            base = f"{README_DATASET}/{stem}"
+            if base not in bases:
+                FAILURES.append(f"image {base} is not in {ARGS.readme_root.name}")
+                continue
+            viewer.navigation.jump_to(bases.index(base))
+            pump(2500)
+            frames.append(gif_frame(README_GIF_WIDTH))
+        if frames:
+            save_gif(frames, gif_name, frame_ms, back_and_forth)
     finish()
 
 

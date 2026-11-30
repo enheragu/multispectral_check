@@ -12,14 +12,14 @@ Many labeling tools already exist, but I needed one for multispectral data. This
 
 <p align="center">
   <img
-    src="./docs/media/gui_general_view.png"
-    alt="Image of the GUI with calibration images loaded. The calibration pattern is detected in both images, the corners are highlighted, and the overlay shows the reprojection error of the calibration."
+    src="./docs/media/gui_general_view.gif"
+    alt="Animation of the GUI stepping through calibration images. The calibration pattern is detected in both images, the corners are highlighted, and the overlay shows the reprojection error of the calibration."
     title="General view of the GUI with calibration results."
     width="45%"
   />
   <img
-    src="./docs/media/gui_general_view_labelling.png"
-    alt="Image of the GUI in labeling mode, with a set of labels displayed in both images."
+    src="./docs/media/gui_general_view_labelling.gif"
+    alt="Animation of the GUI in labeling mode: a passer-by labeled as a person crosses the scene, and the label is displayed in the images."
     title="General view of the GUI with labeling results."
     width="45%"
   />

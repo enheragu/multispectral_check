@@ -11,7 +11,9 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import QApplication, QStyleFactory
 from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QTimer
 from config import APP_NAME, APP_VERSION, SUPPORT_EMAIL
+from common.crash_reporter import SESSION_END_MARKER, init_crash_reporting
 from common.log_utils import log_debug, log_info, log_perf
 
 
@@ -52,7 +54,6 @@ def main() -> int:
     # Crash reporting first: opens the always-on session log (so the bundle ships
     # a complete log) and installs the excepthook that writes a sendable bundle.
     try:
-        from common.crash_reporter import init_crash_reporting
         init_crash_reporting(Path(__file__).resolve().parent.parent, APP_VERSION, _commit)
     except Exception:
         pass
@@ -67,7 +68,7 @@ def main() -> int:
                 f"logs + system info into reports/ to email to {SUPPORT_EMAIL}.",
                 "APP",
             )
-            log_info("===== SESSION END =====", "APP")
+            log_info(SESSION_END_MARKER, "APP")
     atexit.register(_on_shutdown)
 
     log_info("===== STARTUP BEGIN =====", "APP")
@@ -107,6 +108,8 @@ def main() -> int:
 
     log_info("Showing window...", "APP")
     viewer.showMaximized()
+    # Once the window is up: offer a report if the previous session crashed or was killed.
+    QTimer.singleShot(0, viewer.offer_report_after_unclean_exit)
 
     total_startup = time.perf_counter() - start
     log_info(f"Startup complete in {total_startup:.3f}s", "APP")

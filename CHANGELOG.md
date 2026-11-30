@@ -18,6 +18,10 @@ Versioning note: minor releases mark visible feature jumps; patch releases cover
 
 ## [Unreleased]
 
+## [0.11.2](https://github.com/enheragu/multispectral_check/releases/tag/v0.11.2) - 2026-11-30
+- Bugfix: an error in a background task crashed the app while showing the "Unexpected error" message, and reports made after a restart left out the log of the session that failed.
+- UI: after a sudden close (crash, freeze, or out of memory) the next start offers a problem report, and reports include the display session, memory, and the libraries that differ from the tested versions. A repeated error creates a single report, and Ctrl+C no longer counts as a crash.
+
 ## [0.11.1](https://github.com/enheragu/multispectral_check/releases/tag/v0.11.1) - 2026-11-28
 - Bugfix (critical): chessboard detection works with OpenCV 5 (every board was discarded), and an error in one camera no longer discards the other's result.
 - Bugfix (critical): workspace sweeps skipped every dataset, and the Dataset menu pattern sweep always failed.

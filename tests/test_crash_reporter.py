@@ -1,5 +1,8 @@
 """Tests for the crash-bundle reporter and the log-file sink."""
+import os
 import sys
+import threading
+import time
 import zipfile
 
 from common import crash_reporter, log_utils
@@ -79,6 +82,7 @@ def test_install_handler_produces_bundle_on_excepthook(tmp_path, monkeypatch):
     # The hook shows a modal dialog; under offscreen with a QApplication already
     # live (from another test) QMessageBox.exec() would block forever, so stub it.
     monkeypatch.setattr(crash_reporter, "_show_dialog", lambda *a, **k: None)
+    monkeypatch.setattr(crash_reporter, "_reported_failures", set())
     saved = sys.excepthook
     try:
         sys.excepthook = lambda *a, **k: None  # silence the chained-to hook
@@ -133,3 +137,127 @@ def test_system_info_lists_dependency_versions():
     assert f"numpy: {md.version('numpy')}" in info
     cv_lines = [line for line in info.splitlines() if line.strip().startswith("opencv")]
     assert cv_lines, "the installed OpenCV wheel must be listed"
+
+
+def _install_quiet_handler(tmp_path, monkeypatch, shown):
+    """Install the crash handler with the dialog recorded instead of shown."""
+    monkeypatch.setattr(crash_reporter, "_show_dialog", lambda bundle: shown.append(
+        (bundle, threading.current_thread() is threading.main_thread())))
+    monkeypatch.setattr(crash_reporter, "_reported_failures", set())
+    monkeypatch.setattr(sys, "excepthook", lambda *a, **k: None)  # silence the chained-to hook
+    crash_reporter.install_crash_handler(tmp_path, version="2.0.0", commit="")
+    return sys.excepthook
+
+
+def test_same_failure_writes_one_bundle_and_one_dialog(tmp_path, monkeypatch):
+    """An error raised again from the same place (e.g. on every repaint) must not flood the
+    reports folder or stack dialogs."""
+    shown = []
+    hook = _install_quiet_handler(tmp_path, monkeypatch, shown)
+    exc = _exc_info()
+    hook(*exc)
+    hook(*exc)
+    assert len(list((tmp_path / "reports").glob("crash_*.zip"))) == 1
+    assert len(shown) == 1
+
+
+def test_keyboard_interrupt_is_not_a_crash(tmp_path, monkeypatch):
+    shown = []
+    hook = _install_quiet_handler(tmp_path, monkeypatch, shown)
+    try:
+        raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        hook(*sys.exc_info())
+    assert not (tmp_path / "reports").exists()
+    assert shown == []
+
+
+def test_worker_thread_crash_dialog_runs_on_gui_thread(tmp_path, monkeypatch):
+    """PyQt calls the excepthook from the worker thread that raised; building the dialog there
+    crashed the process (segfault), so the hook must hand it to the GUI thread."""
+    from PyQt6.QtCore import QCoreApplication
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    shown = []
+    hook = _install_quiet_handler(tmp_path, monkeypatch, shown)
+    worker = threading.Thread(target=hook, args=_exc_info())
+    worker.start()
+    worker.join()
+    assert shown == []  # queued, not run in the worker
+    for _ in range(20):
+        QCoreApplication.processEvents()
+        if shown:
+            break
+    assert len(shown) == 1 and shown[0][1], "the dialog must be shown from the GUI thread"
+    assert app is not None
+
+
+def _write_session(logs, name, lines):
+    path = logs / name
+    path.write_text("".join(line + "\n" for line in lines))
+    return path
+
+
+def test_previous_session_unclean_detection(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    dead_pid = 2 ** 22 + 12345  # above the default Linux pid_max, so no process has it
+    killed = _write_session(logs, "session_a.log", [f"x Session log opened by pid {dead_pid}", "work"])
+    clean = _write_session(logs, "session_b.log", [
+        f"x Session log opened by pid {dead_pid}", crash_reporter.SESSION_END_MARKER])
+    running = _write_session(logs, "session_c.log", [f"x Session log opened by pid {os.getpid()}"])
+    older_version = _write_session(logs, "session_d.log", ["x Logging initialized", "work"])
+
+    assert crash_reporter._ended_uncleanly(killed)
+    assert not crash_reporter._ended_uncleanly(clean)
+    assert not crash_reporter._ended_uncleanly(running), "another live instance is not a crash"
+    assert not crash_reporter._ended_uncleanly(older_version), "a log from before the marker is not a crash"
+
+    # init_session_log checks the log latest.log pointed to, then moves the link.
+    monkeypatch.setattr(crash_reporter, "_previous_unclean_log", None)
+    (logs / "latest.log").symlink_to(killed.name)
+    try:
+        new_log = crash_reporter.init_session_log(tmp_path)
+        assert crash_reporter.previous_session_unclean() == killed.resolve()
+        assert (logs / "latest.log").resolve() == new_log.resolve()
+    finally:
+        f = log_utils._LOG_FILE
+        log_utils._LOG_FILE = None
+        if f is not None:
+            f.close()
+
+
+def test_report_includes_previous_session_log(tmp_path):
+    """latest.log (a link to the current log) and faulthandler.log must not push the previous
+    session out of the "two most recent session logs"."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    previous = _write_session(logs, "session_1.log", ["previous session"])
+    now = time.time()  # zip entries need post-1980 timestamps
+    os.utime(previous, (now - 3600, now - 3600))
+    (logs / "faulthandler.log").write_text("Fatal Python error: Segmentation fault\n")
+    os.utime(logs / "faulthandler.log", (now - 1800, now - 1800))
+    _write_session(logs, "session_2.log", ["current session"])
+    (logs / "latest.log").symlink_to("session_2.log")
+
+    bundle = build_report_bundle(tmp_path, "3.1.0", "c0ffee", reason="after a crash")
+
+    with zipfile.ZipFile(bundle) as z:
+        assert {"session_1.log", "session_2.log", "faulthandler.log"} <= set(z.namelist())
+
+
+def test_lock_differences(tmp_path, monkeypatch):
+    import importlib.metadata as md
+
+    numpy_version = md.version("numpy")
+    lock = tmp_path / "requirements.lock"
+    lock.write_text(
+        f"numpy=={numpy_version}\n    # via -r requirements.txt\n"
+        "pyyaml==0.0.1\n"
+        "pywin-only-package-xyz==1.0 ; sys_platform == 'win32'\n"
+        "not-an-installed-package-xyz==1.0\n"
+    )
+    lines = crash_reporter._lock_differences(lock)
+    assert lines[0] == "differences from requirements.lock: 1"
+    assert lines[1].startswith("  pyyaml: installed ") and lines[1].endswith(", lock 0.0.1")

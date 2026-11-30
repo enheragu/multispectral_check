@@ -47,7 +47,7 @@ tool (`docs/DESIGN_PHILOSOPHY.md`, §13).
 | Calibration report values | `test_extrinsic_render.py` (square size, translation, baseline, and Euler text shared by the report panel and its PDF export) |
 | Export | `test_export.py` (images marked for deletion are not exported, provenance records the parallax applied to each dataset), `test_label_export.py` (bbox crop re-normalization and label assembly) |
 | Labels | `test_labels.py` (`LabelStorage` persistence), `test_label_types.py` (annotation model) |
-| Crash reporting and logging | `test_crash_reporter.py` (crash and report bundles, installed library versions, dangling log link, log-file sink), `test_help_menu.py` (**Report a problem…** entry in the Help menu), `test_log_utils.py` (timestamp format) |
+| Crash reporting and logging | `test_crash_reporter.py` (crash and report bundles, installed library versions and differences from the lock, dangling log link, previous session log in the report, one bundle per repeated failure, Ctrl+C is not a crash, crash dialog on the GUI thread for worker exceptions, unclean previous session detection, log-file sink), `test_help_menu.py` (**Report a problem…** entry in the Help menu), `test_log_utils.py` (timestamp format) |
 | Layering | `test_layering.py` (no `frontend` or `PyQt6.QtWidgets` imports in `src/backend`) |
 | Worker limits | `test_worker_limits.py` (`WorkerLimits.calculate`) |
 

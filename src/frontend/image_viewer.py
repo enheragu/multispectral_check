@@ -5404,7 +5404,37 @@ class ImageViewer(QMainWindow):
         dialog.exec()
 
     def show_report_problem(self):
-        """Build an on-demand diagnostic bundle and tell the user where to send it."""
+        """Help > Report a problem…: build an on-demand diagnostic bundle."""
+        self._create_and_show_report("Help -> Report a problem")
+
+    def offer_report_after_unclean_exit(self):
+        """At startup: if the previous session did not close normally, offer a report.
+
+        The bundle attaches that session's log (see ``crash_reporter._collect_artifacts``).
+        """
+        from PyQt6.QtWidgets import QMessageBox
+
+        from common.crash_reporter import previous_session_unclean
+
+        previous_log = previous_session_unclean()
+        if previous_log is None:
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Report a problem")
+        box.setText("The previous session did not close normally.")
+        box.setInformativeText(
+            "It may have crashed, frozen, or been closed from outside the application. "
+            "A diagnostic report with that session's log helps fix the problem. Create one now?"
+        )
+        create_btn = box.addButton("Create report", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is create_btn:
+            self._create_and_show_report(f"previous session did not close normally ({previous_log.name})")
+
+    def _create_and_show_report(self, reason: str):
+        """Build a diagnostic bundle and tell the user where it is and where to send it."""
         import subprocess
         from pathlib import Path
 
@@ -5425,9 +5455,7 @@ class ImageViewer(QMainWindow):
             commit = ""
 
         try:
-            bundle = build_report_bundle(
-                project_root, APP_VERSION, commit, reason="Help -> Report a problem",
-            )
+            bundle = build_report_bundle(project_root, APP_VERSION, commit, reason=reason)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Report a problem", f"Could not create the report:\n{exc}")
             return
