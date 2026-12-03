@@ -40,7 +40,7 @@ class UiStateHelper:
             self.ui.action_restore_images.setText(f"{base_text} ({count})")
         else:
             self.ui.action_restore_images.setText(base_text)
-        self.ui.action_restore_images.setEnabled(self.session.loader is not None)
+        self.ui.action_restore_images.setEnabled(self.session.image_source is not None)
 
     def update_stats_panel(self) -> None:
         if self.stats_panel is None:

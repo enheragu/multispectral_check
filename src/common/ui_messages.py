@@ -1,9 +1,11 @@
 """Shared UI strings and formatting helpers."""
 from __future__ import annotations
 
-from typing import Iterable, Sequence, Tuple
+from pathlib import Path
+from typing import Iterable, Optional, Sequence, Tuple
 
-from config import APP_NAME, SUPPORT_EMAIL
+from config import (APP_NAME, LABELS_CONFIG_FILENAME, SUPPORT_EMAIL, WORKSPACE_SETTINGS_FILENAME,
+                    get_config)
 
 DELETE_BUTTON_TEXT = "Delete selected"
 RESTORE_ACTION_TEXT = "Restore from trash"
@@ -14,6 +16,24 @@ MSG_ALL_PAIRS_TRASHED = "All pairs are in the trash (to_delete). Use Dataset ›
 MSG_WORKSPACE_WRITE_DEFERRED = (
     "A workspace operation is changing this dataset. It opens when the operation ends."
 )
+MSG_DATASET_CHANGED_WHILE_ASKING = "Another dataset was opened while asking. Nothing was changed."
+MSG_RESET_IS_PER_DATASET = (
+    "A collection is not reset as a whole: reset works on one dataset at a time. Open each of its "
+    "datasets and reset it, or select it in the workspace table and use "
+    "Workspace › Reset selected dataset (dangerous)…"
+)
+# Answers of the "Dataset in use" dialog (ImageViewer._handle_dataset_in_use).
+BUTTON_OPEN_WHEN_FREE = "Open when it is free"
+BUTTON_TAKE_OVER = "Take over…"
+# A lock whose holder could not be read: the other program was still writing the lock file.
+HOLDER_STARTING_UP = "another program (starting up)"
+# A dataset whose saved state another program changed (ImageViewer._handle_disk_conflict).
+BUTTON_RELOAD_NOW = "Reload now"
+BUTTON_RELOAD_LATER = "Later"
+TITLE_NOT_SAVING = "not saving: changed on disk"
+TITLE_DATASET_CHANGED_ON_DISK = "Dataset changed on disk"
+# Untag all / untag by reason is a reset: no override is recorded (unlike untagging one image).
+MSG_UNTAG_IS_RESET = "Automatic sweeps may mark these images again."
 HELP_OVERVIEW = (
     f"{APP_NAME} shows LWIR and visible image pairs side by side. Use it to review datasets, "
     "tag images to delete or to use for calibration, calibrate the cameras, and label objects. "
@@ -32,7 +52,7 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             ),
             (
                 "Open Workspace Config…",
-                "Open the workspace settings file, {workspace}/.workspace_config.yaml, in the system "
+                f"Open the workspace settings file, {{workspace}}/{WORKSPACE_SETTINGS_FILENAME}, in the system "
                 "editor. The file is created with default values if it does not exist.",
             ),
             (
@@ -56,7 +76,8 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             ),
             (
                 "Untag delete candidates",
-                "Remove the delete marks of every dataset, all at once or by reason. No files are moved.",
+                "Remove the delete marks of every dataset, all at once or by reason. No files are moved. "
+                "Automatic sweeps may mark these images again.",
             ),
             (
                 "Delete marked",
@@ -78,8 +99,9 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             ),
             (
                 "Default Calibration",
-                "Set the calibration for datasets that have none of their own. The submenu sets it "
-                "from the open dataset, clears it, or shows its details.",
+                "Set the calibration for datasets that have none of their own and are in no collection "
+                "with one. The submenu sets it from the open dataset, clears it, or shows its details. "
+                "A broken default (its files missing) is shown as broken until it is set again or cleared.",
             ),
             ("Label report…", "Show label statistics for all datasets of the workspace."),
             (
@@ -109,7 +131,9 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             (
                 "Labels display",
                 '"Show labels" draws the label boxes of each channel. "Show projected labels" also '
-                "draws the boxes of the other channel, projected onto this one with dashed lines.",
+                "draws the boxes of the other channel, projected onto this one with dashed lines. "
+                '"Show covered suggestions (debug)" also draws the suggestions that a label of the '
+                "same class already covers.",
             ),
             (
                 "Show image info overlay",
@@ -141,7 +165,8 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             ),
             (
                 "Untag delete candidates",
-                "Remove delete marks, all at once or by reason. No files are moved.",
+                "Remove delete marks, all at once or by reason. No files are moved. "
+                "Automatic sweeps may mark these images again.",
             ),
             (
                 "Delete marked",
@@ -172,7 +197,11 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             ),
             ("Detect chessboards", "Detect the chessboard corners on every calibration candidate."),
             ("Compute calibration matrices", "Solve the intrinsic matrices of the LWIR and visible cameras."),
-            ("Compute extrinsic transform", "Estimate the stereo transform from the pairs detected on both cameras."),
+            (
+                "Compute extrinsic transform",
+                "Estimate the stereo transform from the pairs detected on both cameras. It needs the "
+                "dataset's own intrinsics: with inherited ones, compute the calibration matrices first.",
+            ),
             (
                 "Check calibration outliers",
                 'Open the "Calibration outliers" dialog. It lists the reprojection error of each '
@@ -181,13 +210,20 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             (
                 "Check calibration report",
                 "Show the latest matrices, reprojection errors, and charts. A result whose error stays "
-                "above the outlier ceiling is marked Unreliable in red. The report can be exported as PDF.",
+                "above the outlier ceiling is marked Unreliable in red. A calibration inherited from a "
+                "collection or the workspace default is shown with a header that names its source. "
+                "The report can be exported as PDF.",
             ),
             (
                 "Export calibration debug overlays",
                 "Export images with the detected corners and the reprojection drawn on them.",
             ),
-            ("Import calibration data", "Load calibration matrices from a YAML file generated elsewhere."),
+            (
+                "Import calibration data",
+                "Apply a complete calibration from one YAML file, for this session only: every channel's "
+                "intrinsics under 'channels' and the stereo transform under 'extrinsic'. "
+                "An incomplete file is refused.",
+            ),
         ],
     ),
     (
@@ -202,33 +238,51 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             (
                 "Configure labels YAML…",
                 "Choose the labels YAML file with the class schema. "
-                "It is copied to the workspace root as labels_config.yaml.",
+                f"It is copied to the workspace root as {LABELS_CONFIG_FILENAME}, "
+                "after asking when that file already exists.",
             ),
             (
                 "Reload labels config from source",
                 "Copy the original labels YAML file into the workspace again and reload it.",
             ),
-            ("Run labelling on current", "Run the detection model on the current image of the detection channel."),
+            (
+                "Run labelling on current",
+                "Run the detection model on the current image of the detection channel. Its "
+                "suggestions replace the ones waiting for review; rejected ones stay rejected, and "
+                "a box saved with another class is not proposed again.",
+            ),
             (
                 "Run labelling on dataset…",
-                "Run the detection model on every image of the dataset, on the detection channel. "
-                "With a collection open, it runs on every dataset in it.",
+                "Run the detection model on the images of the dataset, on the detection channel "
+                "(with a collection open, on every dataset in it). A dialog asks which images: "
+                "without suggestions, with suggestions from another model or labels YAML, or all. "
+                "It runs in the background: the cancel button stops it, and each image is redrawn "
+                "as it is done. scripts/autolabel_cli.py does the same from the terminal.",
             ),
             (
                 "Clear labels for current",
-                "Delete the labels of the current pair in both channels. Labels are stored as YAML "
-                "files in labels/visible/ and labels/lwir/ of the dataset.",
+                "Delete the labels of the current pair in both channels; the change is saved immediately. "
+                "Labels are stored as YAML files in labels/visible/ and labels/lwir/ of the dataset.",
+            ),
+            (
+                "Clear suggestions…",
+                "Remove the detector's suggestions of the current image or of every image, in both "
+                "channels. Labels are not touched. What you reviewed is kept, so later runs do not "
+                "propose it again: the rejected suggestions and the ones saved with another class, "
+                "unless you choose to forget them. The cleared images "
+                "count as without suggestions, so later runs and auto mode detect them again.",
             ),
             (
                 "Manual labelling mode",
                 "Draw boxes by hand (Ctrl+L). Press, drag, and release to draw a box, then pick its "
-                'class in the "New Label" dialog. Right-click a box to accept, edit, or delete it. '
+                'class in the "New Label" dialog. Right-click a box to accept, edit, reject, or delete it. '
                 "Esc cancels a box being drawn.",
             ),
             (
                 "Auto labelling mode",
-                "Run the detection model on each image you open, once per image and channel "
-                "(Ctrl+Shift+L). Right-click a box to accept, edit, or delete it.",
+                "Run the detection model on each image you open that has no suggestions yet, once "
+                "per image while the mode is on (Ctrl+Shift+L). Right-click a box to accept, edit, "
+                "reject, or delete it.",
             ),
             (
                 "Detection channel: VISIBLE / LWIR",
@@ -236,13 +290,21 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             ),
             (
                 "Inter-frame label attribute propagation",
-                "Fill in missing label attributes from the previous and next frames, matching boxes "
-                "by overlap and optical flow (toggle, on by default). It needs sequential images.",
+                "Fill in empty label attributes from the previous and next frames, matching boxes "
+                "by overlap and optical flow (toggle, on by default). It needs sequential images. "
+                "A value set by a person is never changed: a contradiction is marked ⚠ instead.",
+            ),
+            (
+                "Labeller name…",
+                "Set the name recorded as the author of everything this app writes in your name: "
+                "labels, reviews, labelling runs, tags, delete records, calibration candidates, "
+                "corner files, solves, and exports. Left empty, user@host is recorded.",
             ),
             (
                 "Label report…",
                 "Show label statistics for the open dataset or collection, such as counts per class, "
-                "channel, and source, and attribute distributions.",
+                "channel, and source, attribute distributions, and the review of the suggestions "
+                "per class with the acceptance rate.",
             ),
         ],
     ),
@@ -294,8 +356,8 @@ HELP_DATASET_VIEW: Sequence[Tuple[str, str]] = [
     (
         "Labels overlay",
         "Draws the label boxes when labels exist (View › Labels display). Solid boxes are manual or "
-        "accepted labels, dash-dot boxes are pending auto labels, and dashed boxes are projected "
-        "from the other channel.",
+        "accepted labels, dash-dot boxes are suggestions waiting for review, and dashed boxes are "
+        "projected from the other channel.",
     ),
     (
         "Zoom and pan",
@@ -336,10 +398,14 @@ HELP_CONTEXT_MENUS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
         [
             (
                 "Accept label",
-                "Mark a pending auto label as reviewed. Editing a label also accepts it.",
+                "Turn the suggestion under the cursor into a label. Editing a suggestion also accepts it.",
             ),
-            ("Accept all labels on this image", "Accept every pending auto label of the current image."),
-            ("Edit label", "Change the class, box, or attributes of the label under the cursor."),
+            ("Accept all labels on this image", "Accept every suggestion waiting for review on the current image."),
+            ("Edit label", "Change the class, box, or attributes of the label or suggestion under the cursor."),
+            (
+                "Reject label",
+                "Reject the suggestion under the cursor. Later runs do not propose it again.",
+            ),
             ("Delete label", "Remove the label under the cursor."),
             (
                 "Switch / Exit labelling mode",
@@ -416,4 +482,343 @@ def restored_pairs_message(count: int, reason_label: str = "") -> str:
 
 def calibration_removed_message(base: str) -> str:
     return f"Calibration tag removed from {base}"
+
+
+# Calibration report header (CalibrationCheckDialog), by where the calibration comes from.
+MSG_CALIBRATION_REPORT_OWN = "Latest computed calibration matrices and reprojection errors."
+MSG_EXTRINSIC_STALE = (
+    "The stereo calibration was solved with other intrinsic matrices than the ones shown here: "
+    "compute the extrinsic transform again."
+)
+
+
+def calibration_source_name(source_dataset: Optional[str], source_dir: Optional[Path] = None) -> Optional[str]:
+    """How the texts name the dataset, collection or file a calibration comes from.
+
+    ``source_dataset`` is relative to the workspace (posix) when it lies inside it, else absolute:
+    an absolute path shows as its last part (the full path goes in tooltips and problems). The
+    workspace root itself ('.') shows as its folder name (``source_dir``). None when there is no
+    name to show (e.g. a workspace settings file that cannot be read).
+    """
+    if source_dataset and source_dataset != ".":
+        path = Path(source_dataset)
+        return path.name if path.is_absolute() else source_dataset
+    if source_dir is not None and Path(source_dir).name:
+        return Path(source_dir).name
+    return None
+
+
+def calibration_source_text(source: str, source_dataset: Optional[str], problem: Optional[str] = None, *,
+                            source_dir: Optional[Path] = None, broken: bool = False) -> str:
+    """Where a calibration comes from (a CalibrationSource value), and whether it cannot be used:
+    ``problem`` says why; ``broken`` alone only says that it cannot (for short texts whose
+    tooltip holds the problem). No source with a problem means the calibration could not be
+    determined (the resolver failed), not that there is none.
+
+    The one wording of the calibration source: the status line, the export dialog, the
+    set-default dialog, the calibration report and the extrinsic solver all use it.
+    """
+    name = calibration_source_name(source_dataset, source_dir)
+    text = {
+        "own": "own calibration",
+        "collection": f"inherited from {name} (collection)" if name else "inherited from a collection",
+        "workspace_default": (f"inherited from {name} (workspace default)" if name
+                              else "inherited from the workspace default"),
+        "imported": f"imported for this session from {name}" if name else "imported for this session",
+        "none": "no calibration",
+    }[source]
+    if source == "none" and (problem or broken):
+        text = "calibration could not be determined"
+    if problem:
+        return f"{text}, cannot be used: {problem}"
+    return f"{text}, cannot be used" if broken else text
+
+
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def calibration_inherited_header(source: str, source_dataset: Optional[str], intrinsic_solved: str,
+                                 stereo_solved: str, source_dir: Optional[Path] = None) -> str:
+    """Report header for an inherited calibration (``source``: a CalibrationSource value; the raw
+    ``source_dataset``/``source_dir`` of the resolution, named here once)."""
+    name = calibration_source_name(source_dataset, source_dir)
+    charts = f"{name}'s chessboard images" if name else "the chessboard images it was solved from"
+    return (
+        f"{_sentence(calibration_source_text(source, source_dataset, source_dir=source_dir))}; "
+        f"no calibration of its own; intrinsic solved {intrinsic_solved}, stereo solved {stereo_solved}; "
+        f"charts from {charts}"
+    )
+
+
+def intrinsic_solve_inherited_warning(source: str, source_dataset: Optional[str], problem: Optional[str] = None, *,
+                                      source_dir: Optional[Path] = None, broken: bool = False) -> str:
+    """Compute-calibration confirmation for a dataset that inherits its calibration (``source``: a
+    CalibrationSource value): solving gives it its own, and a broken inherited one is not in use."""
+    where = calibration_source_text(source, source_dataset, source_dir=source_dir)
+    if broken:
+        reason = f": {problem.rstrip('.')}" if problem else ""
+        first = f"⚠ This dataset has no calibration of its own and cannot use the calibration {where}{reason}. "
+        replaces = "Solving gives it its own intrinsic calibration"
+    else:
+        first = f"⚠ This dataset uses the calibration {where}. "
+        replaces = ("Solving gives it its own intrinsic calibration, which replaces the inherited one "
+                    "for this dataset")
+    return f"{first}{replaces}; it has no stereo calibration until you compute its extrinsic."
+
+
+def calibration_broken_header(source: str, source_dataset: Optional[str], problem: str,
+                              source_dir: Optional[Path] = None) -> str:
+    """A calibration that cannot be used (``source``: a CalibrationSource value): the problem and
+    how to fix it."""
+    if source == "workspace_default":
+        fix = (
+            "Open the dataset that holds the calibration files and choose Workspace › Default "
+            "Calibration › Set from current dataset… to set the default again, or clear the "
+            "default there."
+        )
+    else:
+        fix = (
+            "Fix or delete its calibration files, or compute the calibration again. While any "
+            "calibration file is in that folder, no other calibration is used."
+        )
+    return f"Calibration: {calibration_source_text(source, source_dataset, problem, source_dir=source_dir)}\n{fix}"
+
+
+def calibration_imported_header(file: str) -> str:
+    return (f"{_sentence(calibration_source_text('imported', file))}; not saved. The whole calibration "
+            f"(every channel's intrinsics and the stereo extrinsic) comes from {file}")
+
+
+def calibration_import_refused_message(problem: str, channels_key: str, extrinsic_key: str) -> str:
+    """Import calibration data refused: why, and what an importable file holds.
+
+    ``channels_key`` and ``extrinsic_key`` are the file's sections (the resolver's
+    INTRINSIC_CHANNELS_KEY and IMPORT_EXTRINSIC_KEY).
+    """
+    config = get_config()
+    return (
+        f"The calibration was not imported: {problem}.\n\n"
+        "An imported calibration replaces the whole calibration of this session, never part of "
+        f"it, so the file must hold every channel's intrinsics ('{channels_key}', as in "
+        f"{config.calibration_intrinsic_filename}) and the stereo extrinsic ('{extrinsic_key}', "
+        f"as in {config.calibration_extrinsic_filename})."
+    )
+
+
+def _holder_lines(holders: Sequence[str]) -> str:
+    return "\n".join(f"• {holder}" for holder in holders)
+
+
+def dataset_in_use_message(name: str, holders: Sequence[str]) -> str:
+    """Another program on this computer holds the dataset (one line per holder)."""
+    return (
+        f"'{name}' is open in another program, which may be changing it:\n"
+        f"{_holder_lines(holders)}\n\n"
+        f"Choose '{BUTTON_OPEN_WHEN_FREE}' to open it here as soon as that program closes it "
+        "or finishes, or Cancel to keep working on what is open now."
+    )
+
+
+def foreign_lock_message(name: str, holders: Sequence[str]) -> str:
+    """The dataset's lock names a program on another computer (one line per holder)."""
+    return (
+        f"'{name}' is marked as open on another computer:\n"
+        f"{_holder_lines(holders)}\n\n"
+        f"The lock file ({get_config().dataset_lock_filename}) was most likely copied along with "
+        "the dataset, from a backup or a synced disk. This computer cannot tell whether that "
+        "program still uses this copy. If it does not, take the lock over to open the dataset here."
+    )
+
+
+def take_over_confirmation(name: str) -> str:
+    return (
+        f"Take over '{name}'?\n\n"
+        "Do it only if no program on the other computer is changing this copy of the dataset: "
+        "if one is, its changes and yours would overwrite each other."
+    )
+
+
+def lock_unavailable_message(name: str, reason: str, *, action: str = "opened",
+                             child: Optional[str] = None) -> str:
+    """The dataset cannot be locked, so it is not ``action`` (opened, reset, ...).
+
+    ``child``: for a collection, the dataset in it that could not be locked.
+    """
+    what = "it cannot" if child is None else f"its dataset '{child}' cannot"
+    return (
+        f"'{name}' cannot be {action}: {what} be marked as in use. Usually its folder is "
+        "read-only or you have no permission to write in it; some network disks do not "
+        "support file locks either.\n\n"
+        f"Every dataset open here is marked as in use (a {get_config().dataset_lock_filename} "
+        "file in its folder), so that command-line tools do not change it at the same time, and "
+        "the viewer saves its marks there. There is no read-only mode: copy the dataset to a "
+        "writable local folder, or make its folder writable, and try again.\n\n"
+        f"Details: {reason}."
+    )
+
+
+def waiting_for_dataset_message(name: str) -> str:
+    return f"Waiting for '{name}' to be free… It opens when the other program releases it."
+
+
+def disk_conflict_message(conflicts: Sequence[Tuple[str, Optional[str]]], *, is_open: bool) -> str:
+    """Another program changed datasets' saved marks while the viewer had them in memory.
+
+    ``conflicts``: (dataset name, name of the hidden file the changes made here were saved to,
+    or None when that file could not be written either). ``is_open``: one of them is still
+    open here, so the dialog offers to reload it.
+    """
+    names = ", ".join(f"'{name}'" for name, _ in conflicts)
+    kept = [(name, copy) for name, copy in conflicts if copy is not None]
+    lost = [name for name, copy in conflicts if copy is None]
+    text = (
+        f"Another program changed the saved marks, calibration and notes of {names} after "
+        "they were read here. Nothing was overwritten: the file in the dataset folder keeps the "
+        "other program's changes."
+    )
+    if len(kept) == 1 and len(conflicts) == 1:
+        text += (f" The changes made here were saved to a separate hidden file, {kept[0][1]}, "
+                 "in the same folder.")
+    elif kept:
+        text += (" The changes made here were saved to separate hidden files in the same folders: "
+                 + "; ".join(f"'{name}': {copy}" for name, copy in kept) + ".")
+    if lost:
+        text += (" The changes made here to " + ", ".join(f"'{name}'" for name in lost)
+                 + " could NOT be saved to a separate file (the folder could not be written): "
+                 "they exist only in this window.")
+    them, they = ("them", "they are") if len(conflicts) > 1 else ("it", "it is")
+    text += (f"\n\nChanges to {names} are not saved in the dataset folder until {they} read "
+             "again; meanwhile each save goes to the hidden file instead (and retries it if it "
+             "could not be written).")
+    if not is_open:
+        return text + f" Open {them} again to continue working on {them}."
+    if lost:
+        return text + (
+            f" Choose '{BUTTON_RELOAD_NOW}' to show the other program's version and DISCARD the "
+            f"changes made here that could not be saved, or '{BUTTON_RELOAD_LATER}' to keep them "
+            "on screen."
+        )
+    return text + (
+        f" Choose '{BUTTON_RELOAD_NOW}' to show the other program's version (what was changed "
+        f"here stays only in the hidden file), or '{BUTTON_RELOAD_LATER}' to keep working on "
+        "the current view."
+    )
+
+
+def not_saved_on_close_message(conflicts: Sequence[Tuple[str, Optional[str]]]) -> str:
+    """Closing while datasets are not saved after a conflict (ImageViewer.closeEvent).
+
+    ``conflicts``: (dataset name, name of the hidden file holding the latest changes made
+    here, or None when it could not be written).
+    """
+    names = ", ".join(f"'{name}'" for name, _ in conflicts)
+    text = (f"The changes made here to {names} were not saved in the dataset folder: another "
+            "program changed it after it was read here, and its version was kept.")
+    kept = [(name, copy) for name, copy in conflicts if copy is not None]
+    lost = [name for name, copy in conflicts if copy is None]
+    if kept:
+        text += (" The latest changes made here are in hidden files in the same folder: "
+                 + "; ".join(f"'{name}': {copy}" for name, copy in kept) + ".")
+    if lost:
+        text += (" The changes made here to " + ", ".join(f"'{name}'" for name in lost)
+                 + " could NOT be saved anywhere and are lost when the window closes.")
+    return text
+
+
+def _skipped_summary(names: Sequence[str], why: str, *, noun: str = "dataset") -> str:
+    plural = noun if len(names) == 1 else f"{noun}s"
+    return f"{len(names)} {plural} skipped, {why}: {', '.join(names)}"
+
+
+# Why an operation skipped a dataset it could not lock: one wording per DatasetWriteStatus,
+# shared by the final summaries below and the sweep's progress label (dataset_skipped_label).
+_IN_USE_WHY = "in use by another program"
+_FOREIGN_WHY = "marked as open on another computer"
+_UNAVAILABLE_WHY = "cannot be locked (read-only or no permission)"
+
+
+def datasets_in_use_summary(names: Sequence[str]) -> str:
+    """Datasets an operation skipped because another program held them."""
+    return _skipped_summary(names, _IN_USE_WHY)
+
+
+def datasets_foreign_lock_summary(names: Sequence[str]) -> str:
+    """Datasets an operation skipped because their lock names a program on another computer."""
+    return _skipped_summary(names, f"{_FOREIGN_WHY} (open it in the viewer to take the lock over)")
+
+
+def datasets_unavailable_summary(names: Sequence[str]) -> str:
+    """Datasets an operation skipped because they cannot be locked (read-only, no permission)."""
+    return _skipped_summary(names, _UNAVAILABLE_WHY)
+
+
+# Why a dataset's save was not written (cache_service: a conflict, a refused save, a write error).
+NOT_SAVED_WHY = "changed on disk by another program or could not be written (the log says which)"
+
+
+def datasets_not_saved_summary(names: Sequence[str]) -> str:
+    """Datasets an operation changed but could not save."""
+    plural = "dataset" if len(names) == 1 else "datasets"
+    return f"{len(names)} {plural} not saved, {NOT_SAVED_WHY}: {', '.join(names)}"
+
+
+def note_not_saved_message() -> str:
+    """Status of a note typed in the workspace table whose save was not written."""
+    return f"Note not saved: {NOT_SAVED_WHY}"
+
+
+def folders_open_here_summary(names: Sequence[str]) -> str:
+    """Folders an operation left alone because this viewer has them open."""
+    return _skipped_summary(names, "open in this viewer", noun="folder")
+
+
+# Why a workspace sweep skipped a dataset, by DatasetWriteStatus value: only the statuses of a
+# dataset the sweep did not run on (the label shows the sweep's results otherwise).
+_SKIP_REASONS = {
+    "not_loaded": "could not be loaded",
+    "in_use": _IN_USE_WHY,
+    "foreign": _FOREIGN_WHY,
+    "unavailable": _UNAVAILABLE_WHY,
+}
+
+
+def dataset_skip_reason(status: str) -> str:
+    """Why a dataset was skipped, e.g. "in use by another program"; ``status`` is a
+    DatasetWriteStatus value of a skipped dataset (or the same dataset_lock.LockRefusal value)."""
+    return _SKIP_REASONS[status]
+
+
+def dataset_skipped_label(name: str, status: str) -> str:
+    """Progress label of a dataset a workspace sweep skipped; ``status`` is a DatasetWriteStatus value."""
+    return f"Skip {name}: {dataset_skip_reason(status)}"
+
+
+def dataset_display_name(path: Path, root: Optional[Path] = None) -> str:
+    """A dataset's name in skip reports: its path under ``root`` (collection/dataset), else its folder name."""
+    if root is not None:
+        try:
+            return Path(path).relative_to(root).as_posix()
+        except ValueError:
+            pass
+    return Path(path).name
+
+
+def with_skipped_datasets(message: str, in_use: Sequence[str] = (), unavailable: Sequence[str] = (),
+                          not_saved: Sequence[str] = (), *, foreign: Sequence[str] = (),
+                          open_here: Sequence[str] = (), separator: str = ". ") -> str:
+    """An operation's message plus the datasets it skipped or could not save, and the folders it
+    left alone because this viewer has them open (status bar: ". ", dialogs: newlines)."""
+    parts = [message]
+    if in_use:
+        parts.append(datasets_in_use_summary(in_use))
+    if foreign:
+        parts.append(datasets_foreign_lock_summary(foreign))
+    if unavailable:
+        parts.append(datasets_unavailable_summary(unavailable))
+    if not_saved:
+        parts.append(datasets_not_saved_summary(not_saved))
+    if open_here:
+        parts.append(folders_open_here_summary(open_here))
+    return separator.join(parts)
 

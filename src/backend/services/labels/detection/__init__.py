@@ -15,8 +15,7 @@ from .base import (
     DetectionModel,
     DetectionResult,
     ModelInfo,
-    detection_to_annotation,
-    detections_to_annotations,
+    detection_to_suggestion,
     get_default_coco_mapper,
     # COCO constants for custom mappers
     COCO_PERSON, COCO_BICYCLE, COCO_CAR, COCO_MOTORCYCLE,
@@ -38,8 +37,7 @@ __all__ = [
     "ModelInfo",
     "ClassMapper",
     # Conversion helpers
-    "detection_to_annotation",
-    "detections_to_annotations",
+    "detection_to_suggestion",
     "get_default_coco_mapper",
     # COCO class IDs
     "COCO_PERSON", "COCO_BICYCLE", "COCO_CAR", "COCO_MOTORCYCLE",

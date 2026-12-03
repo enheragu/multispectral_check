@@ -1,0 +1,10 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 2
+  suggestions:
+  - id: 1
+    class_id: '11'
+    bbox: [0.15188518166542053, 0.45339876413345337, 0.01279681921005249, 0.016266515478491783]
+    score: 0.2898980677127838
+    phrase: traffic sign
+    status: pending

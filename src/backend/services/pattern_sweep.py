@@ -1,67 +1,114 @@
-"""Background runnable and signals for pattern sweep across dataset images."""
+"""Pattern sweep across dataset images: the matching loop and its background runnable."""
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
+from tqdm import tqdm
 
+from backend.services.image_source import ImageSource
 from backend.services.patterns.pattern_matcher import PatternMatcher
+from common.log_utils import log_debug
+
+
+def match_patterns(
+    source: ImageSource,
+    bases: Sequence[str],
+    matcher: PatternMatcher,
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
+) -> Tuple[Dict[str, str], bool]:
+    """Match each base against the matcher's patterns.
+
+    The one matching loop of the GUI runnable and the session sweep. It stops before the
+    next image once cancel_check returns True; on_progress(done, total, base) follows every
+    image. It draws no progress bar of its own: each caller reports progress its own way
+    (the runnable's tqdm bar, the session's ProgressReporter). bases are image bases as
+    get_all_bases() lists them (never empty).
+
+    Returns ({base: pattern_name}, complete): the matches found so far, and False when the
+    loop was cancelled before every image was matched.
+    """
+    matched: Dict[str, str] = {}
+    total = len(bases)
+    for idx, base in enumerate(bases, start=1):
+        if cancel_check is not None and cancel_check():
+            log_debug(f"Pattern sweep cancelled at {idx - 1}/{total}", "SWEEP")
+            return matched, False
+        pattern_name = matcher.match_base(source, base)
+        if pattern_name:
+            matched[base] = pattern_name
+        if on_progress is not None:
+            on_progress(idx, total, base)
+    return matched, True
 
 
 class PatternSweepSignals(QObject):
     progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal(dict, int)  # {base: pattern_name}, scanned
+    finished = pyqtSignal(dict, bool)  # {base: pattern_name}, complete (False when cancelled)
     failed = pyqtSignal(str)
 
 
 class PatternSweepRunnable(QRunnable):
     def __init__(
         self,
-        items: List[Tuple[str, Optional[Path], Optional[Path]]],
+        source: ImageSource,
+        bases: List[str],
         *,
         patterns_dir: Path,
         threshold: float,
     ) -> None:
         super().__init__()
-        self._items = items
+        self._source = source  # Resolves and reads the bases' images (PatternMatcher.match_base)
+        self._bases = bases
         self._patterns_dir = patterns_dir
         self._threshold = float(threshold)
+        self._cancelled = False
+        self._pbar: Optional[tqdm] = None  # The GUI sweep's own terminal bar (run)
         self.signals = PatternSweepSignals()
+
+    def cancel(self) -> None:
+        """Stop before the next image; finished still carries the matches found so far."""
+        self._cancelled = True
+
+    def _is_cancelled(self) -> bool:
+        return self._cancelled
+
+    def _emit_progress(self, idx: int, total: int, base: str) -> None:
+        if self._pbar is not None:
+            self._pbar.update(1)
+        # Periodic, to keep the GUI responsive
+        if idx == 1 or idx % 10 == 0 or idx == total:
+            try:
+                self.signals.progress.emit(idx, total, base)
+            except RuntimeError:
+                # The receiver is gone: nobody waits for the rest of the sweep
+                self.cancel()
 
     def run(self) -> None:
         try:
-            from tqdm import tqdm
-
             matcher = PatternMatcher(self._patterns_dir, threshold=self._threshold)
             matcher.load()
-            total = len(self._items)
-            if total == 0 or not matcher.has_patterns:
-                try:
-                    self.signals.finished.emit({}, total)
-                except RuntimeError:
-                    pass
-                return
             matched: Dict[str, str] = {}
-
-            with tqdm(total=total, desc="Pattern sweep", unit="img", leave=False, position=0, miniters=1) as pbar:
-                for idx, (base, vis_path, lwir_path) in enumerate(self._items, start=1):
-                    pattern_name = matcher.match_any_paths_detailed([vis_path, lwir_path])
-                    if pattern_name:
-                        matched[base] = pattern_name
-                        pbar.set_postfix({"matched": len(matched)}, refresh=False)
-
-                    pbar.update(1)
-
-                    # Emit progress signal periodically for GUI
-                    if idx == 1 or idx % 10 == 0 or idx == total:
-                        try:
-                            self.signals.progress.emit(idx, total, base)
-                        except RuntimeError:
-                            return
-
+            complete = not self._cancelled
+            if self._bases and matcher.has_patterns:
+                with tqdm(total=len(self._bases), desc="Pattern sweep", unit="img",
+                          leave=False, position=0, miniters=1) as pbar:
+                    self._pbar = pbar
+                    try:
+                        matched, complete = match_patterns(
+                            self._source,
+                            self._bases,
+                            matcher,
+                            cancel_check=self._is_cancelled,
+                            on_progress=self._emit_progress,
+                        )
+                    finally:
+                        self._pbar = None
             try:
-                self.signals.finished.emit(matched, total)
+                self.signals.finished.emit(matched, complete)
             except RuntimeError:
                 pass
         except Exception as exc:  # noqa: BLE001
@@ -69,4 +116,3 @@ class PatternSweepRunnable(QRunnable):
                 self.signals.failed.emit(str(exc))
             except RuntimeError:
                 pass
-

@@ -1,0 +1,18 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 3
+  suggestions:
+  - id: 1
+    class_id: '1'
+    bbox: [0.46519219875335693, 0.5181753039360046, 0.21693530678749084, 0.799956202507019]
+    score: 0.38820627331733704
+    phrase: person
+    status: covered
+    covers: {label_id: 1, iou: 0.911}
+  - id: 2
+    class_id: '12'
+    bbox: [0.2636374533176422, 0.7665449380874634, 0.2878684997558594, 0.127861887216568]
+    score: 0.3421386778354645
+    phrase: bench
+    attributes: {type: bench}
+    status: pending

@@ -22,10 +22,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from common.log_utils import log_debug, log_info, log_warning
+from common.log_utils import log_debug, log_error, log_info, log_warning
 
+from ..bbox_transform import bbox_iou
 from .base import (
-    ClassMapper,
     DetectionModel,
     DetectionResult,
     ModelInfo,
@@ -83,34 +83,6 @@ def _get_pil_image():
 
 
 # ---------------------------------------------------------------------------
-# Geometry helpers (module-level, used by cross-chunk NMS)
-# ---------------------------------------------------------------------------
-
-def _bbox_to_xyxy_norm(
-    bbox: Tuple[float, float, float, float],
-) -> Tuple[float, float, float, float]:
-    """Convert normalised centre ``(cx, cy, w, h)`` to ``(x1, y1, x2, y2)``."""
-    cx, cy, w, h = bbox
-    return (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
-
-
-def _iou_xyxy(
-    a: Tuple[float, float, float, float],
-    b: Tuple[float, float, float, float],
-) -> float:
-    """IoU between two ``(x1, y1, x2, y2)`` boxes."""
-    ix1 = max(a[0], b[0])
-    iy1 = max(a[1], b[1])
-    ix2 = min(a[2], b[2])
-    iy2 = min(a[3], b[3])
-    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-    area_a = (a[2] - a[0]) * (a[3] - a[1])
-    area_b = (b[2] - b[0]) * (b[3] - b[1])
-    union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
-
-
-# ---------------------------------------------------------------------------
 # Detector
 # ---------------------------------------------------------------------------
 
@@ -132,23 +104,23 @@ class GroundingDinoDetector(DetectionModel):
 
     Because the text prompts are derived from the label schema, the returned
     ``DetectionResult.class_id`` is already the schema class ID.  Use an
-    identity ``ClassMapper`` so that ``detections_to_annotations`` passes
+    identity ``ClassMapper`` (``ClassMapper.identity``) so that ``detection_to_suggestion`` passes
     the IDs through unchanged.
 
     Attributes
     ----------
     model_id : str
         HuggingFace model identifier.
+    key : str | None
+        Factory key reported in ``ModelInfo.key`` (``"gdino-base"``).
     confidence_threshold : float
         Minimum box confidence score (``box_threshold`` in GDINO parlance).
-    text_threshold : float
-        Minimum text-matching score.  Lower values are more permissive.
     device : str | None
         ``"cuda"``, ``"cpu"`` or ``None`` (auto-detect).
-    max_image_size : int | None
-        Override the processor's default longest-edge resize limit
-        (default 1333 px).  Higher values improve small-object recall
-        at the cost of VRAM and latency.  ``None`` keeps the default.
+
+    Images whose longest edge exceeds the processor default
+    (``_PROCESSOR_LONGEST_EDGE``) are processed at their native size, so
+    small objects are not lost to downscaling.
     """
 
     # Known HuggingFace model IDs ↔ short display names
@@ -157,19 +129,22 @@ class GroundingDinoDetector(DetectionModel):
         "IDEA-Research/grounding-dino-base": "gdino-base",
     }
 
+    # Processor default resize (shortest, longest edge) in pixels.
+    _PROCESSOR_SHORTEST_EDGE: int = 800
+    _PROCESSOR_LONGEST_EDGE: int = 1333
+
     def __init__(
         self,
         model_id: str = "IDEA-Research/grounding-dino-base",
         confidence_threshold: float = 0.30,
-        text_threshold: float = 0.20,
         device: Optional[str] = None,
-        max_image_size: Optional[int] = None,
+        *,
+        key: Optional[str] = None,
     ) -> None:
         self.model_id = model_id
+        self.key = key
         self.confidence_threshold = confidence_threshold
-        self.text_threshold = text_threshold
         self.device = device
-        self.max_image_size = max_image_size
 
         # class_id (schema) → prompt text  (set via set_class_prompts)
         self._class_prompts: Dict[int, str] = {}
@@ -201,9 +176,13 @@ class GroundingDinoDetector(DetectionModel):
                 Each *value* is passed verbatim to Grounding DINO as part of
                 the full text prompt.  Values **must not** contain a trailing
                 period – the detector joins them with ``" . "``.
+
+        Raises:
+            ValueError: A phrase appears more than once (in one class or
+                across classes), so a box could not be assigned to one class.
         """
+        self._prompt_to_class_id = self.build_prompt_index(prompts)
         self._class_prompts = dict(prompts)
-        self._build_prompt_index()
         log_debug(
             f"GDINO prompts set: {len(prompts)} classes – "
             f"{self._full_prompt_text()!r}",
@@ -290,34 +269,52 @@ class GroundingDinoDetector(DetectionModel):
             "DETECTION",
         )
 
-    def _infer_attributes(self, label_text: str) -> Dict[str, str]:
-        """Infer schema attribute values from a GDINO raw label.
+    def _infer_attributes(self, phrase: str) -> Dict[str, str]:
+        """Schema attribute values implied by a prompt phrase.
 
         Returns a dict of ``{attr_name: attr_value}`` that can be merged
-        into the ``DetectionResult.attributes``.  Returns empty dict if
-        no inference is possible.
+        into the ``DetectionResult.attributes``, or an empty dict when the
+        phrase carries no attribute.
         """
-        key = label_text.strip().lower()
-        # Exact match
-        if key in self._prompt_to_attrs:
-            return dict(self._prompt_to_attrs[key])
-        # Containment match (GDINO sometimes returns partial labels)
-        for prompt_key, attrs in self._prompt_to_attrs.items():
-            if key in prompt_key or prompt_key in key:
-                return dict(attrs)
-        return {}
+        return dict(self._prompt_to_attrs.get(phrase.strip().lower(), {}))
 
-    def _build_prompt_index(self) -> None:
-        """Rebuild the reverse text→class_id lookup."""
-        self._prompt_to_class_id = {}
-        for class_id, text in self._class_prompts.items():
+    @staticmethod
+    def build_prompt_index(
+        prompts: Dict[int, str], class_names: Optional[Dict[int, str]] = None,
+    ) -> Dict[str, int]:
+        """Build the reverse phrase→class_id lookup of *prompts*.
+
+        *class_names* (``{class_id: name}``) only makes the error name the classes.
+
+        Raises:
+            ValueError: A phrase appears more than once (in one class or across
+                classes), so a box could not be assigned to one class.
+        """
+        names = class_names or {}
+
+        def _label(class_id: int) -> str:
+            name = names.get(class_id)
+            return f"{class_id} ({name})" if name else str(class_id)
+
+        index: Dict[str, int] = {}
+        for class_id, text in prompts.items():
             # A prompt may contain sub-phrases separated by " . " when a
             # single schema class maps to several GDINO categories (e.g.
             # heavy_vehicle → "bus . truck").  We index each sub-phrase.
             for part in text.split("."):
                 key = part.strip().lower()
-                if key:
-                    self._prompt_to_class_id[key] = class_id
+                if not key:
+                    continue
+                if key in index:
+                    owner = index[key]
+                    where = (f"twice in class {_label(class_id)}" if owner == class_id
+                             else f"by classes {_label(owner)} and {_label(class_id)}")
+                    raise ValueError(
+                        f"Prompt phrase {key!r} is used {where}; "
+                        "each phrase must belong to one class"
+                    )
+                index[key] = class_id
+        return index
 
     def _full_prompt_text(self) -> str:
         """Build the full text prompt sent to GDINO.
@@ -344,8 +341,7 @@ class GroundingDinoDetector(DetectionModel):
         """Split per-class prompts into chunks that fit the token limit.
 
         Each chunk is a self-contained ``" . "``-joined prompt string.
-        The tokeniser is used to count actual sub-word tokens, falling
-        back to a character-based heuristic if the model is not loaded yet.
+        The loaded tokeniser counts the actual sub-word tokens.
         """
         all_subs: List[str] = []
         for text in self._class_prompts.values():
@@ -384,22 +380,11 @@ class GroundingDinoDetector(DetectionModel):
         return chunks
 
     def _estimate_tokens(self, text: str) -> int:
-        """Return the number of tokens *text* would produce.
-
-        Uses the loaded tokeniser if available, otherwise falls back to a
-        conservative heuristic (~4.5 chars per token for English text).
-        """
-        if self._processor is not None:
-            try:
-                enc = self._processor.tokenizer(
-                    text, add_special_tokens=True, truncation=False,
-                    verbose=False,
-                )
-                return len(enc["input_ids"])
-            except Exception:
-                pass
-        # Fallback: 1 token every ~4 chars (conservative)
-        return len(text) // 4 + 2  # +2 for [CLS]/[SEP]
+        """Return the number of tokens *text* produces (model must be loaded)."""
+        enc = self._processor.tokenizer(
+            text, add_special_tokens=True, truncation=False, verbose=False,
+        )
+        return len(enc["input_ids"])
 
     # ------------------------------------------------------------------
     # Model lifecycle
@@ -427,18 +412,19 @@ class GroundingDinoDetector(DetectionModel):
         self._processor = AutoProcessor.from_pretrained(self.model_id, use_fast=False)
         self._model = AutoModel.from_pretrained(self.model_id).to(device)
 
+        import transformers
+
         short_name = self.KNOWN_MODELS.get(self.model_id, self.model_id)
         self._model_info = ModelInfo(
             name=short_name,
-            version=self._get_transformers_version(),
+            version=transformers.__version__,
             source="huggingface-transformers",
             confidence_threshold=self.confidence_threshold,
-            extra={
-                "model_id": self.model_id,
-                "device": device,
-                "text_threshold": self.text_threshold,
-                "max_image_size": self.max_image_size or "default (1333)",
-            },
+            extra={"device": device},
+            key=self.key,
+            model_id=self.model_id,
+            revision=self._model.config._commit_hash,
+            runtime=f"transformers {transformers.__version__}",
         )
         log_info(f"Grounding DINO loaded: {short_name} on {device}", "DETECTION")
 
@@ -496,13 +482,14 @@ class GroundingDinoDetector(DetectionModel):
         torch = _get_torch()
         PILImage = _get_pil_image()
 
-        box_thr = confidence_threshold or self.confidence_threshold
+        box_thr = (
+            self.confidence_threshold if confidence_threshold is None
+            else confidence_threshold
+        )
         chunks = self._build_prompt_chunks()
 
         if not chunks:
             return []
-
-        h, w = image.shape[:2]
 
         # Convert BGR numpy → RGB PIL (required by the processor)
         image_rgb = image[:, :, ::-1] if image.ndim == 3 and image.shape[2] >= 3 else image
@@ -510,15 +497,16 @@ class GroundingDinoDetector(DetectionModel):
 
         detections: List[DetectionResult] = []
 
-        # Build optional size override for higher-resolution processing
+        # Images larger than the processor default are processed at their
+        # native size (shortest_edge scaled proportionally) instead of being
+        # downscaled, which keeps small objects detectable.
         proc_kwargs: Dict[str, Any] = {}
-        if self.max_image_size is not None:
-            # Scale shortest_edge proportionally to longest_edge
-            default_short, default_long = 800, 1333
-            ratio = self.max_image_size / default_long
+        longest = max(image.shape[:2])
+        if longest > self._PROCESSOR_LONGEST_EDGE:
+            ratio = longest / self._PROCESSOR_LONGEST_EDGE
             proc_kwargs["size"] = {
-                "shortest_edge": int(default_short * ratio),
-                "longest_edge": self.max_image_size,
+                "shortest_edge": int(self._PROCESSOR_SHORTEST_EDGE * ratio),
+                "longest_edge": longest,
             }
 
         for chunk_prompt in chunks:
@@ -528,61 +516,35 @@ class GroundingDinoDetector(DetectionModel):
                 **proc_kwargs,
             )
             inputs = {k: v.to(self._resolved_device) for k, v in inputs.items()}
+            spans = self._phrase_spans(chunk_prompt)
+            owners = self._token_phrase_owners(
+                chunk_prompt, spans, inputs["input_ids"][0].tolist(),
+            )
 
             # Inference
             with torch.no_grad():
                 outputs = self._model(**inputs)
 
-            # Post-process → list of dicts with "scores", "labels", "boxes"
-            results = self._processor.post_process_grounded_object_detection(
-                outputs,
-                input_ids=inputs["input_ids"],
-                threshold=box_thr,
-                text_threshold=self.text_threshold,
-                target_sizes=[(h, w)],
-            )
-
-            if not results:
-                continue
-
-            result = results[0]  # single image
-            boxes = result["boxes"]       # tensor (N, 4)  xyxy absolute
-            scores = result["scores"]     # tensor (N,)
-            # transformers ≥4.51 renamed "labels" → "text_labels"
-            labels = result.get("text_labels") or result.get("labels", [])
-
-            for i in range(len(scores)):
-                label_text = labels[i] if i < len(labels) else ""
-                score = float(scores[i].cpu())
-                xyxy = boxes[i].cpu().numpy()
-
-                class_id = self._match_label_to_class_id(label_text)
+            pred_boxes = outputs.pred_boxes[0].cpu()
+            for q, k, score in self._assign_queries(
+                outputs.logits[0].sigmoid().cpu(), owners, box_thr,
+            ):
+                phrase = spans[k][0]
+                class_id = self._match_label_to_class_id(phrase)
                 if class_id is None:
                     log_debug(
-                        f"GDINO label {label_text!r} has no schema mapping – skipped",
+                        f"GDINO phrase {phrase!r} has no schema mapping – skipped",
                         "DETECTION",
                     )
                     continue
-
-                # xyxy absolute → normalised center (cx, cy, w, h)
-                x1, y1, x2, y2 = xyxy
-                cx = float((x1 + x2) / 2) / w
-                cy = float((y1 + y2) / 2) / h
-                bw = float(x2 - x1) / w
-                bh = float(y2 - y1) / h
-
-                class_name = self._class_prompts.get(class_id, label_text)
-
-                # Build attributes: raw label + inferred schema attrs
-                det_attrs: Dict[str, Any] = {"raw_label": label_text}
-                det_attrs.update(self._infer_attributes(label_text))
-
+                cx, cy, bw, bh = (float(v) for v in pred_boxes[q])
                 detections.append(DetectionResult(
                     class_id=class_id,
-                    class_name=class_name,
+                    class_name=self._class_prompts[class_id],
                     bbox=(cx, cy, bw, bh),
                     confidence=score,
-                    attributes=det_attrs,
+                    attributes=self._infer_attributes(phrase),
+                    phrase=phrase,
                 ))
 
         # ── Cross-chunk NMS ──
@@ -607,6 +569,86 @@ class GroundingDinoDetector(DetectionModel):
             "DETECTION",
         )
         return detections
+
+    # ------------------------------------------------------------------
+    # Box → phrase assignment
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _phrase_spans(prompt: str) -> List[Tuple[str, int, int]]:
+        """Return ``(phrase, start, end)`` character spans of each sub-phrase."""
+        spans: List[Tuple[str, int, int]] = []
+        pos = 0
+        for part in prompt.split("."):
+            phrase = part.strip()
+            if not phrase:
+                continue
+            start = prompt.index(phrase, pos)
+            spans.append((phrase, start, start + len(phrase)))
+            pos = start + len(phrase)
+        return spans
+
+    def _token_phrase_owners(
+        self,
+        prompt: str,
+        spans: List[Tuple[str, int, int]],
+        input_ids: List[int],
+    ) -> List[int]:
+        """Map each prompt token to the index of the sub-phrase it belongs to.
+
+        Separators and special tokens map to ``-1``.
+
+        Raises:
+            RuntimeError: The tokeniser's ids differ from the ``input_ids``
+                the processor fed to the model, so boxes cannot be assigned
+                to phrases.
+        """
+        enc = self._processor.tokenizer(prompt, return_offsets_mapping=True)
+        if list(enc["input_ids"]) != list(input_ids):
+            log_error(
+                f"GDINO tokenisation does not match the prompt {prompt!r}",
+                "DETECTION",
+            )
+            raise RuntimeError("GDINO tokenisation does not match the prompt")
+        owners: List[int] = []
+        for start, end in enc["offset_mapping"]:
+            owner = -1
+            if end > start:
+                for k, (_, s, e) in enumerate(spans):
+                    if start >= s and end <= e:
+                        owner = k
+                        break
+            owners.append(owner)
+        return owners
+
+    @staticmethod
+    def _assign_queries(
+        prob: Any, owners: List[int], threshold: float,
+    ) -> List[Tuple[int, int, float]]:
+        """Pick one sub-phrase per query from token probabilities.
+
+        Args:
+            prob: ``(num_queries, max_text_len)`` sigmoid scores (torch or numpy).
+            owners: Sub-phrase index of each prompt token (``-1`` = none).
+            threshold: Minimum box score.
+
+        Returns:
+            ``(query_index, phrase_index, score)`` for every query whose best
+            phrase token reaches *threshold*.  The box score is that token's
+            probability, so a box belongs to exactly one phrase instead of a
+            merged label such as ``"tree palm tree"``.
+        """
+        p = np.asarray(prob, dtype=np.float32)[:, : len(owners)]
+        own = np.asarray(owners)
+        if not (own >= 0).any():
+            return []
+        p = np.where(own[None, :] >= 0, p, 0.0)
+        best_tok = p.argmax(axis=1)
+        best = p[np.arange(p.shape[0]), best_tok]
+        return [
+            (int(q), int(own[best_tok[q]]), float(best[q]))
+            for q in np.nonzero(best >= threshold)[0]
+        ]
 
     # ------------------------------------------------------------------
     # Cross-chunk NMS
@@ -642,7 +684,6 @@ class GroundingDinoDetector(DetectionModel):
             if suppressed[i]:
                 continue
             keep.append(det_i)
-            box_i = _bbox_to_xyxy_norm(det_i.bbox)
             for j in range(i + 1, len(ranked)):
                 if suppressed[j]:
                     continue
@@ -650,8 +691,7 @@ class GroundingDinoDetector(DetectionModel):
                 # Only suppress same-class boxes
                 if det_j.class_id != det_i.class_id:
                     continue
-                box_j = _bbox_to_xyxy_norm(det_j.bbox)
-                if _iou_xyxy(box_i, box_j) >= iou_threshold:
+                if bbox_iou(det_i.bbox, det_j.bbox) >= iou_threshold:
                     suppressed[j] = True
 
         return keep
@@ -661,25 +701,8 @@ class GroundingDinoDetector(DetectionModel):
     # ------------------------------------------------------------------
 
     def _match_label_to_class_id(self, label: str) -> Optional[int]:
-        """Map a GDINO output label string to a schema class ID.
-
-        Matching strategy (first wins):
-        1. Exact match against indexed prompt sub-phrases.
-        2. Containment match – the label contains a known prompt, or vice
-           versa (handles partial matches returned by GDINO).
-        """
-        key = label.strip().lower()
-
-        # 1. Exact
-        if key in self._prompt_to_class_id:
-            return self._prompt_to_class_id[key]
-
-        # 2. Containment (short labels inside prompts or vice-versa)
-        for prompt_key, cid in self._prompt_to_class_id.items():
-            if key in prompt_key or prompt_key in key:
-                return cid
-
-        return None
+        """Schema class ID of a prompt phrase (exact match), or None."""
+        return self._prompt_to_class_id.get(label.strip().lower())
 
     # ------------------------------------------------------------------
     # ABC required properties / helpers
@@ -694,6 +717,8 @@ class GroundingDinoDetector(DetectionModel):
             version="unknown",
             source="huggingface-transformers",
             confidence_threshold=self.confidence_threshold,
+            key=self.key,
+            model_id=self.model_id,
         )
 
     @property
@@ -709,16 +734,6 @@ class GroundingDinoDetector(DetectionModel):
     # ------------------------------------------------------------------
     # Utilities
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def get_identity_mapper(class_ids: List[int]) -> ClassMapper:
-        """Build a ClassMapper where model IDs == schema IDs (pass-through).
-
-        Use this when calling ``LabelService.set_detector()`` so that
-        ``detections_to_annotations`` preserves the schema IDs returned
-        by this detector.
-        """
-        return ClassMapper(model_to_schema={cid: cid for cid in class_ids})
 
     # Attribute names whose enum options describe *visual sub-types* that
     # Grounding DINO can recognise.  Everything else (state, material,
@@ -752,12 +767,6 @@ class GroundingDinoDetector(DetectionModel):
             ("boy",   {"perceived_gender": "male",   "age_group": "child"}),
             ("girl",  {"perceived_gender": "female", "age_group": "child"}),
         ],
-        14: [  # vegetation
-            ("tree",         {"type": "tree_canopy"}),
-            ("palm tree",    {"type": "tree_canopy"}),
-            ("shrub",        {"type": "bush"}),
-            ("potted plant", {"type": "potted_plant"}),
-        ],
     }
 
     @staticmethod
@@ -771,6 +780,9 @@ class GroundingDinoDetector(DetectionModel):
 
         Strategy:
 
+        * **Explicit prompt** → a class with ``prompt`` in the schema uses
+          exactly those phrases (``prompt: []`` leaves it out); the rules
+          below only apply to classes without it.
         * **Aliases** → each becomes a sub-phrase (``bus . truck``).
         * **Sub-type attribute options** → from attributes that name
           *what the object is* (``type``, ``class``, ``propulsion``,
@@ -798,6 +810,13 @@ class GroundingDinoDetector(DetectionModel):
 
         prompts: Dict[int, str] = {}
         for class_def in config.classes.values():
+            # An explicit schema prompt is used verbatim; [] = manual-only class.
+            explicit = getattr(class_def, "prompt", None)
+            if explicit is not None:
+                if explicit:
+                    prompts[class_def.id] = " . ".join(explicit)
+                continue
+
             parts: List[str] = []
 
             # 1. Primary name (human-readable)
@@ -860,11 +879,3 @@ class GroundingDinoDetector(DetectionModel):
 
             prompts[class_def.id] = " . ".join(unique)
         return prompts
-
-    @staticmethod
-    def _get_transformers_version() -> str:
-        try:
-            import transformers
-            return transformers.__version__
-        except (ImportError, AttributeError):
-            return "unknown"

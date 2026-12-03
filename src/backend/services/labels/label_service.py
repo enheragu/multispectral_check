@@ -1,116 +1,274 @@
-"""Label Service - Orchestrates label operations for multispectral datasets.
+"""Label Service - the single entry point for labelling a dataset or collection.
 
-This is the main entry point for labelling functionality, coordinating:
-- LabelStorage: Persistence layer
-- DetectionModel: Auto-detection
-- BBox transforms: Cross-channel projection
-- Source workflow: AUTO → REVIEWED → MANUAL
+One instance lives for the whole app session. It coordinates:
+- LabelStorage: the label files, which hold only boxes a person validated
+  (one storage per dataset; one per child in a collection)
+- SuggestionStore: the detector suggestions waiting for review and the autolabel
+  run registry (one per dataset, like the storages)
+- DetectionModel: produces the suggestions (suggest, under an autolabel run)
+
+Every label change stamps its provenance (common.provenance): ``created`` on a new
+label, ``modified`` on a change, and the file header. A suggestion becomes a label
+through one transition (_promote, behind accept / accept_all / accept_edited), which
+records the suggestion and its run in ``provenance.suggestion``.
+
+The label summary of a dataset carries the review counts of its suggestions, so
+accept, reject, clear_suggestions and end_run drop its cache (label writes already
+do, in LabelStorage).
 
 Follows DESIGN_PHILOSOPHY.md:
-- Single source of truth (LabelStorage._cache)
-- Pure backend (no Qt dependencies)
+- Single source of truth (the label and suggestion files, through their stores)
+- Pure backend (no Qt widgets)
 - Pluggable detection models
 - Lazy loading of heavy dependencies
 
 Usage:
-    service = LabelService(dataset_path)
-    service.load_config("config/labels_multispectral_dataset.yaml")
+    service = LabelService()
+    service.load_config(Path("config/labels_multispectral_dataset.yaml"))
+    service.open(dataset_path, loader)          # or (collection_path, collection)
 
-    # Auto-detect on visible channel
-    annotations = service.auto_detect("image_001", "visible", image)
+    # Detect on the visible channel under a run (the image is read through the source)
+    run_id = service.begin_run(origin=ORIGIN_CLI, channel="visible", scope="all")
+    service.suggest("image_001", "visible", run_id=run_id)
+    service.end_run(run_id, images=1, errors=0, cancelled=False)
 
-    # User reviews
-    service.mark_reviewed("image_001", "visible", annotation_indices=[0, 1])
-
-    # Save
-    service.save_all()
+    # A person reviews: accepting writes a reviewed label at once
+    suggestion = service.pending("image_001", "visible")[0]
+    service.accept("image_001", "visible", suggestion.suggestion_id)
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
+import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import (
+    Any, Callable, Dict, List, Literal, Mapping, NamedTuple, Optional, Sequence, Tuple, Union,
+)
 
 import numpy as np
 
+from backend.services.collection import Collection, source_refs
+from backend.services.image_source import ImageSource
 from common.log_utils import log_debug, log_info, log_warning
-from config import get_config
+from common.provenance import (
+    ORIGIN_DETECTOR, ORIGIN_MANUAL, ORIGIN_PROPAGATION, labeller, now_iso, stamp,
+)
+from common.yaml_utils import file_stamp
+from config import APP_VERSION, get_config
 
 from .label_types import (
+    LABEL_CHANNELS,
+    RUN_SCOPES,
     Annotation,
     AnnotationSource,
+    ChannelSuggestions,
     ImageLabels,
+    ImageSuggestions,
     LabelConfig,
+    LabelProvenance,
+    PROMOTED_STATUSES,
+    Suggestion,
+    SuggestionOrigin,
+    SuggestionRun,
+    SuggestionStatus,
 )
-from .label_storage import LabelStorage
+from .label_storage import LabelFileError, LabelStorage
+from .label_summary_derivation import invalidate_labels_summary_cache, summarize_datasets
+from .suggestion_store import SuggestionFileError, SuggestionStore
+from .bbox_transform import BBox, bbox_area, bbox_contains, bbox_iou, bbox_touches_edge
 from .detection import (
     ClassMapper,
     DetectionModel,
-    DetectionResult,
-    detections_to_annotations,
+    detection_to_suggestion,
     get_default_coco_mapper,
 )
 
 
-# =============================================================================
-# Helpers
-# =============================================================================
+class SuggestionGoneError(Exception):
+    """The suggestion a person acts on is no longer there to review: a later detection on
+    the image (for example "Run labelling on dataset…" in the background) rewrote its
+    suggestions, or it was already reviewed. Caught as KeyError (no suggestion has the id)
+    or ValueError (not pending) as well, through the two subclasses."""
 
-def _bbox_iou(
-    a: Tuple[float, float, float, float],
-    b: Tuple[float, float, float, float],
-) -> float:
-    """Intersection-over-Union for two normalised centre-format boxes.
 
-    Each box is ``(cx, cy, w, h)`` with values in [0, 1].
+class SuggestionNotFoundError(SuggestionGoneError, KeyError):
+    """No suggestion of the image channel has the id."""
+
+
+class SuggestionNotPendingError(SuggestionGoneError, ValueError):
+    """The suggestion with the id is no longer pending."""
+
+
+class OverlayBox(NamedTuple):
+    """One label box as the overlay draws it (coordinates normalised [0,1])."""
+    display: str
+    x_center: float
+    y_center: float
+    width: float
+    height: float
+    color: Tuple[int, int, int]
+    is_auto: bool  # a suggestion pending review, not a label
+
+
+class LabelRef(NamedTuple):
+    """A label or a suggestion of one image channel, as items_at finds it."""
+    kind: Literal["label", "suggestion"]
+    item_id: int  # annotation_id of a label, suggestion_id of a suggestion
+    item: Union[Annotation, Suggestion]
+
+
+class SuggestResult(NamedTuple):
+    """What suggest() stored for one image channel, by status of the new suggestions."""
+    pending: int
+    covered: int  # covered by a human label (of their class, or a box a person reclassified)
+    rejected: int  # match a rejection remembered from an earlier run
+
+
+@dataclasses.dataclass
+class _ActiveRun:
+    """An autolabel run begun on the open dataset or collection (begin_run → end_run).
+
+    *template* is what every dataset's registry records; a collection registers it in
+    a child the first time suggest() stores suggestions there, so *ids* maps each
+    dataset key to the run id that dataset's registry gave it.
     """
-    ax1 = a[0] - a[2] / 2
-    ay1 = a[1] - a[3] / 2
-    ax2 = a[0] + a[2] / 2
-    ay2 = a[1] + a[3] / 2
-
-    bx1 = b[0] - b[2] / 2
-    by1 = b[1] - b[3] / 2
-    bx2 = b[0] + b[2] / 2
-    by2 = b[1] + b[3] / 2
-
-    ix1 = max(ax1, bx1)
-    iy1 = max(ay1, by1)
-    ix2 = min(ax2, bx2)
-    iy2 = min(ay2, by2)
-
-    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-    area_a = a[2] * a[3]
-    area_b = b[2] * b[3]
-    union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
+    template: SuggestionRun
+    ids: Dict[str, str]
 
 
-# Edge threshold for auto-detecting truncation (same as LabelEditDialog)
-_EDGE_THRESHOLD = 0.02
+# Decimal places of the IoU stored in a suggestion's ``covers``.
+_COVER_IOU_DECIMALS = 4
+
+# Statuses of a suggestion a person has not reviewed yet (coverage is recomputed for them).
+_UNREVIEWED = (SuggestionStatus.PENDING, SuggestionStatus.COVERED)
+
+# Statuses of a suggestion a label was created from (``label_id``).
 
 
-def _auto_set_truncation(ann: Annotation) -> None:
-    """Set ``truncation=True`` when the bbox touches an image edge.
+def _detected(channel_suggestions: Optional[ChannelSuggestions]) -> bool:
+    """Whether a channel was detected and not cleared since (LabelService.has_suggestions):
+    a channel "Clear suggestions…" emptied keeps only what a person reviewed, with no run."""
+    return channel_suggestions is not None and channel_suggestions.run is not None
 
-    Uses the same 2 % threshold as :class:`LabelEditDialog` to stay
-    consistent with the manual labelling flow.  Only sets the attribute
-    when it is not already present.
+
+def _matches(suggestion: Suggestion, reviewed: Sequence[Suggestion]) -> List[Tuple[float, Suggestion]]:
+    """The *reviewed* suggestions *suggestion* is a new detection of, with their IoU, best
+    first: same class and IoU >= ``suggestion_match_iou``. The one rule by which a
+    later detection is recognised as something a person already reviewed (a rejection, a
+    reclassified box)."""
+    threshold = get_config().suggestion_match_iou
+    found = [(bbox_iou(entry.bbox, suggestion.bbox), entry)
+             for entry in reviewed if entry.class_id == suggestion.class_id]
+    return sorted([match for match in found if match[0] >= threshold], key=lambda match: -match[0])
+
+
+def _reclassified(suggestions: Sequence[Suggestion], labels: Sequence[Annotation]) -> List[Suggestion]:
+    """The accepted or edited *suggestions* whose label now has another class
+    (Suggestion.is_reclassified): a person said the box is not of the suggested class, so
+    a detection of that class there is not new."""
+    label_classes = {ann.annotation_id: ann.class_id for ann in labels}
+    return [s for s in suggestions if s.is_reclassified(label_classes)]
+
+
+def _remembered(suggestions: Sequence[Suggestion], labels: Sequence[Annotation]) -> List[Suggestion]:
+    """What a person reviewed among an image channel's *suggestions* that a later run must
+    not propose again: the rejections and the reclassified suggestions (_reclassified).
+
+    The one rule of what is kept when the channel's run is replaced (suggest) or its
+    suggestions are cleared (clear_suggestions); *forget_rejected* drops all of it there.
     """
-    if ann.attributes.get("truncation"):
-        return  # Already marked — don't overwrite
-    cx, cy, w, h = ann.bbox
-    left = cx - w / 2
-    right = cx + w / 2
-    top = cy - h / 2
-    bottom = cy + h / 2
-    at_edge = (
-        left <= _EDGE_THRESHOLD
-        or right >= (1.0 - _EDGE_THRESHOLD)
-        or top <= _EDGE_THRESHOLD
-        or bottom >= (1.0 - _EDGE_THRESHOLD)
-    )
-    if at_edge:
-        ann.attributes["truncation"] = True
+    reclassified = _reclassified(suggestions, labels)
+    return [s for s in suggestions
+            if s.status == SuggestionStatus.REJECTED or any(s is r for r in reclassified)]
+
+
+def _coverage(
+    suggestion: Suggestion, labels: Sequence[Annotation], reclassified: Sequence[Suggestion],
+) -> Optional[Dict[str, Any]]:
+    """``covers`` of an unreviewed suggestion; None when nothing covers it (PENDING).
+
+    A suggestion that matches a *reclassified* one (_matches) is covered by that one's
+    label. Otherwise it is covered by the human label of its class it overlaps most, when
+    that IoU reaches ``suggestion_cover_iou``: a label of another class never covers a
+    suggestion (a bicycle is not hidden by its rider). ``iou`` is always the overlap with
+    the box of the label cited (a reclassified label may have been moved too).
+    """
+    matched = _matches(suggestion, reclassified)
+    if matched:
+        best_id = matched[0][1].label_id
+        best_iou = next(bbox_iou(ann.bbox, suggestion.bbox) for ann in labels if ann.annotation_id == best_id)
+    else:
+        best_iou, best_id = max(
+            ((bbox_iou(ann.bbox, suggestion.bbox), ann.annotation_id)
+             for ann in labels if ann.class_id == suggestion.class_id),
+            default=(0.0, None),
+        )
+        if best_id is None or best_iou < get_config().suggestion_cover_iou:
+            return None
+    return {"label_id": best_id, "iou": round(best_iou, _COVER_IOU_DECIMALS)}
+
+
+def _stored_suggestion(
+    stored: ImageSuggestions,
+    image_base: str,
+    channel: str,
+    suggestion_id: int,
+    statuses: Sequence[SuggestionStatus],
+    *,
+    run_id: Optional[str] = None,
+) -> Suggestion:
+    """The suggestion with the id in *stored* (as read under the file's lock), when its
+    status is one of *statuses*; with *run_id*, only while it is still that run's.
+
+    Raises:
+        SuggestionNotFoundError: the channel or the id is gone, or another run replaced it.
+        SuggestionNotPendingError: the suggestion's status is not one of *statuses*.
+    """
+    channel_suggestions = stored.channels.get(channel)
+    suggestion = None
+    if channel_suggestions is not None:
+        suggestion = next((s for s in channel_suggestions.suggestions if s.suggestion_id == suggestion_id), None)
+        if suggestion is not None and run_id not in (None, suggestion.run or channel_suggestions.run):
+            suggestion = None
+    if suggestion is None:
+        raise SuggestionNotFoundError(f"No suggestion {suggestion_id} for {channel}:{image_base}")
+    if suggestion.status not in statuses:
+        raise SuggestionNotPendingError(f"Suggestion {suggestion_id} of {channel}:{image_base} is "
+                                        f"{suggestion.status.value}, not "
+                                        f"{' or '.join(s.value for s in statuses)}")
+    return suggestion
+
+
+def _resync(channel: ChannelSuggestions, labels: Sequence[Annotation], removed: Sequence[int]) -> bool:
+    """Bring *channel*'s statuses in line with its image's current *labels*; True if any changed.
+
+    A suggestion accepted into a label of *removed* (ids of labels just deleted) becomes
+    REJECTED. When it was carried over from an earlier run, the unreviewed suggestions
+    that match it (_matches) are new detections of that box and become REJECTED too, as
+    the next run would make them (suggest); detections of its own run are not. The other
+    unreviewed ones are COVERED (with ``covers``) or PENDING again by _coverage.
+    """
+    changed = False
+    rejected: List[Suggestion] = []
+    for suggestion in channel.suggestions:
+        if suggestion.status in PROMOTED_STATUSES and suggestion.label_id in removed:
+            if suggestion.run is not None:  # reviewed in an earlier run (a reclassified one)
+                rejected.append(suggestion)
+            suggestion.status, suggestion.label_id = SuggestionStatus.REJECTED, None
+            changed = True
+    reclassified = _reclassified(channel.suggestions, labels)
+    for suggestion in channel.suggestions:
+        if suggestion.status in _UNREVIEWED and _matches(suggestion, rejected):
+            suggestion.status, suggestion.covers = SuggestionStatus.REJECTED, None
+            changed = True
+        elif suggestion.status in _UNREVIEWED:
+            covers = _coverage(suggestion, labels, reclassified)
+            status = SuggestionStatus.COVERED if covers else SuggestionStatus.PENDING
+            if (status, covers) != (suggestion.status, suggestion.covers):
+                suggestion.status, suggestion.covers = status, covers
+                changed = True
+    return changed
 
 
 # =============================================================================
@@ -118,79 +276,152 @@ def _auto_set_truncation(ann: Annotation) -> None:
 # =============================================================================
 
 class LabelService:
-    """Orchestrates all label operations for a dataset.
+    """Label and suggestion operations for the open dataset or collection.
 
-    Responsibilities:
-    - Manage label configuration (schema)
-    - Coordinate storage operations
-    - Run auto-detection with pluggable models
-    - Project labels between channels
-    - Handle source workflow (AUTO → REVIEWED → MANUAL)
+    Labels are addressed by annotation id, suggestions by suggestion id (each unique
+    within its image channel). The schema (``load_config``) and the detector survive
+    ``open``/``close``: only the dataset changes.
+
+    Attributes:
+        show_covered: Also show the COVERED suggestions (overlay, items_at callers),
+            a debug view of what the detector proposed over existing labels.
 
     Thread Safety:
     - NOT thread-safe. Use from main thread or with external locking.
-    - Detection can be run in background thread, results merged on main thread.
     """
 
-    def __init__(
-        self,
-        dataset_path: Optional[Path] = None,
-        config_path: Optional[Path] = None,
-    ) -> None:
-        """Initialize label service.
-
-        Args:
-            dataset_path: Path to dataset root (can be set later via set_dataset)
-            config_path: Path to label config YAML (can be set later via load_config)
-        """
-        self._dataset_path: Optional[Path] = None
+    def __init__(self) -> None:
         self._config: Optional[LabelConfig] = None
         self._config_path: Optional[Path] = None
-        self._storage: Optional[LabelStorage] = None
 
-        # Collection mode: per-child storage pool
-        self._collection_children: Dict[str, Path] = {}
-        self._child_storages: Dict[str, LabelStorage] = {}
+        # Open dataset or collection
+        self._root: Optional[Path] = None
+        self._source: Optional[ImageSource] = None
+        # One label storage and one suggestion store per dataset: key '' for a lone
+        # dataset, else the child key
+        self._storages: Dict[str, LabelStorage] = {}
+        self._suggestion_stores: Dict[str, SuggestionStore] = {}
+        # Runs between begin_run and end_run, by the id begin_run returned
+        self._active_runs: Dict[str, _ActiveRun] = {}
 
         # Detection model (lazy loaded)
         self._detector: Optional[DetectionModel] = None
         self._class_mapper: Optional[ClassMapper] = None
 
-        # Initialize if paths provided
-        if dataset_path:
-            self.set_dataset(dataset_path)
-        if config_path:
-            self.load_config(config_path)
+        self.show_covered = False
+
+    # =========================================================================
+    # Dataset
+    # =========================================================================
+
+    def open(self, root: Path, source: ImageSource) -> None:
+        """Work on the dataset or collection at *root*; config and detector are kept.
+
+        A collection routes each namespaced base ("<child key>/<local base>",
+        Collection.resolve) to the LabelStorage and SuggestionStore of the child that
+        owns it.
+
+        Raises:
+            RuntimeError: a run is still active (end_run it first).
+        """
+        self._check_no_active_run()
+        self._root = Path(root)
+        self._source = source
+        datasets = {ref.key: (ref.path, ref.loader) for ref in source_refs(self._root, source)}
+        self._storages = {
+            key: LabelStorage(path, loader=loader, schema_version=self._schema_version)
+            for key, (path, loader) in datasets.items()
+        }
+        self._suggestion_stores = {key: SuggestionStore(path) for key, (path, _) in datasets.items()}
+        log_debug(f"Labels opened for {self._root} ({len(self._storages)} dataset(s))", "LABELS")
+
+    def close(self) -> None:
+        """Forget the open dataset or collection (config and detector are kept).
+
+        Raises:
+            RuntimeError: a run is still active (end_run it first).
+        """
+        self._check_no_active_run()
+        self._root = None
+        self._source = None
+        self._storages = {}
+        self._suggestion_stores = {}
+
+    def _check_no_active_run(self) -> None:
+        if self._active_runs:
+            raise RuntimeError(f"Autolabel run(s) still active: {', '.join(self._active_runs)}")
+
+    def _schema_version(self) -> Optional[str]:
+        """schema_version of the loaded schema (the label file header), None without one."""
+        return self._config.schema_version if self._config else None
+
+    def _resolve(self, image_base: str) -> Tuple[str, str]:
+        """Dataset key ('' for a lone dataset, else the child key) and local base of an image.
+
+        Raises:
+            RuntimeError: nothing is open.
+            KeyError: a collection base no child owns (logged by Collection.resolve).
+        """
+        if self._source is None:
+            raise RuntimeError("LabelService has no open dataset: call open() first")
+        if not isinstance(self._source, Collection):
+            return "", image_base
+        resolved = self._source.resolve(image_base)
+        if resolved is None:
+            raise KeyError(f"No child dataset for collection base {image_base!r}")
+        return resolved.child_key, resolved.local_base
+
+    def _route(self, image_base: str) -> Tuple[LabelStorage, str]:
+        """Storage and local base of an image of the open dataset or collection (see _resolve)."""
+        key, local_base = self._resolve(image_base)
+        return self._storages[key], local_base
+
+    def dataset_key(self, image_base: str) -> str:
+        """Key of the dataset that owns an image: '' for a lone dataset, else the child key.
+
+        Raises:
+            RuntimeError: nothing is open.
+            KeyError: a collection base no child owns.
+        """
+        return self._resolve(image_base)[0]
+
+    def read_image(self, image_base: str, channel: str, *, gray: bool = False) -> Optional[np.ndarray]:
+        """Decode an image of the open dataset or collection (the source's read_image).
+
+        Returns None when the channel has no image or it cannot be decoded.
+        """
+        if self._source is None:
+            raise RuntimeError("LabelService has no open dataset: call open() first")
+        return self._source.read_image(image_base, channel, gray=gray)
 
     # =========================================================================
     # Configuration
     # =========================================================================
 
     def load_config(self, config_path: Path) -> None:
-        """Load label configuration from YAML file."""
-        self._config = LabelConfig.from_yaml(config_path)
-        self._config_path = config_path
+        """Load the label schema; a loaded schema-dependent detector is reconfigured.
+
+        Atomic: the schema is validated and the detector reconfigured before anything
+        changes, so on failure the previous schema and detector are kept.
+
+        Raises:
+            ValueError: the schema is invalid (LabelConfig.from_yaml), or the detector
+                rejects it.
+        """
+        new_config = LabelConfig.from_yaml(config_path)
+        class_mapper = self._class_mapper
+        if self._detector is not None and hasattr(self._detector, "configure_from_schema"):
+            # A schema-dependent detector (Grounding DINO, or an ensemble holding one)
+            # prompts the schema classes and returns schema ids: rebuild its prompts and
+            # its identity mapper.
+            self._detector.configure_from_schema(new_config)
+            class_mapper = ClassMapper.identity(self._detector.supported_class_ids)
+            log_info(f"Detector reconfigured for the new schema: {self._detector.get_model_info().name}")
+        self._config = new_config
+        self._config_path = Path(config_path)
+        self._class_mapper = class_mapper
         log_info(f"Loaded label config: {len(self._config.classes)} classes")
-
-        # Re-initialize storage with new config if dataset is set
-        if self._dataset_path and self._config:
-            self._init_storage()
-
-    def set_dataset(self, dataset_path: Path) -> None:
-        """Set the active dataset path."""
-        self._dataset_path = Path(dataset_path)
-
-        # Initialize storage if config is loaded
-        if self._config:
-            self._init_storage()
-
-    def _init_storage(self) -> None:
-        """Initialize label storage for current dataset and config."""
-        if not self._dataset_path or not self._config:
-            return
-
-        self._storage = LabelStorage(dataset_path=self._dataset_path)
-        log_debug(f"Label storage initialized for {self._dataset_path}")
+        self._validate_mapper_attrs()
 
     @property
     def config(self) -> Optional[LabelConfig]:
@@ -199,62 +430,8 @@ class LabelService:
 
     @property
     def is_ready(self) -> bool:
-        """Check if service is ready for operations."""
-        if self._collection_children:
-            return self._config is not None
-        return self._storage is not None and self._config is not None
-
-    # =========================================================================
-    # Collection Support
-    # =========================================================================
-
-    def set_collection_children(self, children: Dict[str, Path]) -> None:
-        """Configure collection mode with child dataset paths.
-
-        In collection mode, namespaced bases like ``child_key/actual_base``
-        are routed to per-child LabelStorage instances so that label files
-        live under each child dataset's ``labels/`` directory.
-
-        Args:
-            children: Maps child_key to child dataset directory path.
-        """
-        self._collection_children = dict(children)
-        self._child_storages.clear()
-        log_debug(f"Collection label mode: {len(children)} children configured")
-
-    def _resolve(self, image_base: str) -> Tuple[Optional[LabelStorage], str]:
-        """Resolve storage and base name for potentially namespaced bases.
-
-        In collection mode, splits ``child_key/actual_base`` and routes
-        to the child's :class:`LabelStorage`.  In single-dataset mode,
-        returns ``self._storage`` unchanged.
-
-        Returns:
-            ``(storage, local_base)`` — *storage* may be ``None`` when the
-            service is uninitialised or the child key is unknown.
-        """
-        if self._collection_children and "/" in image_base:
-            child_key, local_base = image_base.rsplit("/", 1)
-            child_path = self._collection_children.get(child_key)
-            if child_path:
-                if child_key not in self._child_storages:
-                    self._child_storages[child_key] = LabelStorage(dataset_path=child_path)
-                return self._child_storages[child_key], local_base
-        return self._storage, image_base
-
-    def _all_storages(self) -> List[LabelStorage]:
-        """Return every active storage (main + per-child)."""
-        storages: List[LabelStorage] = []
-        if self._storage:
-            storages.append(self._storage)
-        storages.extend(self._child_storages.values())
-        return storages
-
-    def _save_and_invalidate(self, storage: LabelStorage, channel: str, base: str) -> bool:
-        """Save a single image's labels and mark the summary cache stale."""
-        result = storage.save_labels(channel, base)
-        self.invalidate_labels_summary_cache()
-        return result
+        """A schema is loaded and a dataset or collection is open."""
+        return self._config is not None and self._source is not None
 
     # =========================================================================
     # Detection Model
@@ -265,13 +442,15 @@ class LabelService:
         detector: DetectionModel,
         class_mapper: Optional[ClassMapper] = None,
     ) -> None:
-        """Set the detection model to use for auto-detection.
+        """Set the detection model used for auto-detection; the previous one is unloaded.
 
         Args:
             detector: DetectionModel instance
             class_mapper: Optional mapper from model classes to schema classes.
                          If None, uses default COCO mapper.
         """
+        if self._detector is not None and self._detector is not detector:
+            self._detector.unload()
         self._detector = detector
         self._class_mapper = class_mapper or get_default_coco_mapper()
         log_info(f"Detector set: {detector.get_model_info().name}")
@@ -283,7 +462,6 @@ class LabelService:
         *,
         file_path: Optional[str] = None,
         confidence_threshold: Optional[float] = None,
-        image_size: Optional[Tuple[int, int]] = None,
     ) -> None:
         """Load a detection model by key via the detector factory.
 
@@ -295,9 +473,6 @@ class LabelService:
                        (e.g. ``"gdino-base"``, ``"yolov8"``).
             file_path: Weights file (required for models that need one).
             confidence_threshold: Optional override for the model default.
-            image_size: Dataset image dimensions ``(width, height)``.
-                        Used to configure processing resolution so the
-                        detector sees images at their full native size.
         """
         from .detection.detector_factory import create_detector
 
@@ -306,14 +481,28 @@ class LabelService:
             label_config=self._config,
             file_path=file_path,
             confidence_threshold=confidence_threshold,
-            image_size=image_size,
         )
         self.set_detector(detector, mapper)
+
+    def unload_detector(self) -> None:
+        """Release the detection model (labels are already on disk)."""
+        if self._detector is not None:
+            self._detector.unload()
+            self._detector = None
+            self._class_mapper = None
 
     @property
     def has_detector(self) -> bool:
         """Check if a detection model is configured."""
         return self._detector is not None
+
+    @property
+    def detector(self) -> Optional[Tuple[DetectionModel, ClassMapper]]:
+        """The detection model and its class mapper (None without a model), for an
+        autolabel run that shares them (autolabel_runner)."""
+        if self._detector is None:
+            return None
+        return self._detector, self._class_mapper
 
     def _validate_mapper_attrs(self) -> None:
         """Warn if mapper-inferred attribute keys don't match loaded schema.
@@ -345,1034 +534,867 @@ class LabelService:
                     )
 
     # =========================================================================
-    # Label Operations - Read
+    # Reading
     # =========================================================================
 
-    def get_labels(
-        self,
-        image_base: str,
-        channel: str,
-    ) -> Optional[ImageLabels]:
-        """Get labels for an image.
-
-        Args:
-            image_base: Image base name (without extension)
-            channel: Channel name ('visible' or 'lwir')
-
-        Returns:
-            ImageLabels or None if storage not initialized
-        """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
+    def _labels(self, image_base: str, channel: str) -> Optional[ImageLabels]:
+        """Labels of an image, or None when its label file cannot be read (logged by LabelStorage)."""
+        storage, local_base = self._route(image_base)
+        try:
+            return storage.load(channel, local_base)
+        except LabelFileError:
             return None
-        return storage.load_labels(channel, image_base)
 
-    def get_annotations(
-        self,
-        image_base: str,
-        channel: str,
-    ) -> List[Annotation]:
-        """Get annotations for an image.
+    def annotations(self, image_base: str, channel: str) -> List[Annotation]:
+        """Labels of an image (empty when none, or when its label file cannot be read)."""
+        labels = self._labels(image_base, channel)
+        return list(labels.annotations) if labels else []
 
-        Args:
-            image_base: Image base name
-            channel: Channel name
+    def _channel_suggestions(self, image_base: str, channel: str) -> Optional[ChannelSuggestions]:
+        """Suggestions of an image channel; None when it has none or its suggestion file
+        cannot be read (logged by SuggestionStore)."""
+        key, local_base = self._resolve(image_base)
+        try:
+            return self._suggestion_stores[key].load(local_base).channels.get(channel)
+        except SuggestionFileError:
+            return None
 
-        Returns:
-            List of annotations (empty if none)
+    def has_suggestions(self, image_base: str, channel: str) -> bool:
+        """True when a detection stored suggestions for an image channel, of any status
+        (pending, covered, accepted, edited or rejected), and they were not cleared since.
+
+        The one rule for "already detected" (the runner's scope ``missing``, the counts of
+        the "Run labelling on dataset…" dialog, auto mode): an image whose suggestions a
+        person rejected one by one has suggestions, so it is not detected again; one
+        cleared with "Clear suggestions…" has none, even while what a person reviewed is
+        kept (its rejections and reclassified suggestions, ChannelSuggestions.run is None),
+        so it is detected again and what was kept filters the new detections. False as
+        well when the channel has never been detected or its suggestion file cannot be
+        read.
         """
-        labels = self.get_labels(image_base, channel)
-        return labels.annotations if labels else []
+        return _detected(self._channel_suggestions(image_base, channel))
 
-    def get_annotations_by_source(
-        self,
-        image_base: str,
-        channel: str,
-        source: AnnotationSource,
-    ) -> List[Annotation]:
-        """Get annotations filtered by source.
-
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            source: Filter by this source (AUTO, REVIEWED, MANUAL)
-
-        Returns:
-            List of matching annotations
-        """
-        labels = self.get_labels(image_base, channel)
-        if not labels:
+    def pending(self, image_base: str, channel: str, *, include_covered: bool = False) -> List[Suggestion]:
+        """Suggestions of an image channel waiting for review (PENDING, plus COVERED
+        with *include_covered*); empty when its suggestion file cannot be read."""
+        statuses = _UNREVIEWED if include_covered else (SuggestionStatus.PENDING,)
+        channel_suggestions = self._channel_suggestions(image_base, channel)
+        if channel_suggestions is None:
             return []
-        return [a for a in labels.annotations if a.source == source]
+        return [s for s in channel_suggestions.suggestions if s.status in statuses]
 
-    def count_annotations(
+    def items_at(
         self,
         image_base: str,
         channel: str,
-    ) -> Dict[str, int]:
-        """Count annotations by source.
+        x: float,
+        y: float,
+        *,
+        to_display: Optional[Callable[[BBox], Optional[BBox]]] = None,
+        include_covered: bool = False,
+    ) -> List[LabelRef]:
+        """Labels and pending suggestions whose box contains the normalised point,
+        smallest area first (the box a click most likely means).
 
-        Returns:
-            Dict with keys 'auto', 'reviewed', 'manual', 'total'
+        Args:
+            x, y: Point in normalised coordinates of the frame the boxes are tested in.
+            to_display: Maps a stored box (original image coordinates) to the displayed
+                frame (aligned / undistorted view) before testing; a box it maps to None
+                is not shown, so it is never hit. None tests the stored boxes as they are.
+            include_covered: Also test the COVERED suggestions.
         """
-        labels = self.get_labels(image_base, channel)
-        if not labels:
-            return {"auto": 0, "reviewed": 0, "manual": 0, "total": 0}
+        refs = [LabelRef("label", a.annotation_id, a) for a in self.annotations(image_base, channel)]
+        refs += [
+            LabelRef("suggestion", s.suggestion_id, s)
+            for s in self.pending(image_base, channel, include_covered=include_covered)
+        ]
+        hits = []
+        for ref in refs:
+            box = to_display(ref.item.bbox) if to_display else ref.item.bbox
+            if box is not None and bbox_contains(box, x, y):
+                hits.append((bbox_area(box), ref))
+        return [ref for _, ref in sorted(hits, key=lambda hit: hit[0])]
 
-        counts = labels.count_by_source()
-        return {
-            "auto": counts[AnnotationSource.AUTO],
-            "reviewed": counts[AnnotationSource.REVIEWED],
-            "manual": counts[AnnotationSource.MANUAL],
-            "total": len(labels.annotations),
-        }
+    def overlay_signature(self, image_base: str, channel: str) -> Tuple[Any, ...]:
+        """Signature of what the overlay draws for an image channel (overlay cache invalidation).
 
-    def has_labels(self, image_base: str, channel: str) -> bool:
-        """Check if image has any labels."""
-        labels = self.get_labels(image_base, channel)
-        return labels is not None and len(labels.annotations) > 0
-
-    def has_unreviewed(self, image_base: str, channel: str) -> bool:
-        """Check if image has unreviewed (AUTO) annotations."""
-        labels = self.get_labels(image_base, channel)
-        if not labels:
-            return False
-        return any(a.source == AnnotationSource.AUTO for a in labels.annotations)
+        (label file stamp, suggestion file stamp, show_covered, compact overlay boxes):
+        computed for every image, labelled or not, so suggestions written by another
+        program also redraw the overlay.
+        """
+        key, local_base = self._resolve(image_base)
+        compact = tuple(
+            (box.display, round(box.x_center, 4), round(box.y_center, 4),
+             round(box.width, 4), round(box.height, 4), box.is_auto)
+            for box in self.overlay_boxes(image_base, channel)
+        )
+        return (
+            file_stamp(self._storages[key].label_path(channel, local_base)),
+            file_stamp(self._suggestion_stores[key].path_for(local_base)),
+            self.show_covered,
+            compact,
+        )
 
     # =========================================================================
-    # Label Operations - Write
+    # Display (schema-driven)
     # =========================================================================
 
-    def add_annotation(
+    def describe(self, item: Union[Annotation, Suggestion], *, short: bool = False) -> str:
+        """Text naming a label or a suggestion: "id: name", plus (unless *short*) its
+        class attributes listed in the schema, the detection score of a suggestion and
+        "⚠" when a neighbouring frame contradicts a label attribute nobody has
+        reviewed yet (Annotation.open_conflicts)."""
+        cls_def = self._config.classes.get(item.class_id) if self._config else None
+        cls_name = cls_def.name if cls_def else item.class_id
+        text = f"{item.class_id}: {cls_name}" if item.class_id != cls_name else cls_name
+        if short:
+            return text
+        if cls_def:
+            values = [
+                str(item.attributes[key]) for key in cls_def.attributes
+                if item.attributes.get(key) not in (None, "", "unknown")
+            ]
+            if values:
+                text += f" ({', '.join(values)})"
+        if isinstance(item, Suggestion) and item.score < 1.0:
+            text += f" {item.score:.0%}"
+        if isinstance(item, Annotation) and item.open_conflicts():
+            text += " ⚠"
+        return text
+
+    def overlay_boxes(self, image_base: str, channel: str) -> List[OverlayBox]:
+        """Labels and pending suggestions of an image as the overlay draws them
+        (described, coloured by class; suggestions as is_auto, the COVERED ones only
+        with show_covered)."""
+        from backend.utils.labels import class_color
+
+        items: List[Union[Annotation, Suggestion]] = [
+            *self.annotations(image_base, channel),
+            *self.pending(image_base, channel, include_covered=self.show_covered),
+        ]
+        boxes: List[OverlayBox] = []
+        for item in items:
+            cls_def = self._config.classes.get(item.class_id) if self._config else None
+            x, y, w, h = item.bbox
+            boxes.append(OverlayBox(
+                self.describe(item), x, y, w, h,
+                class_color(cls_def.name if cls_def else item.class_id),
+                isinstance(item, Suggestion),
+            ))
+        return boxes
+
+    # =========================================================================
+    # Label changes (by annotation id; each one is written at once and stamped)
+    # =========================================================================
+
+    def add_manual(
         self,
         image_base: str,
         channel: str,
-        annotation: Annotation,
-    ) -> None:
-        """Add a single annotation.
+        class_id: str,
+        bbox: BBox,
+        attributes: Mapping[str, Any],
+    ) -> int:
+        """Add a box drawn by a person (MANUAL, created stamp) and return its id.
 
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            annotation: Annotation to add
+        Raises:
+            ValueError: an attribute value the schema does not allow (nothing is added).
         """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
+        self._validate_attributes(class_id, attributes)
+        storage, local_base = self._route(image_base)
+        ann = Annotation(
+            class_id=class_id,
+            bbox=tuple(bbox),
+            source=AnnotationSource.MANUAL,
+            attributes=dict(attributes),
+            provenance=LabelProvenance(created=stamp(ORIGIN_MANUAL)),
+        )
+        ann_id = storage.add(channel, local_base, ann)
+        self._sync_suggestions(image_base, channel)
+        return ann_id
 
-        # LabelStorage.add_annotation handles load + mark_dirty
-        storage.add_annotation(channel, image_base, annotation)
-
-    def add_annotations(
+    def edit(
         self,
         image_base: str,
         channel: str,
-        annotations: List[Annotation],
-    ) -> None:
-        """Add multiple annotations.
-
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            annotations: Annotations to add
-        """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
-
-        for ann in annotations:
-            storage.add_annotation(channel, image_base, ann)
-
-    def set_annotations(
-        self,
-        image_base: str,
-        channel: str,
-        annotations: List[Annotation],
-    ) -> None:
-        """Replace all annotations for an image.
-
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            annotations: New annotations (replaces existing)
-        """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
-
-        labels = storage.load_labels(channel, image_base)
-        labels.annotations = list(annotations)
-        storage.mark_dirty(channel, image_base)
-
-    def remove_annotation(
-        self,
-        image_base: str,
-        channel: str,
-        index: int,
-    ) -> Optional[Annotation]:
-        """Remove annotation by index.
-
-        Returns:
-            Removed annotation or None if index invalid
-        """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
-
-        labels = storage.load_labels(channel, image_base)
-        if not labels or index < 0 or index >= len(labels.annotations):
-            return None
-
-        removed = labels.annotations.pop(index)
-        storage.mark_dirty(channel, image_base)
-        # Save immediately for manual deletions
-        self._save_and_invalidate(storage, channel, image_base)
-        return removed
-
-    def update_annotation(
-        self,
-        image_base: str,
-        channel: str,
-        annotation_id: Optional[int],
-        new_class_id: Optional[str] = None,
-        new_attributes: Optional[Dict[str, Any]] = None,
-        new_bbox: Optional[Tuple[float, float, float, float]] = None,
+        ann_id: int,
+        *,
+        class_id: Optional[str] = None,
+        bbox: Optional[BBox] = None,
+        attributes: Optional[Mapping[str, Any]] = None,
+        reviewed: Sequence[str] = (),
     ) -> bool:
-        """Update an existing annotation's class, bbox, and/or attributes.
+        """Change a label (None keeps a field); it gets a ``modified`` stamp (manual).
 
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            annotation_id: ID of annotation to update (None uses index search)
-            new_class_id: New class ID (None keeps existing)
-            new_attributes: New attributes dict (merged with existing)
-            new_bbox: New bounding box (x_center, y_center, width, height) normalized
+        *attributes* REPLACE the current ones and are checked against the schema
+        (AttributeDefinition.validate_value). The suggested_attrs and attr_conflicts
+        of the keys whose value the edit changed or removed are cleared: a person
+        set them. The *reviewed* keys (shown highlighted to the person, who saved
+        them) lose their suggested mark, and their conflicts are kept as reviewed
+        (``"reviewed": True``, no longer shown) so propagation does not flag the
+        same contradiction again; a conflict the new value agrees with is dropped.
 
         Returns:
-            True if annotation was updated, False if not found
+            False when no annotation has the id.
+
+        Raises:
+            ValueError: an attribute value the schema does not allow (nothing is changed).
         """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
-
-        labels = storage.load_labels(channel, image_base)
-        if not labels:
+        storage, local_base = self._route(image_base)
+        labels = storage.load(channel, local_base)
+        ann = labels.get_annotation(ann_id)
+        if ann is None:
             return False
-
-        # Find annotation by ID or index
-        target_ann = None
-        target_idx = None
-        for idx, ann in enumerate(labels.annotations):
-            if ann.annotation_id == annotation_id:
-                target_ann = ann
-                target_idx = idx
-                break
-
-        if target_ann is None:
-            # No annotation with this id. Do NOT fall back to using the id as a list index:
-            # ids are not positions, so that could silently edit a different box.
-            return False
-
-        # Update class if provided
-        if new_class_id is not None:
-            target_ann.class_id = new_class_id
-
-        # Update bbox if provided
-        if new_bbox is not None:
-            # Annotation.bbox is a tuple, we need to create a new dataclass instance
-            # or update the field directly if it's mutable
-            from dataclasses import replace
-            labels.annotations[target_idx] = replace(target_ann, bbox=new_bbox)
-            target_ann = labels.annotations[target_idx]
-
-        # Merge attributes
-        if new_attributes:
-            if target_ann.attributes is None:
-                target_ann.attributes = {}
-            target_ann.attributes.update(new_attributes)
-
-        storage.mark_dirty(channel, image_base)
-        # Save immediately for manual edits
-        self._save_and_invalidate(storage, channel, image_base)
-        log_debug(f"Updated annotation {annotation_id} in {channel}/{image_base}", "LABELS")
+        new_class_id = str(class_id) if class_id is not None else ann.class_id
+        if attributes is not None:
+            self._validate_attributes(new_class_id, attributes)
+            changed = {
+                key for key in set(ann.attributes) | set(attributes)
+                if ann.attributes.get(key) != attributes.get(key)
+            }
+            ann.suggested_attrs = sorted(
+                key for key in ann.suggested_attrs if key in attributes and key not in changed
+            )
+            ann.attr_conflicts = {
+                key: conflict for key, conflict in ann.attr_conflicts.items()
+                if key in attributes and (key not in changed or key in reviewed)
+            }
+            ann.attributes = dict(attributes)
+        ann.suggested_attrs = [key for key in ann.suggested_attrs if key not in reviewed]
+        ann.attr_conflicts = {
+            key: {**conflict, "reviewed": True} if key in reviewed else conflict
+            for key, conflict in ann.attr_conflicts.items()
+            if key not in reviewed or ann.attributes.get(key) != conflict.get("value")
+        }
+        ann.class_id = new_class_id
+        if bbox is not None:
+            ann.bbox = tuple(bbox)
+        ann.provenance.modified = stamp(ORIGIN_MANUAL)
+        storage.write(channel, local_base, labels)
+        log_debug(f"Edited annotation {ann_id} in {channel}/{image_base}", "LABELS")
+        self._sync_suggestions(image_base, channel)
         return True
 
-    def clear_annotations(
-        self,
-        image_base: str,
-        channel: str,
-        source_filter: Optional[AnnotationSource] = None,
-    ) -> int:
-        """Clear annotations, optionally filtered by source.
+    def _validate_attributes(self, class_id: str, attributes: Mapping[str, Any]) -> None:
+        """Raise ValueError for a value the schema does not allow (keys it does not define pass)."""
+        if self._config is None:
+            return
+        cls_def = self._config.classes.get(class_id)
+        definitions = {**self._config.universal_attrs, **(cls_def.attributes if cls_def else {})}
+        for key, value in attributes.items():
+            definition = definitions.get(key)
+            if definition is not None and not definition.validate_value(value):
+                raise ValueError(f"Invalid value {value!r} for attribute {key!r} of class {class_id}")
 
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            source_filter: If set, only clear annotations with this source
+    def delete(self, image_base: str, channel: str, ann_id: int) -> bool:
+        """Delete a label by id. False if no annotation has the id.
 
-        Returns:
-            Number of annotations removed
+        The suggestion the label was accepted from becomes REJECTED, so a later run
+        does not propose it again; suggestions it covered are pending again.
         """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
-
-        labels = storage.load_labels(channel, image_base)
-        if not labels:
-            return 0
-
-        if source_filter is None:
-            count = len(labels.annotations)
-            labels.annotations.clear()
-        else:
-            original = labels.annotations
-            labels.annotations = [a for a in original if a.source != source_filter]
-            count = len(original) - len(labels.annotations)
-
-        if count > 0:
-            storage.mark_dirty(channel, image_base)
-        return count
-
-    # =========================================================================
-    # Source Workflow
-    # =========================================================================
-
-    def mark_reviewed(
-        self,
-        image_base: str,
-        channel: str,
-        indices: Optional[List[int]] = None,
-    ) -> int:
-        """Mark AUTO annotations as REVIEWED.
-
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            indices: Specific indices to mark, or None for all AUTO
-
-        Returns:
-            Number of annotations marked
-        """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
-
-        labels = storage.load_labels(channel, image_base)
-        if not labels:
-            return 0
-
-        count = 0
-        for i, ann in enumerate(labels.annotations):
-            if ann.source == AnnotationSource.AUTO:
-                if indices is None or i in indices:
-                    ann.source = AnnotationSource.REVIEWED
-                    count += 1
-
-        if count > 0:
-            storage.mark_dirty(channel, image_base)
-            self._save_and_invalidate(storage, channel, image_base)
-        return count
-
-    def mark_all_reviewed(
-        self,
-        image_base: str,
-        channel: str,
-    ) -> int:
-        """Mark all AUTO annotations as REVIEWED."""
-        return self.mark_reviewed(image_base, channel, indices=None)
-
-    def accept_annotation(
-        self,
-        image_base: str,
-        channel: str,
-        annotation_id: int,
-    ) -> bool:
-        """Accept a single AUTO annotation by its annotation_id.
-
-        Convenience wrapper around mark_reviewed that finds the list
-        index for the given annotation_id.
-
-        Returns:
-            True if annotation was accepted, False if not found or not AUTO
-        """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
-        labels = storage.load_labels(channel, image_base)
-        if not labels:
+        storage, local_base = self._route(image_base)
+        if storage.remove(channel, local_base, ann_id) is None:
             return False
-        for i, ann in enumerate(labels.annotations):
-            if ann.annotation_id == annotation_id:
-                if ann.source == AnnotationSource.AUTO:
-                    ann.source = AnnotationSource.REVIEWED
-                    storage.mark_dirty(channel, image_base)
-                    self._save_and_invalidate(storage, channel, image_base)
-                    return True
-                return False
-        return False
+        self._sync_suggestions(image_base, channel, removed=(ann_id,))
+        return True
 
-    # =========================================================================
-    # Auto Detection
-    # =========================================================================
+    def clear(self, image_base: str, channels: Sequence[str] = LABEL_CHANNELS) -> int:
+        """Remove every label of an image in *channels* (written at once); return how many.
 
-    def auto_detect(
+        As with delete(), the suggestions they were accepted from become REJECTED.
+        """
+        storage, local_base = self._route(image_base)
+        count = 0
+        for channel in channels:
+            removed = tuple(a.annotation_id for a in storage.load(channel, local_base).annotations)
+            count += storage.clear(channel, local_base)
+            if removed:
+                self._sync_suggestions(image_base, channel, removed=removed)
+        return count
+
+    def fill_attributes(
         self,
         image_base: str,
         channel: str,
-        image: np.ndarray,
-        confidence_threshold: Optional[float] = None,
-        replace_existing_auto: bool = True,
-    ) -> List[Annotation]:
-        """Run auto-detection on an image.
+        fills: Mapping[int, Mapping[str, Any]],
+        conflicts: Mapping[int, Mapping[str, Any]],
+    ) -> int:
+        """Fill empty attributes and record conflicts, per annotation id (one write).
 
-        If the image already has AUTO annotations that match the new
-        detections (same classes, similar bounding boxes), the method
-        returns the existing set without touching storage — avoiding
-        unnecessary writes and preserving any user-reviewed edits.
-
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            image: Image as numpy array (BGR format)
-            confidence_threshold: Override detector threshold
-            replace_existing_auto: If True, removes existing AUTO annotations first
+        A value in *fills* is set only where the annotation has none, and its key is
+        added to suggested_attrs (a machine filled it). *conflicts* entries
+        (``{key: {...}}``) are recorded in attr_conflicts where the key has none
+        (a recorded conflict, open or reviewed, is kept). Unknown ids are ignored.
+        Each changed annotation gets a ``modified`` stamp (propagation). Boxes and
+        classes do not change, so suggestion coverage stays as it is.
 
         Returns:
-            List of new AUTO annotations added (empty if skipped)
+            Number of annotations changed.
         """
-        if not self._detector:
-            raise RuntimeError("No detector configured. Call set_detector() first.")
-        storage, local_base = self._resolve(image_base)
-        if not storage:
-            raise RuntimeError("LabelService not initialized")
-
-        # Run detection
-        detections = self._detector.detect(image, confidence_threshold)
-        log_debug(f"Detection found {len(detections)} objects")
-
-        # Convert to annotations with source=AUTO
-        annotations = detections_to_annotations(detections, self._class_mapper)
-        log_debug(f"Mapped to {len(annotations)} annotations")
-
-        # Add model info to attributes
-        model_info = self._detector.get_model_info()
-        for ann in annotations:
-            ann.attributes["model"] = model_info.name
-            ann.attributes["model_version"] = model_info.version
-            # Auto-detect truncation when bbox touches image edges
-            _auto_set_truncation(ann)
-
-        # ── Per-class confidence filtering ──
-        # If the label config defines min_confidence per class, discard
-        # annotations that passed the detector's global threshold but
-        # fall below their class-specific minimum.
-        if self._config:
-            before = len(annotations)
-            filtered: List[Annotation] = []
-            for ann in annotations:
-                cls_def = self._config.classes.get(ann.class_id)
-                if cls_def and cls_def.min_confidence is not None:
-                    if ann.confidence < cls_def.min_confidence:
-                        log_debug(
-                            f"Filtered {ann.class_id} ({ann.confidence:.0%} "
-                            f"< min {cls_def.min_confidence:.0%})",
-                            "DETECTION",
-                        )
-                        continue
-                filtered.append(ann)
-            annotations = filtered
-            dropped = before - len(annotations)
-            if dropped:
-                log_debug(
-                    f"Per-class confidence filter removed {dropped} annotation(s)",
-                    "DETECTION",
-                )
-
-        # ── Skip if existing AUTO labels already match ──
-        if replace_existing_auto:
-            existing = [
-                a for a in self.get_annotations(image_base, channel)
-                if a.source == AnnotationSource.AUTO
-            ]
-            if self._annotations_match(existing, annotations):
-                log_debug(
-                    f"Skipping {image_base}/{channel}: "
-                    f"existing {len(existing)} AUTO labels match new detections"
-                )
-                return []
-            self.clear_annotations(image_base, channel, AnnotationSource.AUTO)
-
-        # Add new annotations
-        self.add_annotations(image_base, channel, annotations)
-        # Flush to disk so label report / workspace table see the change
-        self._save_and_invalidate(storage, channel, local_base)
-
-        return annotations
-
-    # ------------------------------------------------------------------
+        storage, local_base = self._route(image_base)
+        labels = storage.load(channel, local_base)
+        changed = 0
+        for ann_id in set(fills) | set(conflicts):
+            ann = labels.get_annotation(ann_id)
+            if ann is None:
+                continue
+            filled = {k: v for k, v in fills.get(ann_id, {}).items() if ann.attributes.get(k) is None}
+            flagged = {
+                k: dict(v) for k, v in conflicts.get(ann_id, {}).items() if k not in ann.attr_conflicts
+            }
+            if not filled and not flagged:
+                continue
+            ann.attributes.update(filled)
+            ann.suggested_attrs = sorted(set(ann.suggested_attrs) | set(filled))
+            ann.attr_conflicts.update(flagged)
+            ann.provenance.modified = stamp(ORIGIN_PROPAGATION)
+            changed += 1
+        if changed:
+            storage.write(channel, local_base, labels)
+        return changed
 
     @staticmethod
-    def _annotations_match(
-        existing: List[Annotation],
-        new: List[Annotation],
-        iou_threshold: float = 0.70,
-    ) -> bool:
-        """Check whether two annotation sets are equivalent.
+    def _update_suggestions(
+        store: SuggestionStore, local_base: str, fn: Callable[[ImageSuggestions], None],
+    ) -> ImageSuggestions:
+        """The one write of an image's suggestion file: SuggestionStore.update, then drop
+        the dataset's label summary cache (its review counts may have changed), as
+        LabelStorage.write does after every label write. The cache is dropped even when
+        the update fails, since the file may have been written."""
+        try:
+            return store.update(local_base, fn)
+        finally:
+            invalidate_labels_summary_cache(store.dataset_path)
 
-        Returns True when both sets have the same number of items and
-        each existing annotation has a matching new one (same class_id,
-        IoU ≥ *iou_threshold*).  This is an O(N²) comparison but N is
-        typically ≤ 50 per image so the cost is negligible.
+    def _sync_suggestions(self, image_base: str, channel: str, *, removed: Sequence[int] = ()) -> None:
+        """After a label change of an image channel, bring its suggestions in line (_resync).
 
-        The threshold is intentionally high so that two *distinct*
-        nearby instances of the same class are not confused as duplicates.
+        Writes the suggestion file only when a status changed. A suggestion file that
+        cannot be read or written is left as it is (logged): the label change stands,
+        and the next label change of the image recomputes the coverage (a deleted
+        label's suggestion then stays as it was instead of becoming REJECTED).
         """
-        if len(existing) != len(new):
-            return False
-        if not existing:
-            return True  # both empty
+        key, local_base = self._resolve(image_base)
+        store = self._suggestion_stores[key]
+        try:
+            current = store.load(local_base).channels.get(channel)
+        except SuggestionFileError:
+            log_warning(f"Suggestions of {channel}:{image_base} not updated after a label change", "LABELS")
+            return
+        if current is None:
+            return
+        labels = self._storages[key].load(channel, local_base).annotations
+        if not _resync(copy.deepcopy(current), labels, removed):
+            return
 
-        matched = [False] * len(new)
-        for old in existing:
-            found = False
-            for j, cur in enumerate(new):
-                if matched[j]:
-                    continue
-                if old.class_id != cur.class_id:
-                    continue
-                if _bbox_iou(old.bbox, cur.bbox) >= iou_threshold:
-                    matched[j] = True
-                    found = True
-                    break
-            if not found:
-                return False
+        def apply(stored: ImageSuggestions) -> None:
+            if channel in stored.channels:
+                _resync(stored.channels[channel], labels, removed)
+
+        try:
+            self._update_suggestions(store, local_base, apply)
+        except (SuggestionFileError, OSError) as exc:
+            log_warning(f"Suggestions of {channel}:{image_base} not updated after a label change: {exc}", "LABELS")
+
+    # =========================================================================
+    # Suggestions (review: one transition to a label, _promote)
+    # =========================================================================
+
+    def accept(self, image_base: str, channel: str, suggestion_id: int) -> int:
+        """Accept a pending suggestion as it is; return the id of the label created.
+
+        Raises:
+            SuggestionNotFoundError (a KeyError): no suggestion of the image channel has the id.
+            SuggestionNotPendingError (a ValueError): the suggestion is not pending.
+            SuggestionFileError: the suggestion file cites a run the registry does not have.
+        """
+        return self._promote(image_base, channel, suggestion_id, SuggestionStatus.ACCEPTED)
+
+    def accept_all(self, image_base: str, channel: str) -> int:
+        """Accept every pending suggestion of an image channel; return how many.
+
+        A suggestion that an accepted one covers (same class, overlapping) is no longer
+        pending and is not accepted twice.
+
+        Raises:
+            SuggestionFileError: the suggestion file cites a run the registry does not have.
+        """
+        count = 0
+        while pending := self.pending(image_base, channel):
+            self._promote(image_base, channel, pending[0].suggestion_id, SuggestionStatus.ACCEPTED)
+            count += 1
+        return count
+
+    def accept_edited(
+        self,
+        image_base: str,
+        channel: str,
+        suggestion_id: int,
+        *,
+        class_id: str,
+        bbox: BBox,
+        attributes: Mapping[str, Any],
+        reviewed: Sequence[str] = (),
+    ) -> int:
+        """Accept a pending suggestion with a person's changes; return the id of the label.
+
+        *attributes* replace the inferred ones (checked against the schema). An
+        inferred key keeps its suggested mark only while its value is unchanged and
+        it is not in *reviewed* (shown highlighted to the person, who saved it), as in
+        edit().
+
+        Raises:
+            SuggestionNotFoundError (a KeyError): no suggestion of the image channel has the id.
+            SuggestionNotPendingError (a ValueError): the suggestion is not pending.
+            ValueError: an attribute value the schema does not allow (nothing is changed).
+            SuggestionFileError: the suggestion file cites a run the registry does not have.
+        """
+        self._validate_attributes(str(class_id), attributes)
+        return self._promote(
+            image_base, channel, suggestion_id, SuggestionStatus.EDITED,
+            {"class_id": str(class_id), "bbox": tuple(bbox), "attributes": dict(attributes),
+             "reviewed": tuple(reviewed)},
+        )
+
+    def review_annotation(self, image_base: str, channel: str, suggestion_id: int) -> Annotation:
+        """The label accepting a suggestion as it is would create, not stored (what the
+        edit dialog shows before accept_edited).
+
+        Raises:
+            SuggestionNotFoundError (a KeyError): no suggestion of the image channel has the id.
+            SuggestionFileError: the suggestion file cites a run the registry does not have.
+        """
+        _, _, suggestion, run = self._find_suggestion(image_base, channel, suggestion_id)
+        return self._annotation_from(suggestion, run, SuggestionStatus.ACCEPTED)
+
+    def reject(self, image_base: str, channel: str, suggestion_id: int) -> bool:
+        """Reject an unreviewed (pending or covered) suggestion; later runs do not propose
+        it again. False when no unreviewed suggestion has the id (checked under the file's
+        lock, so a run that rewrote the image meanwhile is seen).
+
+        Raises:
+            SuggestionFileError: the suggestion file cannot be read (nothing is written).
+        """
+        key, local_base = self._resolve(image_base)
+
+        def apply(stored: ImageSuggestions) -> None:
+            suggestion = _stored_suggestion(stored, image_base, channel, suggestion_id, _UNREVIEWED)
+            suggestion.status, suggestion.covers = SuggestionStatus.REJECTED, None
+
+        try:
+            self._update_suggestions(self._suggestion_stores[key], local_base, apply)
+        except SuggestionGoneError:
+            return False
         return True
 
-    def auto_detect_batch(
-        self,
-        image_bases: List[str],
-        channel: str,
-        image_loader: Callable[[str, str], Optional[np.ndarray]],
-        confidence_threshold: Optional[float] = None,
-        progress_callback: Optional[Callable[[int, int, str], None]] = None,
-    ) -> Dict[str, int]:
-        """Run auto-detection on multiple images.
+    def clear_suggestions(self, bases: Optional[Sequence[str]] = None, *, forget_rejected: bool = False) -> int:
+        """Remove the suggestions of *bases* (every image of the open dataset or collection
+        when None); return how many. What a person reviewed (_remembered: the rejections
+        and the reclassified suggestions) is kept, as suggest keeps it, so later runs do
+        not propose it again, unless *forget_rejected*, which removes it too. The run
+        registries are never touched (SuggestionStore.clear).
 
-        Args:
-            image_bases: List of image base names
-            channel: Channel to detect on
-            image_loader: Function(base, channel) -> image array
-            confidence_threshold: Override detector threshold
-            progress_callback: Optional callback(current, total, base)
-
-        Returns:
-            Dict mapping image_base to number of detections
+        Raises:
+            LabelFileError: an image's label file cannot be read (its suggestions are kept).
+            SuggestionFileError: an image's suggestion file cannot be read.
         """
-        if not self._detector:
-            raise RuntimeError("No detector configured")
+        by_dataset: Dict[str, Optional[List[str]]] = {}
+        if bases is None:
+            by_dataset = dict.fromkeys(self._suggestion_stores)
+        else:
+            for base in bases:
+                key, local_base = self._resolve(base)
+                by_dataset.setdefault(key, []).append(local_base)
+        removed = 0
+        for key, local_bases in by_dataset.items():
+            store, storage = self._suggestion_stores[key], self._storages[key]
 
-        results: Dict[str, int] = {}
-        total = len(image_bases)
+            def remembered(local_base: str, channel: str, suggestions: List[Suggestion],
+                           storage: LabelStorage = storage) -> List[Suggestion]:
+                # The labels are read only when a suggestion may be reclassified
+                labels = (storage.load(channel, local_base).annotations
+                          if any(s.status in PROMOTED_STATUSES for s in suggestions) else [])
+                return _remembered(suggestions, labels)
 
-        for i, base in enumerate(image_bases):
-            if progress_callback:
-                progress_callback(i, total, base)
+            try:
+                removed += store.clear(local_bases, keep=None if forget_rejected else remembered)
+            finally:  # its review counts changed (see _update_suggestions)
+                invalidate_labels_summary_cache(store.dataset_path)
+        return removed
 
-            image = image_loader(base, channel)
-            if image is None:
-                log_warning(f"Could not load image for {base}/{channel}")
-                results[base] = 0
-                continue
+    def is_outdated(self, image_base: str, channel: str) -> bool:
+        """True when an image channel's suggestions came from another model or schema.
 
-            annotations = self.auto_detect(
-                base, channel, image, confidence_threshold
-            )
-            results[base] = len(annotations)
+        Compares the run that produced them with the loaded schema (sha256) and, when a
+        detector is loaded, with its model key and its weights revision (the revision
+        only once the detector knows it, i.e. it is loaded). A run missing from the
+        registry counts as outdated. False when the channel has no suggestions
+        (has_suggestions).
 
-        if progress_callback:
-            progress_callback(total, total, "Done")
-
-        return results
-
-    # =========================================================================
-    # Persistence
-    # =========================================================================
-
-    def save(self, image_base: str, channel: str) -> bool:
-        """Save labels for a specific image.
-
-        Returns:
-            True if saved successfully
+        Raises:
+            RuntimeError: no schema is loaded.
         """
-        storage, image_base = self._resolve(image_base)
-        if not storage:
+        if self._config is None:
+            raise RuntimeError("No label schema loaded: call load_config() first")
+        key, local_base = self._resolve(image_base)
+        store = self._suggestion_stores[key]
+        channel_suggestions = store.load(local_base).channels.get(channel)
+        if not _detected(channel_suggestions):
             return False
-        return self._save_and_invalidate(storage, channel, image_base)
+        run = store.runs().get(channel_suggestions.run)
+        if run is None:
+            log_warning(f"Run {channel_suggestions.run} of {channel}:{image_base} is not in the registry", "LABELS")
+            return True
+        if run.config["sha256"] != self._config.sha256:
+            return True
+        if self._detector is None:
+            return False
+        info = self._detector.get_model_info()
+        if run.model["key"] != info.key:
+            return True
+        return info.revision is not None and run.model["revision"] != info.revision
 
-    def save_all(self, force: bool = False) -> int:
-        """Save all dirty labels.
+    def _find_suggestion(
+        self, image_base: str, channel: str, suggestion_id: int,
+    ) -> Tuple[SuggestionStore, str, Suggestion, SuggestionRun]:
+        """Store, local base, the suggestion with the id and the run that produced it.
 
-        Args:
-            force: If True, save all labels regardless of dirty state (not implemented)
-
-        Returns:
-            Number of files saved
+        Raises:
+            SuggestionNotFoundError (a KeyError): no suggestion of the image channel has the id.
+            SuggestionFileError: the suggestion file cites a run that is not in the run
+                registry (a copied or hand-edited file), so the label's origin is unknown.
         """
-        saved = 0
-        for storage in self._all_storages():
-            saved += storage.save_all_dirty()
-        if saved:
-            self.invalidate_labels_summary_cache()
-        return saved
+        key, local_base = self._resolve(image_base)
+        store = self._suggestion_stores[key]
+        channel_suggestions = store.load(local_base).channels.get(channel)
+        suggestion = next(
+            (s for s in (channel_suggestions.suggestions if channel_suggestions else [])
+             if s.suggestion_id == suggestion_id),
+            None,
+        )
+        if suggestion is None:
+            raise SuggestionNotFoundError(f"No suggestion {suggestion_id} for {channel}:{image_base}")
+        run_id = suggestion.run or channel_suggestions.run
+        run = store.runs().get(run_id)
+        if run is None:
+            raise SuggestionFileError(
+                store.path_for(local_base),
+                LookupError(f"it cites run {run_id!r}, which the run registry "
+                            f"({get_config().autolabel_runs_filename}) does not have"),
+            )
+        return store, local_base, suggestion, run
 
-    def has_unsaved_changes(self) -> bool:
-        """Check if there are unsaved label changes."""
-        return any(s.has_dirty() for s in self._all_storages())
+    def _annotation_from(self, suggestion: Suggestion, run: SuggestionRun, review: SuggestionStatus) -> Annotation:
+        """The REVIEWED label a suggestion of *run* becomes: its attributes (all of them
+        still suggested), a created stamp (origin detector, by the labeller) and the
+        suggestion's self-contained origin (model, schema, score, phrase, run)."""
+        origin = SuggestionOrigin(
+            model=str(run.model["key"]),
+            model_id=run.model["id"],
+            model_revision=run.model["revision"],
+            runtime=run.model["runtime"],
+            score=suggestion.score,
+            phrase=suggestion.phrase,
+            run=run.run_id,
+            generated={"at": run.started, "app_version": run.app_version},
+            config=dict(run.config),
+            review=review.value,
+        )
+        return Annotation(
+            class_id=suggestion.class_id,
+            bbox=tuple(suggestion.bbox),
+            source=AnnotationSource.REVIEWED,
+            attributes=dict(suggestion.attributes),
+            suggested_attrs=sorted(suggestion.attributes),
+            provenance=LabelProvenance(created=stamp(ORIGIN_DETECTOR), suggestion=origin),
+        )
+
+    def _promote(
+        self,
+        image_base: str,
+        channel: str,
+        suggestion_id: int,
+        review: SuggestionStatus,
+        overrides: Optional[Mapping[str, Any]] = None,
+    ) -> int:
+        """The one transition from a suggestion to a label; return the label's id.
+
+        Builds the label (_annotation_from), applies a person's *overrides* (class_id,
+        bbox, attributes, reviewed; see accept_edited), then, holding the suggestion
+        file's lock, checks that the suggestion is still there and pending, writes the
+        label and the suggestion's status (*review*, with the label id), recomputing the
+        coverage of the other suggestions in the same write. A run that rewrote the image
+        since the suggestion was read (e.g. "Run labelling on dataset…" in the background)
+        is seen under the lock: nothing is written. When the suggestion file cannot be
+        written after the label was, the label is removed again.
+
+        Raises:
+            SuggestionNotFoundError (a KeyError): no suggestion of the image channel has the
+                id, or a later run replaced it.
+            SuggestionNotPendingError (a ValueError): the suggestion is not pending.
+            SuggestionFileError: the suggestion file cites a run the registry does not have.
+            OSError: the label or the suggestion file could not be written.
+        """
+        store, local_base, suggestion, run = self._find_suggestion(image_base, channel, suggestion_id)
+        ann = self._annotation_from(suggestion, run, review)
+        if overrides:
+            reviewed = overrides["reviewed"]
+            ann.class_id, ann.bbox, ann.attributes = (
+                overrides["class_id"], overrides["bbox"], dict(overrides["attributes"]))
+            ann.suggested_attrs = sorted(
+                key for key, value in suggestion.attributes.items()
+                if ann.attributes.get(key) == value and key not in reviewed
+            )
+        storage, _ = self._route(image_base)
+        written: List[int] = []  # the label's id, once written
+
+        def apply(stored: ImageSuggestions) -> None:
+            item = _stored_suggestion(stored, image_base, channel, suggestion_id,
+                                      (SuggestionStatus.PENDING,), run_id=run.run_id)
+            written.append(storage.add(channel, local_base, ann))
+            item.status, item.label_id, item.covers = review, written[0], None
+            _resync(stored.channels[channel], storage.load(channel, local_base).annotations, ())
+
+        try:
+            self._update_suggestions(store, local_base, apply)
+        except BaseException:
+            if written:  # never leave a label whose suggestion still looks unreviewed
+                try:
+                    storage.remove(channel, local_base, written[0])
+                except (OSError, LabelFileError) as undo_exc:  # keep the error that matters
+                    log_warning(f"Label {written[0]} of {channel}:{image_base} kept although its "
+                                f"suggestion could not be marked {review.value}: {undo_exc}", "LABELS")
+            raise
+        log_debug(f"Suggestion {suggestion_id} of {channel}:{image_base} {review.value} "
+                  f"as label {written[0]}", "LABELS")
+        return written[0]
+
+    # =========================================================================
+    # Autolabel runs and detection
+    # =========================================================================
+
+    def begin_run(self, *, origin: str, channel: str, scope: str) -> str:
+        """Begin an autolabel run of the loaded detector over a channel; return its id.
+
+        Loads the detector first, so the run records the exact weights revision. The
+        run records who started it (labeller), from where (*origin*: ORIGIN_GUI or
+        ORIGIN_CLI), the model, the schema and the detection thresholds that every
+        suggest() under it uses. A lone dataset registers it at once and the id is its
+        registry's; a collection registers it in each child when suggest() first
+        stores suggestions there, and the id only addresses it in this service.
+
+        Raises:
+            RuntimeError: no detector, schema or dataset.
+            ValueError: *scope* is not one of RUN_SCOPES, or the detector has no model
+                key (SuggestionStore.begin_run).
+        """
+        if self._detector is None or self._config is None or self._source is None:
+            raise RuntimeError("An autolabel run needs a detector, a label schema and an open dataset")
+        if scope not in RUN_SCOPES:
+            raise ValueError(f"Unknown run scope {scope!r} (expected one of {', '.join(RUN_SCOPES)})")
+        self._detector.load()
+        info = self._detector.get_model_info()
+        thresholds = {
+            "default": info.confidence_threshold,
+            "classes": {c.class_id: c.min_confidence for c in self._config.classes.values()
+                        if c.min_confidence is not None},
+        }
+        template = SuggestionRun(
+            run_id="",
+            started=now_iso(),
+            finished=None,
+            app_version=APP_VERSION,
+            by=labeller(),
+            origin=origin,
+            channel=channel,
+            model={"key": info.key, "id": info.model_id, "revision": info.revision, "runtime": info.runtime},
+            config=self._config.record(),
+            thresholds=thresholds,
+            scope=scope,
+        )
+        active = _ActiveRun(template, {})
+        if isinstance(self._source, Collection):
+            run_id = f"{template.started}-{uuid.uuid4().hex[:8]}"
+        else:
+            run_id = self._dataset_run_id(active, "")
+        self._active_runs[run_id] = active
+        log_info(f"Autolabel run {run_id} begun ({origin}, {channel}, scope {scope})", "LABELS")
+        return run_id
+
+    def _dataset_run_id(self, active: _ActiveRun, key: str) -> str:
+        """Id of *active* in dataset *key*'s registry, registering it there the first time."""
+        if key not in active.ids:
+            active.ids[key] = self._suggestion_stores[key].begin_run(dataclasses.replace(active.template))
+        return active.ids[key]
+
+    def end_run(self, run_id: str, *, images: int, errors: int, cancelled: bool) -> None:
+        """Finish a run begun by begin_run: record when it ended, the images it processed,
+        the images that failed and whether it was cancelled. A collection records these
+        totals on the run of every child it stored suggestions in: a child's run counts
+        the whole collection's images and errors, not only its own.
+
+        Raises:
+            KeyError: no active run has the id.
+        """
+        active = self._active_runs.pop(run_id)
+        finished = now_iso()
+        for key, dataset_run_id in active.ids.items():
+            self._suggestion_stores[key].finish_run(
+                dataset_run_id, finished=finished, images=images, errors=errors, cancelled=cancelled)
+        log_info(f"Autolabel run {run_id} ended: {images} image(s), {errors} error(s)"
+                 f"{', cancelled' if cancelled else ''}", "LABELS")
+
+    def prune_runs(self) -> int:
+        """Remove from each open dataset's run registry the finished runs that neither a
+        label nor a suggestion cites (SuggestionStore.prune_runs); return how many.
+
+        The labels are those of every label file of the dataset (LabelStorage.bases),
+        trashed images included: trashing an image leaves its labels in place, and their
+        ``provenance.suggestion.run`` keeps citing the run. A dataset with a label or
+        suggestion file that cannot be read is left as it is (logged): a run that file
+        cites would be lost.
+        """
+        removed = 0
+        for key, storage in self._storages.items():
+            try:
+                cited = {
+                    ann.provenance.suggestion.run
+                    for channel in LABEL_CHANNELS
+                    for base in storage.bases(channel)
+                    for ann in storage.load(channel, base).annotations
+                    if ann.provenance.suggestion is not None and ann.provenance.suggestion.run
+                }
+                removed += self._suggestion_stores[key].prune_runs(cited)
+            except (LabelFileError, SuggestionFileError) as exc:
+                log_warning(f"Autolabel runs of {storage.dataset_path} not pruned: {exc}", "LABELS")
+        return removed
+
+    def suggest(
+        self, image_base: str, channel: str, *, run_id: str, forget_rejected: bool = False,
+    ) -> SuggestResult:
+        """Detect on an image channel and store the result as its suggestions.
+
+        The image is read through the open source and detected at the run's thresholds:
+        the detector runs at the lowest one, then each class keeps the boxes at or above
+        its ``min_confidence`` (the detector default for the others). A box touching
+        the image border gets ``truncation``. Each new suggestion is:
+
+        - REJECTED when it matches a rejection remembered from an earlier run (same
+          class, IoU >= ``suggestion_match_iou``); it replaces that rejection;
+        - COVERED when it matches, by the same rule, an accepted or edited suggestion
+          whose label a person gave another class (it is covered by that label), or
+          when a human label of the same class overlaps it (IoU >= ``suggestion_cover_iou``);
+          ``covers`` = {label_id, iou};
+        - PENDING otherwise.
+
+        Only the last run of the channel is kept: its earlier pending, covered and
+        accepted entries are dropped, and what a person reviewed (_remembered: the
+        rejections not matched again and the reclassified suggestions) is carried over
+        with its own run, so it is never proposed again. *forget_rejected* forgets all of
+        it: nothing is carried over and nothing filters the new detections. Only the
+        suggestion file is written, never a label file.
+
+        Raises:
+            KeyError: no active run has *run_id*.
+            RuntimeError: the run was begun with another detector or schema.
+            ValueError: the run is for another channel, or the image cannot be read.
+            LabelFileError: the image's label file cannot be read (nothing is written).
+            SuggestionFileError: its suggestion file cannot be read (nothing is written).
+        """
+        active = self._active_runs[run_id]
+        run = active.template
+        if run.channel != channel:
+            raise ValueError(f"Run {run_id} labels {run.channel}, not {channel}")
+        self._check_run_matches(run_id, run)
+        key, local_base = self._resolve(image_base)
+        labels = self._storages[key].load(channel, local_base).annotations
+        image = self._source.read_image(image_base, channel)
+        if image is None:
+            raise ValueError(f"No readable {channel} image for {image_base}")
+        default = run.thresholds["default"]
+        class_minimums = run.thresholds["classes"]
+        detections = self._detector.detect(image, min([default, *class_minimums.values()]))
+        dataset_run_id = self._dataset_run_id(active, key)
+
+        def apply(stored: ImageSuggestions) -> None:
+            previous = stored.channels.get(channel)
+            remembered = [] if previous is None or forget_rejected else previous.carried(
+                _remembered(previous.suggestions, labels))
+            rejections = [s for s in remembered if s.status == SuggestionStatus.REJECTED]
+            reclassified = [s for s in remembered if s.status in PROMOTED_STATUSES]
+            current = ChannelSuggestions(run=dataset_run_id, next_id=previous.next_id if previous else 1)
+            fresh: List[Suggestion] = []
+            for detection in detections:
+                suggestion = detection_to_suggestion(detection, self._class_mapper, suggestion_id=current.next_id)
+                if suggestion is None or suggestion.score < class_minimums.get(suggestion.class_id, default):
+                    continue
+                current.next_id += 1
+                if not suggestion.attributes.get("truncation") and bbox_touches_edge(suggestion.bbox):
+                    suggestion.attributes["truncation"] = True
+                matched = [entry for _, entry in _matches(suggestion, rejections)]
+                if matched:
+                    suggestion.status = SuggestionStatus.REJECTED
+                    rejections = [r for r in rejections if all(r is not m for m in matched)]
+                elif covers := _coverage(suggestion, labels, reclassified):
+                    suggestion.status, suggestion.covers = SuggestionStatus.COVERED, covers
+                fresh.append(suggestion)
+            current.suggestions = rejections + reclassified + fresh
+            if current.suggestions:
+                stored.channels[channel] = current
+            else:
+                stored.channels.pop(channel, None)
+
+        written = self._update_suggestions(self._suggestion_stores[key], local_base, apply)
+        fresh_statuses = [s.status for s in written.channels[channel].suggestions
+                          if s.run is None] if channel in written.channels else []
+        result = SuggestResult(
+            pending=fresh_statuses.count(SuggestionStatus.PENDING),
+            covered=fresh_statuses.count(SuggestionStatus.COVERED),
+            rejected=fresh_statuses.count(SuggestionStatus.REJECTED),
+        )
+        log_debug(f"Suggestions for {channel}:{image_base} ({len(detections)} detections): {result}", "DETECTION")
+        return result
+
+    def suggest_once(
+        self, image_base: str, channel: str, *, origin: str, forget_rejected: bool = False,
+    ) -> SuggestResult:
+        """suggest() on one image channel under a run of its own (scope ``all``), begun and
+        ended around it: the run records one image, or one error when suggest() raises
+        (which is re-raised). Raises what begin_run raises.
+        """
+        run_id = self.begin_run(origin=origin, channel=channel, scope="all")
+        succeeded = False
+        try:
+            result = self.suggest(image_base, channel, run_id=run_id, forget_rejected=forget_rejected)
+            succeeded = True
+        finally:
+            self.end_run(run_id, images=int(succeeded), errors=int(not succeeded), cancelled=False)
+        return result
+
+    def _check_run_matches(self, run_id: str, run: SuggestionRun) -> None:
+        """Raise RuntimeError unless the loaded detector and schema are the ones *run* records."""
+        if self._detector is None or self._config is None:
+            raise RuntimeError(f"Run {run_id} needs its detector and schema loaded")
+        info = self._detector.get_model_info()
+        if ((run.model["key"], run.model["revision"]) != (info.key, info.revision)
+                or run.config["sha256"] != self._config.sha256):
+            raise RuntimeError(f"Run {run_id} was begun with another detector or schema: begin a new run")
 
     # =========================================================================
     # Statistics
     # =========================================================================
 
-    def get_dataset_stats(self) -> Dict[str, Any]:
-        """Get labelling statistics for the dataset.
+    def summary(self, *, force: bool = False) -> Dict[str, Any]:
+        """Label summary of the open dataset or collection; {} when nothing is open.
 
-        Returns:
-            Dict with stats like total_annotations, by_class, by_source, etc.
+        Each dataset's summary comes from its ``.labels_summary_cache.yaml`` or is
+        derived from the label files (get_labels_summary); a collection merges its
+        children's. Pass *force=True* to derive again from the label files.
         """
-        storages = self._all_storages()
-        if not storages:
+        if self._root is None:
             return {}
-
-        stats: Dict[str, Any] = {
-            "images_with_labels": 0,
-            "total_annotations": 0,
-            "by_source": {"auto": 0, "reviewed": 0, "manual": 0},
-            "by_channel": {"visible": 0, "lwir": 0},
-            "by_class": {},
-        }
-
-        # Iterate all active storages (main + per-child)
-        for storage in self._all_storages():
-            for (channel, image_base), labels in storage._cache.items():
-                if not labels.annotations:
-                    continue
-
-                stats["images_with_labels"] += 1
-                stats["by_channel"][channel] = stats["by_channel"].get(channel, 0) + len(labels.annotations)
-
-                for ann in labels.annotations:
-                    stats["total_annotations"] += 1
-
-                    # By source
-                    source_key = ann.source.value
-                    stats["by_source"][source_key] = stats["by_source"].get(source_key, 0) + 1
-
-                    # By class
-                    class_id = ann.class_id
-                    stats["by_class"][class_id] = stats["by_class"].get(class_id, 0) + 1
-
-        return stats
-
-    def get_labels_summary(self, force_rebuild: bool = False) -> Dict[str, Any]:
-        """Get label summary for the dataset (cached to disk).
-
-        Uses ``.labels_summary_cache.yaml`` following the same cache pattern as
-        the main summary cache.  Pass *force_rebuild=True* to re-derive from
-        individual label YAML files on disk.
-
-        In collection mode, derives from each child and merges.
-        """
-        from backend.services.labels.label_summary_derivation import (
-            derive_labels_summary_from_disk,
-            load_labels_summary_cache,
-            save_labels_summary_cache,
+        return summarize_datasets(
+            [storage.dataset_path for storage in self._storages.values()],
+            config_path=self._config_path,
+            force=force,
         )
-
-        if not self._dataset_path:
-            return {}
-
-        # Collection mode: aggregate child summaries
-        if self._collection_children:
-            from backend.services.labels.label_summary_derivation import merge_labels_summaries
-            child_summaries = []
-            for child_path in self._collection_children.values():
-                child_summaries.append(
-                    derive_labels_summary_from_disk(child_path, config_path=self._config_path)
-                )
-            return merge_labels_summaries(child_summaries)
-
-        if not force_rebuild:
-            cached = load_labels_summary_cache(self._dataset_path)
-            if cached is not None:
-                return cached
-
-        summary = derive_labels_summary_from_disk(self._dataset_path,
-                                                  config_path=self._config_path)
-        save_labels_summary_cache(self._dataset_path, summary)
-        return summary
-
-    def invalidate_labels_summary_cache(self) -> None:
-        """Delete the cached label summary so it is rebuilt on next request.
-
-        In collection mode, also invalidates per-child caches since
-        workspace-level tools read those directly.
-        """
-        if not self._dataset_path:
-            return
-
-        paths_to_invalidate = [self._dataset_path]
-        if self._collection_children:
-            paths_to_invalidate.extend(self._collection_children.values())
-
-        for path in paths_to_invalidate:
-            cache_path = path / get_config().labels_summary_cache_filename
-            if cache_path.exists():
-                try:
-                    cache_path.unlink()
-                    log_debug(f"Invalidated labels summary cache: {path.name}", "LABEL_SUMMARY")
-                except OSError:
-                    pass
-
-    # =========================================================================
-    # Cleanup
-    # =========================================================================
-
-    def shutdown(self) -> None:
-        """Shutdown service, saving any pending changes."""
-        for storage in self._all_storages():
-            storage.save_all_dirty()
-        log_info("LabelService shutdown complete")
-
-        # Unload detector if needed
-        if self._detector:
-            self._detector.unload()
-            self._detector = None
-
-    # =========================================================================
-    # UI Helpers - Overlay and Interaction
-    # =========================================================================
-
-    def get_overlay_boxes(
-        self,
-        image_base: str,
-        channel: str,
-    ) -> List[Tuple[str, float, float, float, float, Tuple[int, int, int], bool]]:
-        """Get annotations formatted for UI overlay rendering.
-
-        Returns list of tuples:
-            (display_name, x_center, y_center, width, height, (r,g,b), is_auto)
-        All coordinates normalized [0,1].  *is_auto* is True when the
-        annotation has source AUTO (pending review).
-        """
-        from backend.utils.labels import class_color
-
-        annotations = self.get_annotations(image_base, channel)
-        result: List[Tuple[str, float, float, float, float, Tuple[int, int, int]]] = []
-
-        # Internal / separately-rendered attributes that should not appear
-        # in the overlay text.  'confidence' and 'source' are shown via
-        # their own dedicated formatting, not through the attribute list.
-        # Universal attributes (occlusion, truncation) are hidden too —
-        # only class-specific attributes add value on the overlay.
-        _HIDDEN_ATTRS = {
-            "model", "model_version", "raw_label", "confidence", "source",
-            "occlusion", "truncation", "_propagated_attrs",
-        }
-
-        for ann in annotations:
-            # Get class name from config or use ID
-            cls_name = ann.class_id
-            if self._config:
-                cls_def = self._config.classes.get(ann.class_id)
-                if cls_def:
-                    cls_name = cls_def.name
-
-            # Display format: "id: name" if different, else just name
-            display = f"{ann.class_id}: {cls_name}" if ann.class_id != cls_name else cls_name
-
-            # Append useful attributes in parentheses
-            visible_attrs = [
-                str(v) for k, v in ann.attributes.items()
-                if k not in _HIDDEN_ATTRS and v not in (None, "", "unknown")
-            ]
-            if visible_attrs:
-                display += f" ({', '.join(visible_attrs)})"
-
-            # Append confidence percentage for auto detections (never persisted, always fresh)
-            if ann.source == AnnotationSource.AUTO and ann.confidence < 1.0:
-                display += f" {ann.confidence:.0%}"
-
-            # Get color from class name
-            color = class_color(cls_name)
-
-            is_auto = ann.source == AnnotationSource.AUTO
-            result.append((display, ann.x_center, ann.y_center, ann.width, ann.height, color, is_auto))
-
-        return result
-
-    def label_file_path(self, image_base: str, channel: str) -> Path:
-        """Get the path where labels for this image/channel would be stored."""
-        storage, local_base = self._resolve(image_base)
-        if storage:
-            return storage.dataset_path / "labels" / channel / f"{local_base}.yaml"
-        if not self._dataset_path:
-            raise RuntimeError("Dataset path not set")
-        return self._dataset_path / "labels" / channel / f"{image_base}.yaml"
-
-    def label_signature(
-        self,
-        image_base: str,
-        channel: str,
-    ) -> Optional[Tuple[Any, ...]]:
-        """Get a signature for cache invalidation.
-
-        Returns tuple of (mtime, compact_boxes) or None if no labels.
-        Used by overlay cache to detect changes.
-        """
-        labels = self.get_labels(image_base, channel)
-        if not labels or not labels.annotations:
-            return None
-
-        path = self.label_file_path(image_base, channel)
-        try:
-            mtime = path.stat().st_mtime if path.exists() else 0.0
-        except OSError:
-            mtime = 0.0
-
-        # Compact representation for comparison
-        compact = tuple(
-            (a.class_id, round(a.x_center, 4), round(a.y_center, 4),
-             round(a.width, 4), round(a.height, 4), a.source.value)
-            for a in labels.annotations
-        )
-        return (mtime, compact)
-
-    def find_annotation_at(
-        self,
-        image_base: str,
-        channel: str,
-        x_norm: float,
-        y_norm: float,
-    ) -> Optional[Tuple[int, Annotation]]:
-        """Find annotation containing or nearest to a point.
-
-        When multiple annotations contain the point, returns the
-        **smallest** one (by area) so that inner / overlapping boxes
-        are preferred over larger enclosing ones.
-
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            x_norm: X coordinate [0,1]
-            y_norm: Y coordinate [0,1]
-
-        Returns:
-            Tuple of (index, annotation) or None if no annotations
-        """
-        annotations = self.get_annotations(image_base, channel)
-        if not annotations:
-            return None
-
-        # Collect ALL containing annotations, pick smallest by area
-        containing: list[Tuple[int, Annotation, float]] = []
-        for idx, ann in enumerate(annotations):
-            left = ann.x_center - ann.width / 2
-            right = ann.x_center + ann.width / 2
-            top = ann.y_center - ann.height / 2
-            bottom = ann.y_center + ann.height / 2
-            if left <= x_norm <= right and top <= y_norm <= bottom:
-                area = ann.width * ann.height
-                containing.append((idx, ann, area))
-
-        if containing:
-            # Return the annotation with the smallest area
-            containing.sort(key=lambda t: t[2])
-            return (containing[0][0], containing[0][1])
-
-        # Fallback: find nearest by center
-        best_idx = 0
-        best_dist = float('inf')
-        for idx, ann in enumerate(annotations):
-            dist = (ann.x_center - x_norm) ** 2 + (ann.y_center - y_norm) ** 2
-            if dist < best_dist:
-                best_dist = dist
-                best_idx = idx
-
-        return (best_idx, annotations[best_idx])
-
-    def find_all_annotations_at(
-        self,
-        image_base: str,
-        channel: str,
-        x_norm: float,
-        y_norm: float,
-    ) -> list[Tuple[int, Annotation]]:
-        """Find ALL annotations containing the given point.
-
-        Returns them sorted by area ascending (smallest first) so the
-        most precise / innermost box is first in the list.
-
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            x_norm: X coordinate [0,1]
-            y_norm: Y coordinate [0,1]
-
-        Returns:
-            List of (index, annotation) tuples, sorted by area ascending.
-            Empty list when no annotations contain the point.
-        """
-        annotations = self.get_annotations(image_base, channel)
-        if not annotations:
-            return []
-
-        hits: list[Tuple[int, Annotation, float]] = []
-        for idx, ann in enumerate(annotations):
-            left = ann.x_center - ann.width / 2
-            right = ann.x_center + ann.width / 2
-            top = ann.y_center - ann.height / 2
-            bottom = ann.y_center + ann.height / 2
-            if left <= x_norm <= right and top <= y_norm <= bottom:
-                area = ann.width * ann.height
-                hits.append((idx, ann, area))
-
-        hits.sort(key=lambda t: t[2])
-        return [(idx, ann) for idx, ann, _ in hits]
-
-    def delete_annotation_at(
-        self,
-        image_base: str,
-        channel: str,
-        x_norm: float,
-        y_norm: float,
-    ) -> Optional[str]:
-        """Delete annotation at or near a point.
-
-        Returns:
-            Display name of deleted annotation, or None if nothing deleted
-        """
-        result = self.find_annotation_at(image_base, channel, x_norm, y_norm)
-        if not result:
-            return None
-
-        idx, ann = result
-        removed = self.remove_annotation(image_base, channel, idx)
-        if not removed:
-            return None
-
-        # Format display name
-        cls_name = removed.class_id
-        if self._config:
-            cls_def = self._config.classes.get(removed.class_id)
-            if cls_def:
-                cls_name = cls_def.name
-
-        return f"{removed.class_id}: {cls_name}" if removed.class_id != cls_name else cls_name
-
-    def add_manual_box(
-        self,
-        image_base: str,
-        channel: str,
-        class_id: str,
-        x_center: float,
-        y_center: float,
-        width: float,
-        height: float,
-        attributes: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        """Add a manually-drawn bounding box.
-
-        Convenience method that creates a MANUAL annotation.
-        Saves immediately to ensure persistence.
-
-        Args:
-            image_base: Image base name
-            channel: Channel name
-            class_id: Class ID
-            x_center, y_center, width, height: Normalized bbox coordinates
-            attributes: Optional dict of attributes (occlusion, truncation, etc.)
-        """
-        ann = Annotation(
-            class_id=class_id,
-            bbox=(x_center, y_center, width, height),
-            source=AnnotationSource.MANUAL,
-            confidence=1.0,
-            attributes=attributes or {},
-        )
-        self.add_annotation(image_base, channel, ann)
-        # Save immediately for manual edits
-        storage, local_base = self._resolve(image_base)
-        if storage:
-            self._save_and_invalidate(storage, channel, local_base)
-
-    def clear_labels(self, image_base: str) -> None:
-        """Clear all labels for an image (both channels)."""
-        for channel in ("visible", "lwir"):
-            self.clear_annotations(image_base, channel)
-
-    def clear_cache(self) -> None:
-        """Clear internal caches (for reload scenarios)."""
-        for storage in self._all_storages():
-            storage._cache.clear()
-            storage._dirty.clear()
-
-    # =========================================================================
-    # Class Management - UI helpers
-    # =========================================================================
-
-    def class_choices(self) -> List[str]:
-        """Get list of class choices for UI dropdown.
-
-        Returns:
-            List of "class_id: class_name" strings
-        """
-        if not self._config:
-            return []
-        return [
-            f"{cls_def.class_id}: {cls_def.name}"
-            for cls_def in sorted(
-                self._config.classes.values(),
-                key=lambda c: c.class_id
-            )
-        ]
-
-    def class_id_for_value(self, value: str) -> Optional[str]:
-        """Resolve a user input to a class ID.
-
-        Handles formats like:
-        - "0" (direct ID)
-        - "person" (class name)
-        - "0: person" (combo format)
-
-        Returns:
-            The class_id or None if not found
-        """
-        if not self._config:
-            # No config - just return value as-is if non-empty
-            return value.strip() if value and value.strip() else None
-
-        value = value.strip()
-        if not value:
-            return None
-
-        # Handle "id: name" format
-        if ":" in value:
-            leading = value.split(":", 1)[0].strip()
-            if leading and leading in self._config.classes:
-                return leading
-
-        # Direct ID match
-        if value in self._config.classes:
-            return value
-
-        # Name match (case-insensitive)
-        value_lower = value.lower()
-        for cls_id, cls_def in self._config.classes.items():
-            if cls_def.name.lower() == value_lower:
-                return cls_id
-            # Also check aliases
-            for alias in cls_def.aliases:
-                if alias.lower() == value_lower:
-                    return cls_id
-
-        return None

@@ -9,12 +9,17 @@ import time
 import atexit
 from pathlib import Path
 
-from PyQt6.QtWidgets import QApplication, QStyleFactory
-from PyQt6.QtGui import QIcon
-from PyQt6.QtCore import QTimer
-from config import APP_NAME, APP_VERSION, SUPPORT_EMAIL
-from common.crash_reporter import SESSION_END_MARKER, init_crash_reporting
-from common.log_utils import log_debug, log_info, log_perf
+from common.opencv_runtime import disable_opencl
+
+disable_opencl()  # before anything imports cv2
+
+from PyQt6.QtWidgets import QApplication, QStyleFactory  # noqa: E402
+from PyQt6.QtGui import QIcon  # noqa: E402
+from PyQt6.QtCore import QTimer  # noqa: E402
+from config import APP_NAME, APP_VERSION, SUPPORT_EMAIL  # noqa: E402
+from common.crash_reporter import SESSION_END_MARKER, init_crash_reporting  # noqa: E402
+from common.log_utils import log_debug, log_info, log_perf  # noqa: E402
+from common.version_info import app_commit  # noqa: E402
 
 
 _START_TIME = None
@@ -41,20 +46,13 @@ def main() -> int:
     global _START_TIME
     _START_TIME = time.perf_counter()
 
-    try:
-        import subprocess
-        _commit = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            stderr=subprocess.DEVNULL, text=True,
-            cwd=Path(__file__).parent,
-        ).strip()
-    except Exception:
-        _commit = ""
+    project_root = Path(__file__).resolve().parent.parent
+    _commit = app_commit(project_root)
 
     # Crash reporting first: opens the always-on session log (so the bundle ships
     # a complete log) and installs the excepthook that writes a sendable bundle.
     try:
-        init_crash_reporting(Path(__file__).resolve().parent.parent, APP_VERSION, _commit)
+        init_crash_reporting(project_root, APP_VERSION, _commit)
     except Exception:
         pass
 

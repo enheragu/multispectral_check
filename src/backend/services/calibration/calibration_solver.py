@@ -3,25 +3,22 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from threading import Event
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import cv2
+import numpy as np
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 
+from backend.services.calibration.calibration_entries import ORIGIN_SWEEP_INTRINSIC
 from backend.services.calibration.outlier_rejection import compute_reject_threshold, unreliable_reason
 from backend.services.dataset_session import DatasetSession
 from common.log_utils import log_debug, log_info, log_warning
+from common.provenance import stamp
 from common.yaml_utils import load_yaml, save_yaml
 from config import get_config
 
-try:  # Optional import to keep tests lightweight
-    import cv2
-    import numpy as np
-except ImportError:  # pragma: no cover - handled at runtime
-    cv2 = None
-    np = None
 
 @dataclass(frozen=True)
 class CalibrationSample:
@@ -205,18 +202,21 @@ class _CalibrationSolverTask(QRunnable):
                 self._ensure_not_cancelled()
                 channel_map.setdefault(sample.channel, []).append(sample)
 
+            # One stamp for the files of this solve. updated_at (the resolver's solved_at) is its
+            # time: local with UTC offset (provenance.now_iso).
+            solve_stamp = stamp(ORIGIN_SWEEP_INTRINSIC)
             calibration_payload: Dict[str, Any] = {
                 "# source": f"Calibration computed for {self.dataset_path.name}",
                 "dataset": self.dataset_path.name,
                 "dataset_path": str(self.dataset_path),
                 "pattern_size": list(self.pattern_size),
-                "updated_at": datetime.utcnow().isoformat() + "Z",
+                "updated_at": solve_stamp["at"],
                 "channels": {},
             }
             errors_payload: Dict[str, Any] = {
                 "# source": f"Calibration errors cache for {self.dataset_path.name}",
                 "dataset": self.dataset_path.name,
-                "updated_at": datetime.utcnow().isoformat() + "Z",
+                "updated_at": solve_stamp["at"],
                 "channels": {},
             }
 
@@ -273,6 +273,7 @@ class _CalibrationSolverTask(QRunnable):
             final_payload["channels"] = calibration_payload["channels"]
             final_payload["pattern_size"] = calibration_payload["pattern_size"]
             final_payload["updated_at"] = calibration_payload["updated_at"]
+            final_payload["provenance"] = solve_stamp
             if config.chessboard_square_size_mm > 0:
                 final_payload["square_size"] = {
                     "value": config.chessboard_square_size_mm,
@@ -341,9 +342,6 @@ class CalibrationSolver(QObject):
         self._active_task: Optional[_CalibrationSolverTask] = None
 
     def solve(self, samples: Iterable[CalibrationSample]) -> bool:
-        if cv2 is None or np is None:
-            self.calibrationFailed.emit("OpenCV is required for solving calibration")
-            return False
         dataset_path = self.session.dataset_path
         if not dataset_path:
             self.calibrationFailed.emit("Dataset path is not available")

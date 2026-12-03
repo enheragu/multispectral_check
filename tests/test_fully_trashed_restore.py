@@ -7,7 +7,6 @@ It now loads with no pairs as long as its trash holds images.
 import pytest
 
 pytest.importorskip("PyQt6")
-pytest.importorskip("cv2")
 
 import viewer_harness as vh
 from backend.services.dataset_session import DatasetSession

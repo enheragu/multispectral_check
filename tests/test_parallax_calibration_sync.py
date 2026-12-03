@@ -1,5 +1,6 @@
 """The parallax is a global preference: fine-tuning is kept while the calibration stays the same,
 and it is recomputed when a dataset with a different calibration is loaded."""
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,12 +20,22 @@ class _Prefs:
 
 
 def _viewer(translation, align_mode="disabled"):
+    from backend.services.calibration.calibration_resolver import (CalibrationResolution,
+                                                                   CalibrationSource, LoadedCalibration)
+    from backend.services.dataset_session import DatasetSession
     from frontend.image_viewer import ImageViewer
+
+    class _Session:  # the session's calibration accessors over a stub loaded_calibration
+        calibration_matrices = DatasetSession.calibration_matrices
+        calibration_extrinsic = DatasetSession.calibration_extrinsic
+
+        def __init__(self):
+            self.cache_service = prefs
+            self.loaded_calibration = None
 
     prefs = _Prefs()
     v = SimpleNamespace(
-        state=SimpleNamespace(cache_data={}),
-        session=SimpleNamespace(cache_service=prefs),
+        session=_Session(),
         overlay_orchestrator=SimpleNamespace(set_parallax_correction=lambda h, vv: None),
         invalidate_overlay_cache=lambda *a: None,
         _align_mode=align_mode,
@@ -43,10 +54,11 @@ def _viewer(translation, align_mode="disabled"):
         v._remember_parallax_calibration()
 
     v._try_auto_parallax = _auto
-    v.load = lambda t: v.state.cache_data.update({
-        "_extrinsic": {"translation": t},
-        "_matrices": {"visible": {"camera_matrix": [[3600, 0, 800], [0, 3600, 600], [0, 0, 1]]}},
-    })
+    v.load = lambda t: setattr(v.session, "loaded_calibration", LoadedCalibration(
+        resolution=CalibrationResolution(Path("ds"), CalibrationSource.OWN),
+        matrices={"visible": {"camera_matrix": [[3600, 0, 800], [0, 3600, 600], [0, 0, 1]]}},
+        extrinsic={"translation": t}, pattern_size=None, square_size=None, image_size={}, file_metadata={},
+    ))
     v.load(translation)
     return v, prefs
 
@@ -82,7 +94,7 @@ def test_with_alignment_off_the_parallax_resets_and_waits():
 
 def test_no_stereo_calibration_leaves_the_parallax_alone():
     v, prefs = _viewer([0.5, 0.0, 0.3], align_mode="fov_focus")
-    v.state.cache_data.clear()
+    v.session.loaded_calibration = None
     v._parallax_h = 7.0
     v.sync()
     assert v.auto_calls == 0 and v._parallax_h == 7.0

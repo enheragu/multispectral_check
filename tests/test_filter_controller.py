@@ -14,6 +14,7 @@ from backend.services.filter_modes import (
     FILTER_DELETE_MOTION,
 )
 from backend.services.viewer_state import ViewerState
+from common.provenance import sweep_origin
 from common.reasons import REASON_BLURRY, REASON_MOTION, REASON_USER
 
 _QAPP = None
@@ -33,10 +34,10 @@ def _make_controller(state):
 
 
 def _seed(state):
-    state.set_mark_reason("blur1", REASON_BLURRY, REASON_BLURRY, auto=True)
-    state.set_mark_reason("blur2", REASON_BLURRY, REASON_BLURRY, auto=True)
-    state.set_mark_reason("mot1", REASON_MOTION, REASON_MOTION, auto=True)
-    state.set_mark_reason("man1", REASON_USER, REASON_USER, auto=False)
+    state.set_mark_reason("blur1", REASON_BLURRY, REASON_BLURRY, origin=sweep_origin("quality"))
+    state.set_mark_reason("blur2", REASON_BLURRY, REASON_BLURRY, origin=sweep_origin("quality"))
+    state.set_mark_reason("mot1", REASON_MOTION, REASON_MOTION, origin=sweep_origin("quality"))
+    state.set_mark_reason("man1", REASON_USER, REASON_USER)
 
 
 def test_per_reason_delete_filters_match_only_their_reason():
@@ -80,8 +81,8 @@ def test_pattern_filter_matches_named_and_manual_pattern_marks():
 
     state = ViewerState()
     _seed(state)
-    state.set_mark_reason("pat1", "pattern:logo", REASON_PATTERN, auto=True)  # pattern sweep
-    state.set_mark_reason("pat2", REASON_PATTERN, REASON_PATTERN, auto=False)  # P key
+    state.set_mark_reason("pat1", "pattern:logo", REASON_PATTERN, origin=sweep_origin("patterns"))  # pattern sweep
+    state.set_mark_reason("pat2", REASON_PATTERN, REASON_PATTERN)  # P key
     fc = _make_controller(state)
 
     fc._filter_mode = FILTER_DELETE_PATTERN
@@ -105,7 +106,6 @@ def test_pattern_filter_is_in_the_view_filter_menu():
 
 
 def test_pattern_filter_in_the_real_viewer(tmp_path, monkeypatch):
-    pytest.importorskip("cv2")
     import viewer_harness as vh
     from common.reasons import REASON_PATTERN
 
@@ -127,3 +127,37 @@ def test_pattern_filter_in_the_real_viewer(tmp_path, monkeypatch):
         assert "Pattern match" in viewer.windowTitle()
     finally:
         vh.close_viewer(viewer)
+
+
+def test_calibration_filters_count_the_detected_channels_per_base(monkeypatch):
+    """Each calibration filter reads only the base it is asked about: building the whole
+    candidate set per base made a filter reconcile quadratic on a large calibration set."""
+    from backend.services.calibration.calibration_entries import ORIGIN_CHESSBOARD
+    from backend.services.filter_modes import (
+        FILTER_CAL_ANY,
+        FILTER_CAL_BOTH,
+        FILTER_CAL_MISSING,
+        FILTER_CAL_PARTIAL,
+    )
+    from common.provenance import ORIGIN_MANUAL
+
+    state = ViewerState()
+    for base in ("none", "zero", "one", "two"):  # "none" is not detected yet
+        assert state.set_calibration_candidate(base, True, origin=ORIGIN_MANUAL)
+    for base, results in {"zero": {"lwir": False, "visible": False},
+                          "one": {"lwir": True, "visible": False},
+                          "two": {"lwir": True, "visible": True}}.items():
+        assert state.record_calibration_detection(base, results, None, origin=ORIGIN_CHESSBOARD)
+    fc = _make_controller(state)
+    monkeypatch.setattr(ViewerState, "calibration_marked",
+                        property(lambda self: pytest.fail("whole candidate set built per base")))
+
+    expected = {
+        FILTER_CAL_MISSING: {"none", "zero"},
+        FILTER_CAL_PARTIAL: {"one"},
+        FILTER_CAL_BOTH: {"two"},
+        FILTER_CAL_ANY: {"none", "zero", "one", "two"},
+    }
+    for mode, accepted in expected.items():
+        fc._filter_mode = mode
+        assert {b for b in ("none", "zero", "one", "two", "plain") if fc.filter_accepts_base(b)} == accepted

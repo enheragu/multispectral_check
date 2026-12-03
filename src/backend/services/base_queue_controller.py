@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from abc import ABCMeta, abstractmethod
 from collections import deque
-from typing import Deque, Dict, Generic, Hashable, Optional, TypeVar
+from typing import Deque, Dict, Generic, Hashable, List, Optional, TypeVar
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 from PyQt6.sip import wrappertype
@@ -82,7 +82,8 @@ class BaseQueueController(QObject, Generic[TItem, TTask], metaclass=QABCMeta):
 
         Args:
             item: Item to process
-            force: If True, reschedule even if already queued/running
+            force: If True, reschedule even if already queued/running. An item whose key is
+                still running stays queued and starts once that task finishes.
             priority: "high" (front of queue) or "normal" (back of queue)
 
         Returns:
@@ -218,26 +219,37 @@ class BaseQueueController(QObject, Generic[TItem, TTask], metaclass=QABCMeta):
         )
 
     def _maybe_dispatch(self) -> None:
-        """Dispatch queued tasks if there's capacity."""
+        """Dispatch queued tasks if there's capacity.
+
+        An item whose key is still running (a forced re-run) is not started next to it: it keeps
+        its place in the queue and starts when that task finishes (_mark_task_finished).
+        """
+        waiting: List[TItem] = []
         while len(self._running) < self.max_concurrent and self._queue:
             item = self._queue.popleft()
             key = self._get_item_key(item)
-
-            # Skip if already running (shouldn't happen, but defensive)
             if key in self._running:
+                waiting.append(item)
                 continue
 
             task = self._create_task(item)
             self._running[key] = task
             self.thread_pool.start(task)
+        self._queue.extendleft(reversed(waiting))
 
-    def _mark_task_finished(self, key: Hashable) -> None:
+    def _mark_task_finished(self, key: Hashable, task: TTask) -> None:
         """Mark task as finished and dispatch next queued task.
+
+        Only ``task`` itself leaves the running set: a task cancelled by cancel_all still
+        finishes later, when a newer task of the same key may be running, and that one must
+        stay counted (or more than max_concurrent tasks would run).
 
         Args:
             key: Key of finished task
+            task: The finished task
         """
-        self._running.pop(key, None)
+        if self._running.get(key) is task:
+            del self._running[key]
         self._maybe_dispatch()
         self._emit_activity()
 

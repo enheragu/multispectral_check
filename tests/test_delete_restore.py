@@ -6,10 +6,8 @@ them), and restore must bring them back into the active channels.
 """
 from pathlib import Path
 
+import cv2
 import numpy as np
-import pytest
-
-cv2 = pytest.importorskip("cv2")
 
 from backend.dataset_loader import DatasetLoader
 
@@ -29,7 +27,7 @@ def test_delete_moves_to_trash_then_restore_brings_back(tmp_path):
     assert loader.image_bases == ["b1", "b2", "b3"]
 
     # Delete: files leave the active channels but are NOT erased (moved to to_delete/).
-    assert loader.delete_entry("b2", "blurry") is True
+    assert loader.delete_entry("b2", {"reason": "blurry", "auto": False}) is True
     assert not (ds / "lwir" / "b2.png").exists()
     assert not (ds / "visible" / "b2.png").exists()
     assert (ds / "to_delete").is_dir()
@@ -50,6 +48,6 @@ def test_delete_unknown_base_is_a_noop(tmp_path):
     loader = DatasetLoader(str(ds))
     assert loader.load_dataset()
     # No files for this base -> nothing to move; the active set is unchanged.
-    loader.delete_entry("does_not_exist", "blurry")
+    loader.delete_entry("does_not_exist", {"reason": "blurry", "auto": False})
     assert loader.load_dataset()
     assert loader.image_bases == ["b1"]

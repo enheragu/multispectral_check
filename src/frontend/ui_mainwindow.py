@@ -314,6 +314,11 @@ class Ui_MainWindow(object):
         self.action_show_projected_labels = QtGui.QAction("Show projected labels", MainWindow)
         self.action_show_projected_labels.setCheckable(True)
         self.action_show_projected_labels.setChecked(True)  # Default: projected labels visible
+        self.action_show_covered_suggestions = QtGui.QAction("Show covered suggestions (debug)", MainWindow)
+        self.action_show_covered_suggestions.setCheckable(True)
+        self.action_show_covered_suggestions.setToolTip(
+            "Also draw the suggestions hidden because a label of the same class already covers them"
+        )
         self.action_show_overlays = QtGui.QAction("Show image info overlay", MainWindow)
         self.action_show_overlays.setCheckable(True)
         self.action_show_overlays.setChecked(True)  # Default: overlays visible
@@ -370,6 +375,7 @@ class Ui_MainWindow(object):
         self.action_label_current = QtGui.QAction("Run labelling on current", MainWindow)
         self.action_label_dataset = QtGui.QAction("Run labelling on dataset…", MainWindow)
         self.action_label_clear_current = QtGui.QAction("Clear labels for current", MainWindow)
+        self.action_label_clear_suggestions = QtGui.QAction("Clear suggestions…", MainWindow)
         self.action_label_manual_mode = QtGui.QAction("Manual labelling mode", MainWindow)
         self.action_label_manual_mode.setCheckable(True)
         self.action_label_manual_mode.setShortcut(QtGui.QKeySequence("Ctrl+L"))
@@ -379,6 +385,10 @@ class Ui_MainWindow(object):
         self.action_label_detection_channel = QtGui.QAction("Detection channel: Visible", MainWindow)
         self.action_label_detection_channel.setToolTip(
             "Toggle which image channel is used for auto-detection (Visible / LWIR)"
+        )
+        self.action_label_labeller_name = QtGui.QAction("Labeller name…", MainWindow)
+        self.action_label_labeller_name.setToolTip(
+            "Name recorded on the labels you create or review (default: user@host)"
         )
         self.action_label_report = QtGui.QAction("Label report…", MainWindow)
         self.action_label_propagate_attrs = QtGui.QAction("Inter-frame label attribute propagation", MainWindow)
@@ -449,6 +459,7 @@ class Ui_MainWindow(object):
         self.action_label_current.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_MediaPlay))
         self.action_label_dataset.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_MediaPlay))
         self.action_label_clear_current.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogDiscardButton))
+        self.action_label_clear_suggestions.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogDiscardButton))
         self.action_label_report.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_FileDialogDetailedView))
 
         # Delete action icons
@@ -563,6 +574,7 @@ class Ui_MainWindow(object):
         self.menu_view.addSeparator()
         self.menu_labels_display.addAction(self.action_show_labels)
         self.menu_labels_display.addAction(self.action_show_projected_labels)
+        self.menu_labels_display.addAction(self.action_show_covered_suggestions)
         self.menu_view.addMenu(self.menu_labels_display)
         self.menu_view.addAction(self.action_show_overlays)
         self.menu_view.addSeparator()
@@ -601,6 +613,7 @@ class Ui_MainWindow(object):
         self.menu_labelling.addAction(self.action_label_dataset)
         self.menu_labelling.addSeparator()
         self.menu_labelling.addAction(self.action_label_clear_current)
+        self.menu_labelling.addAction(self.action_label_clear_suggestions)
         self.menu_labelling.addSeparator()
         self.menu_labelling.addAction(self.action_label_manual_mode)
         self.menu_labelling.addAction(self.action_label_auto_mode)
@@ -608,6 +621,7 @@ class Ui_MainWindow(object):
         self.menu_labelling.addAction(self.action_label_detection_channel)
         self.menu_labelling.addSeparator()
         self.menu_labelling.addAction(self.action_label_propagate_attrs)
+        self.menu_labelling.addAction(self.action_label_labeller_name)
         self.menu_labelling.addSeparator()
         self.menu_labelling.addAction(self.action_label_report)
         self.menu_help.addAction(self.action_show_help)

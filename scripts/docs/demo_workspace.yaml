@@ -1,12 +1,22 @@
-# Frames of the Bremen dataset (2026_06_BremenDataset) used for the screenshots of
-# docs/GETTING_STARTED.md. scripts/docs/capture_screenshots.py --bremen-root copies them into a
-# temporary workspace, one dataset per entry, keeping the PNG and YAML files of both channels.
+# Frames used for the screenshots of docs/GETTING_STARTED.md. scripts/docs/capture_screenshots.py
+# --bremen-root --umh-root copies them into a temporary workspace, one dataset per entry, keeping the
+# PNG and YAML files of both channels and their label files. `root` names the dataset root the
+# source is relative to (--bremen-root or --umh-root).
 #
 # calibration_demo: every second frame with the chessboard detected in both cameras, plus every
 #   twelfth frame without it, so the auto-search also meets images without a board.
-# detection_demo: every third frame of an indoor session with no people.
+# labels_demo: a labelled UMH day session (people and dogs labelled by hand): every sixth labelled
+#   frame, every frame with a dog, and four frames of a car park. `suggestions` is the folder copied
+#   into its labels/ folder: the suggestions of one Grounding DINO run on these frames
+#   (scripts/autolabel_cli.py --channel visible --model gdino-base on a copy), so the screenshots
+#   need no detector.
+#   `pixelate`: the frames the screenshots and the GIF show, each checked by eye for faces and
+#   license plates (after a Grounding DINO search for "face . license plate"); the listed regions,
+#   (x0, y0, x1, y1) in image pixels per channel, are pixelated in the copy. A capture of a frame
+#   not listed here fails the run.
 datasets:
   calibration_demo:
+    root: bremen
     source: CameraCalibration/mult_26-06-2026_16h37m
     frames:
       - '0001126'
@@ -196,40 +206,123 @@ datasets:
       - '0001994'
       - '0001996'
       - '0001998'
-  detection_demo:
-    source: DetectionInside/mult_2026-07-02_14h24m
+  labels_demo:
+    root: umh
+    source: 04-day/mult_20-04-2026_18h29m
+    suggestions: labels_demo_suggestions
+    pixelate:
+      '0000929':  # parked cars; the person under the car shows no face, no plate is legible in LWIR
+        visible:
+          - [1400, 632, 1536, 678]  # plate of the red car
+          - [763, 744, 876, 786]    # plate of the blue car
+          - [386, 615, 416, 652]    # edge of the black SUV's plate
+      '0000938':  # two people walking a dog; the second one shows only the back of her head
+        visible:
+          - [146, 474, 200, 542]    # face of the person on the left
+        lwir:
+          - [62, 176, 86, 208]      # her head
     frames:
-      - '0000074'
-      - '0000077'
-      - '0000080'
-      - '0000083'
-      - '0000086'
-      - '0000089'
-      - '0000092'
-      - '0000095'
-      - '0000098'
-      - '0000101'
-      - '0000104'
-      - '0000107'
-      - '0000110'
-      - '0000113'
-      - '0000116'
-      - '0000119'
-      - '0000122'
-      - '0000125'
-      - '0000128'
-      - '0000131'
-      - '0000134'
-      - '0000137'
-      - '0000140'
-      - '0000143'
-      - '0000146'
-      - '0000149'
-      - '0000152'
-      - '0000155'
-      - '0000158'
-      - '0000161'
-      - '0000164'
-      - '0000167'
-      - '0000170'
-      - '0000173'
+      - '0000105'
+      - '0000111'
+      - '0000118'
+      - '0000126'
+      - '0000132'
+      - '0000157'
+      - '0000168'
+      - '0000184'
+      - '0000226'
+      - '0000234'
+      - '0000256'
+      - '0000262'
+      - '0000293'
+      - '0000310'
+      - '0000322'
+      - '0000338'
+      - '0000362'
+      - '0000381'
+      - '0000383'
+      - '0000384'
+      - '0000385'
+      - '0000386'
+      - '0000387'
+      - '0000403'
+      - '0000411'
+      - '0000412'
+      - '0000415'
+      - '0000421'
+      - '0000441'
+      - '0000445'
+      - '0000446'
+      - '0000447'
+      - '0000449'
+      - '0000473'
+      - '0000479'
+      - '0000497'
+      - '0000510'
+      - '0000511'
+      - '0000512'
+      - '0000535'
+      - '0000541'
+      - '0000549'
+      - '0000556'
+      - '0000561'
+      - '0000562'
+      - '0000571'
+      - '0000597'
+      - '0000603'
+      - '0000614'
+      - '0000627'
+      - '0000635'
+      - '0000646'
+      - '0000653'
+      - '0000673'
+      - '0000677'
+      - '0000679'
+      - '0000685'
+      - '0000695'
+      - '0000705'
+      - '0000726'
+      - '0000737'
+      - '0000743'
+      - '0000749'
+      - '0000755'
+      - '0000784'
+      - '0000804'
+      - '0000810'
+      - '0000821'
+      - '0000832'
+      - '0000838'
+      - '0000849'
+      - '0000867'
+      - '0000875'
+      - '0000881'
+      - '0000888'
+      - '0000895'
+      - '0000901'
+      - '0000907'
+      - '0000909'
+      - '0000915'
+      - '0000927'
+      - '0000929'
+      - '0000934'
+      - '0000936'
+      - '0000937'
+      - '0000938'
+      - '0000939'
+      - '0000940'
+      - '0000941'
+      - '0000944'
+      - '0000947'
+      - '0000976'
+      - '0001005'
+      - '0001011'
+      - '0001017'
+      - '0001023'
+      - '0001093'
+      - '0001117'
+      - '0001147'
+      - '0001185'
+      - '0001207'
+      - '0001213'
+      - '0001296'
+      - '0001317'

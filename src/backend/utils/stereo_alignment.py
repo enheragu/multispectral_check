@@ -2,7 +2,6 @@
 
 This module provides functions for aligning stereo image pairs using
 the extrinsic calibration (R, T) between cameras, including:
-- FOV calculation and comparison
 - Homography computation for alignment
 - Image transformation with overlap visualization
 """
@@ -11,80 +10,11 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Optional, Tuple
 
-try:
-    import cv2
-    import numpy as np
-except ImportError:
-    cv2 = None  # type: ignore
-    np = None  # type: ignore
-
-from PyQt6.QtGui import QPixmap, QImage, QColor, QPainter
+import cv2
+import numpy as np
+from PyQt6.QtGui import QPixmap, QImage
 
 from common.log_utils import log_debug, log_warning
-
-
-def calculate_fov(
-    camera_matrix: Dict[str, Any],
-    image_size: Optional[Tuple[int, int]] = None,
-) -> Tuple[float, float]:
-    """Calculate horizontal and vertical field of view in degrees.
-
-    Args:
-        camera_matrix: Camera intrinsic calibration dict containing:
-            - 'camera_matrix': 3x3 matrix as list of lists
-            - 'image_size': [width, height] (preferred, from calibration)
-        image_size: Fallback image dimensions if not in camera_matrix dict
-
-    Returns:
-        Tuple of (horizontal_fov, vertical_fov) in degrees
-    """
-    if np is None:
-        return (0.0, 0.0)
-
-    # Extract focal lengths from camera matrix
-    matrix_data = camera_matrix.get("data") or camera_matrix.get("camera_matrix")
-    if isinstance(matrix_data, dict):
-        matrix_data = matrix_data.get("data")
-
-    if not matrix_data:
-        log_warning("Cannot calculate FOV: missing camera matrix data", "ALIGN")
-        return (0.0, 0.0)
-
-    # Use image_size from calibration dict if available (more accurate)
-    calib_image_size = camera_matrix.get("image_size")
-    if isinstance(calib_image_size, list) and len(calib_image_size) >= 2:
-        width, height = int(calib_image_size[0]), int(calib_image_size[1])
-    elif image_size:
-        width, height = image_size
-    else:
-        log_warning("Cannot calculate FOV: no image size available", "ALIGN")
-        return (0.0, 0.0)
-
-    # Camera matrix is 3x3: [[fx, 0, cx], [0, fy, cy], [0, 0, 1]]
-    # or flattened: [fx, 0, cx, 0, fy, cy, 0, 0, 1]
-    if isinstance(matrix_data, list):
-        if len(matrix_data) == 3 and isinstance(matrix_data[0], list):
-            # 2D list: [[fx, 0, cx], [0, fy, cy], [0, 0, 1]]
-            fx = float(matrix_data[0][0])
-            fy = float(matrix_data[1][1])
-        elif len(matrix_data) >= 5:
-            # Flattened list
-            fx = float(matrix_data[0])
-            fy = float(matrix_data[4])
-        else:
-            return (0.0, 0.0)
-    elif hasattr(matrix_data, 'shape'):  # numpy array
-        fx = float(matrix_data[0, 0]) if matrix_data.ndim == 2 else float(matrix_data[0])
-        fy = float(matrix_data[1, 1]) if matrix_data.ndim == 2 else float(matrix_data[4])
-    else:
-        return (0.0, 0.0)
-
-    # FOV = 2 * arctan(size / (2 * focal))
-    fov_h = 2.0 * math.degrees(math.atan(width / (2.0 * fx))) if fx > 0 else 0.0
-    fov_v = 2.0 * math.degrees(math.atan(height / (2.0 * fy))) if fy > 0 else 0.0
-
-    log_debug(f"FOV calculation: fx={fx:.1f}, fy={fy:.1f}, size={width}x{height} -> H={fov_h:.1f}°, V={fov_v:.1f}°", "ALIGN")
-    return (fov_h, fov_v)
 
 
 def compute_auto_parallax(
@@ -126,7 +56,7 @@ def compute_auto_parallax(
         Tuple ``(parallax_h, parallax_v)`` — horizontal and vertical
         corrections in pixels.
     """
-    if np is None or depth_m <= 0 or square_size_mm <= 0:
+    if depth_m <= 0 or square_size_mm <= 0:
         return (0.0, 0.0)
 
     K2 = _dict_to_matrix(target_matrix, (3, 3))
@@ -188,9 +118,6 @@ def compute_alignment_homography(
     Returns:
         3x3 homography matrix (numpy array) or None if computation fails
     """
-    if cv2 is None or np is None:
-        return None
-
     try:
         # Extract camera matrices
         K1 = _dict_to_matrix(source_matrix, (3, 3))
@@ -300,9 +227,6 @@ def _dict_to_matrix(data: Dict[str, Any], shape: Tuple[int, ...]) -> Optional[An
     - [[...], ...] - raw list of lists
     - [a, b, c, ...] - flattened list
     """
-    if np is None:
-        return None
-
     # Extract raw data from various dict structures
     raw = None
     if isinstance(data, dict):
@@ -326,55 +250,6 @@ def _dict_to_matrix(data: Dict[str, Any], shape: Tuple[int, ...]) -> Optional[An
 
         return arr.reshape(shape)
     except Exception:
-        return None
-
-
-def compute_overlap_region(
-    source_size: Tuple[int, int],
-    target_size: Tuple[int, int],
-    homography: Any,
-) -> Optional[Tuple[int, int, int, int]]:
-    """Compute the overlapping region after alignment.
-
-    Args:
-        source_size: Source image size (width, height)
-        target_size: Target image size (width, height)
-        homography: 3x3 homography matrix
-
-    Returns:
-        Bounding box of overlap (x, y, width, height) or None
-    """
-    if cv2 is None or np is None or homography is None:
-        return None
-
-    try:
-        # Transform source corners through homography
-        sw, sh = source_size
-        tw, th = target_size
-
-        source_corners = np.array([
-            [0, 0],
-            [sw, 0],
-            [sw, sh],
-            [0, sh],
-        ], dtype=np.float32).reshape(-1, 1, 2)
-
-        transformed = cv2.perspectiveTransform(source_corners, homography.astype(np.float32))
-        transformed = transformed.reshape(-1, 2)
-
-        # Find bounding box of transformed source
-        min_x = max(0, int(np.floor(transformed[:, 0].min())))
-        max_x = min(tw, int(np.ceil(transformed[:, 0].max())))
-        min_y = max(0, int(np.floor(transformed[:, 1].min())))
-        max_y = min(th, int(np.ceil(transformed[:, 1].max())))
-
-        if max_x <= min_x or max_y <= min_y:
-            return None
-
-        return (min_x, min_y, max_x - min_x, max_y - min_y)
-
-    except Exception as e:
-        log_warning(f"Failed to compute overlap: {e}", "ALIGN")
         return None
 
 
@@ -430,7 +305,7 @@ class AlignmentTransform:
         self.vis_display_size = vis_display_size
 
         # Compute inverse matrix for visible
-        if np is not None and vis_matrix is not None:
+        if vis_matrix is not None:
             # For 2x3 affine, add [0,0,1] row to make 3x3, invert, take top 2 rows
             M_3x3 = np.vstack([vis_matrix, [0, 0, 1]])
             M_inv_3x3 = np.linalg.inv(M_3x3)
@@ -441,16 +316,19 @@ class AlignmentTransform:
     def transform_vis_points(self, points: Any) -> Any:
         """Transform points from original visible coords to output coords.
 
+        Visible has no crop offset: no border is cropped from the visible image.
+
         Args:
-            points: Nx2 array of (x, y) points in original visible coordinates
+            points: Nx2 array of (x, y) pixel points of the original visible image,
+                undistorted when the view is rectified (DisplayMapping does that)
 
         Returns:
-            Nx2 array of transformed points in output coordinates
+            Nx2 array of transformed points in output coordinates (float64)
         """
-        if np is None or self.vis_matrix is None:
+        if self.vis_matrix is None:
             return points
 
-        pts = np.asarray(points, dtype=np.float32)
+        pts = np.asarray(points, dtype=np.float64)
         if pts.ndim == 1:
             pts = pts.reshape(1, 2)
 
@@ -479,7 +357,7 @@ class AlignmentTransform:
         Returns:
             Nx2 array of points in original visible coordinates
         """
-        if np is None or self.vis_matrix_inv is None:
+        if self.vis_matrix_inv is None:
             return points
 
         pts = np.asarray(points, dtype=np.float32)
@@ -491,90 +369,6 @@ class AlignmentTransform:
         transformed = (self.vis_matrix_inv @ pts_h.T).T
 
         return transformed
-
-    def transform_vis_corners_complete(
-        self,
-        normalized_corners: Any,
-        original_size: Tuple[int, int],
-        view_rectified: bool,
-        camera_matrix: Optional[Any] = None,
-        distortion: Optional[Any] = None,
-    ) -> Any:
-        """Transform Visible corners from normalized RAW coords to output coords.
-
-        This method handles the complete transformation chain:
-        1. Denormalize to pixel coords (relative to original_size)
-        2. If view_rectified: apply undistort transformation
-        3. Apply vis_matrix affine transform to get output coords
-
-        Note: Unlike LWIR, visible doesn't have crop_offset since no border
-        is cropped from the visible image.
-
-        Args:
-            normalized_corners: Nx2 array of (u, v) in 0-1 range
-            original_size: (width, height) of original RAW image
-            view_rectified: Whether undistort was applied to the display image
-            camera_matrix: Camera intrinsic matrix (needed if view_rectified)
-            distortion: Distortion coefficients (needed if view_rectified)
-
-        Returns:
-            Nx2 array of (x, y) in output pixel coordinates
-        """
-        if np is None or self.vis_matrix is None:
-            return normalized_corners
-
-        corners = np.asarray(normalized_corners, dtype=np.float32)
-        if corners.ndim == 1:
-            corners = corners.reshape(1, 2)
-
-        orig_w, orig_h = original_size
-
-        # Step 1: Denormalize to RAW pixel coordinates
-        pixel_coords = corners.copy()
-        pixel_coords[:, 0] = corners[:, 0] * orig_w
-        pixel_coords[:, 1] = corners[:, 1] * orig_h
-
-        # Step 2: If view_rectified, apply undistort to points
-        if view_rectified and camera_matrix is not None and distortion is not None:
-            try:
-                import cv2
-                cam = np.array(camera_matrix, dtype=np.float32)
-                dist = np.array(distortion, dtype=np.float32).reshape(-1)
-
-                # Get new camera matrix (same as undistort_pixmap uses)
-                new_cam, _ = cv2.getOptimalNewCameraMatrix(
-                    cam, dist, (orig_w, orig_h), 1, (orig_w, orig_h)
-                )
-
-                # undistortPoints expects (N, 1, 2) shape
-                pts = pixel_coords.reshape(-1, 1, 2)
-                undistorted = cv2.undistortPoints(pts, cam, dist, P=new_cam)
-                pixel_coords = undistorted.reshape(-1, 2)
-
-                log_debug(
-                    f"transform_vis_corners_complete: undistort applied, "
-                    f"first point ({corners[0,0]*orig_w:.1f},{corners[0,1]*orig_h:.1f}) -> "
-                    f"({pixel_coords[0,0]:.1f},{pixel_coords[0,1]:.1f})",
-                    "ALIGN"
-                )
-            except Exception as e:
-                log_warning(f"Failed to undistort visible corners: {e}", "ALIGN")
-
-        # Step 3: Apply vis_matrix affine transform
-        ones = np.ones((pixel_coords.shape[0], 1))
-        pts_h = np.hstack([pixel_coords, ones])
-        output_coords = (self.vis_matrix @ pts_h.T).T
-
-        # Log transformation summary
-        if len(corners) > 0:
-            log_debug(
-                f"transform_vis_corners_complete: normalized({corners[0,0]:.4f},{corners[0,1]:.4f}) -> "
-                f"output({output_coords[0,0]:.1f},{output_coords[0,1]:.1f}) "
-                f"[rectified={view_rectified}]",
-                "ALIGN"
-            )
-
-        return output_coords
 
     def transform_lwir_points(self, points: Any) -> Any:
         """Transform points from cropped LWIR coords to output coords.
@@ -589,9 +383,6 @@ class AlignmentTransform:
         Returns:
             Nx2 array of transformed points in output coordinates
         """
-        if np is None:
-            return points
-
         pts = np.asarray(points, dtype=np.float32)
         if pts.ndim == 1:
             pts = pts.reshape(1, 2)
@@ -606,20 +397,18 @@ class AlignmentTransform:
     def transform_lwir_points_from_original(self, points: Any) -> Any:
         """Transform points from ORIGINAL LWIR coords (pre-crop) to output coords.
 
-        Use this for calibration corners which are stored as normalized
-        coordinates relative to the original image file on disk.
+        Used (through DisplayMapping) for label boxes and calibration corners, which
+        are stored normalised to the original image file on disk.
 
         Args:
-            points: Nx2 array of (x, y) points in original LWIR coordinates
-                   (before any crop/undistort was applied)
+            points: Nx2 array of (x, y) pixel points of the original LWIR image
+                (before the crop), undistorted when the view is rectified
+                (DisplayMapping does that)
 
         Returns:
-            Nx2 array of transformed points in output coordinates
+            Nx2 array of transformed points in output coordinates (float64)
         """
-        if np is None:
-            return points
-
-        pts = np.asarray(points, dtype=np.float32)
+        pts = np.asarray(points, dtype=np.float64)
         if pts.ndim == 1:
             pts = pts.reshape(1, 2)
 
@@ -651,9 +440,6 @@ class AlignmentTransform:
         Returns:
             Nx2 array of points in original LWIR coordinates
         """
-        if np is None:
-            return points
-
         pts = np.asarray(points, dtype=np.float32)
         if pts.ndim == 1:
             pts = pts.reshape(1, 2)
@@ -664,96 +450,6 @@ class AlignmentTransform:
         transformed[:, 1] = (pts[:, 1] - self.lwir_offset[1]) / self.lwir_scale + self.lwir_crop_offset[1]
 
         return transformed
-
-    def transform_lwir_corners_complete(
-        self,
-        normalized_corners: Any,
-        original_size: Tuple[int, int],
-        view_rectified: bool,
-        camera_matrix: Optional[Any] = None,
-        distortion: Optional[Any] = None,
-    ) -> Any:
-        """Transform LWIR corners from normalized RAW coords to output coords.
-
-        This method handles the complete transformation chain:
-        1. Denormalize to pixel coords (relative to original_size)
-        2. If view_rectified: apply undistort transformation
-        3. Subtract crop_offset (only meaningful if view_rectified)
-        4. Apply scale and offset to get output coords
-
-        Args:
-            normalized_corners: Nx2 array of (u, v) in 0-1 range
-            original_size: (width, height) of original RAW image
-            view_rectified: Whether undistort was applied to the display image
-            camera_matrix: Camera intrinsic matrix (needed if view_rectified)
-            distortion: Distortion coefficients (needed if view_rectified)
-
-        Returns:
-            Nx2 array of (x, y) in output pixel coordinates
-        """
-        if np is None:
-            return normalized_corners
-
-        corners = np.asarray(normalized_corners, dtype=np.float32)
-        if corners.ndim == 1:
-            corners = corners.reshape(1, 2)
-
-        orig_w, orig_h = original_size
-
-        # Step 1: Denormalize to RAW pixel coordinates
-        pixel_coords = corners.copy()
-        pixel_coords[:, 0] = corners[:, 0] * orig_w
-        pixel_coords[:, 1] = corners[:, 1] * orig_h
-
-        # Step 2: If view_rectified, apply undistort to points
-        if view_rectified and camera_matrix is not None and distortion is not None:
-            try:
-                import cv2
-                cam = np.array(camera_matrix, dtype=np.float32)
-                dist = np.array(distortion, dtype=np.float32).reshape(-1)
-
-                # Get new camera matrix (same as undistort_pixmap uses)
-                new_cam, _ = cv2.getOptimalNewCameraMatrix(
-                    cam, dist, (orig_w, orig_h), 1, (orig_w, orig_h)
-                )
-
-                # undistortPoints expects (N, 1, 2) shape
-                pts = pixel_coords.reshape(-1, 1, 2)
-                undistorted = cv2.undistortPoints(pts, cam, dist, P=new_cam)
-                pixel_coords = undistorted.reshape(-1, 2)
-
-                log_debug(
-                    f"transform_lwir_corners_complete: undistort applied, "
-                    f"first point ({corners[0,0]*orig_w:.1f},{corners[0,1]*orig_h:.1f}) -> "
-                    f"({pixel_coords[0,0]:.1f},{pixel_coords[0,1]:.1f})",
-                    "ALIGN"
-                )
-            except Exception as e:
-                log_warning(f"Failed to undistort corners: {e}", "ALIGN")
-
-        # Step 3: Subtract crop offset (from undistort border removal)
-        # This is (0,0) if view_rectified=False or no magenta borders found
-        crop_x, crop_y = self.lwir_crop_offset
-        cropped_coords = pixel_coords.copy()
-        cropped_coords[:, 0] = pixel_coords[:, 0] - crop_x
-        cropped_coords[:, 1] = pixel_coords[:, 1] - crop_y
-
-        # Step 4: Apply scale and offset
-        output_coords = cropped_coords.copy()
-        output_coords[:, 0] = cropped_coords[:, 0] * self.lwir_scale + self.lwir_offset[0]
-        output_coords[:, 1] = cropped_coords[:, 1] * self.lwir_scale + self.lwir_offset[1]
-
-        # Log transformation summary
-        if len(corners) > 0:
-            log_debug(
-                f"transform_lwir_corners_complete: normalized({corners[0,0]:.4f},{corners[0,1]:.4f}) -> "
-                f"output({output_coords[0,0]:.1f},{output_coords[0,1]:.1f}) "
-                f"[rectified={view_rectified}, crop=({crop_x},{crop_y}), scale={self.lwir_scale:.3f}, "
-                f"off=({self.lwir_offset[0]},{self.lwir_offset[1]})]",
-                "ALIGN"
-            )
-
-        return output_coords
 
 
 def _crop_black_borders(img: Any) -> Tuple[Any, Tuple[int, int, int, int]]:
@@ -873,9 +569,6 @@ def _compute_optimal_output_size(
     Returns:
         Tuple of (width, height, adjusted_matrix)
     """
-    if np is None:
-        return (640, 480, vis_matrix)
-
     # Transform FOV corners with current matrix
     ones = np.ones((4, 1))
     fov_h = np.hstack([fov_corners, ones])
@@ -976,7 +669,7 @@ def align_fov_with_padding(
         Tuple of (aligned_lwir, aligned_vis, transform) where transform
         contains the coordinate transformation data for use in GUI overlays
     """
-    if cv2 is None or np is None or homography is None:
+    if homography is None:
         return (lwir_pixmap, vis_pixmap, None)
 
     try:
@@ -1329,7 +1022,7 @@ def align_fov_crop(
     Returns:
         Tuple of (cropped_lwir, cropped_vis, transform)
     """
-    if cv2 is None or np is None or homography is None:
+    if homography is None:
         return (lwir_pixmap, vis_pixmap, None)
 
     try:
@@ -1529,7 +1222,7 @@ def align_max_overlap(
     Returns:
         Tuple of (aligned_lwir, aligned_vis, transform)
     """
-    if cv2 is None or np is None or homography is None:
+    if homography is None:
         return (lwir_pixmap, vis_pixmap, None)
 
     try:
@@ -1698,8 +1391,8 @@ def draw_fov_overlay(
     log_debug(f"draw_fov_overlay: source={source_channel}, lwir={lwir_pixmap.size()}, vis={vis_pixmap.size()}", "ALIGN")
     log_debug(f"draw_fov_overlay: calib sizes lwir={lwir_calib_size}, vis={vis_calib_size}", "ALIGN")
 
-    if cv2 is None or np is None or homography_inv is None:
-        log_warning("draw_fov_overlay: missing cv2, np, or homography", "ALIGN")
+    if homography_inv is None:
+        log_warning("draw_fov_overlay: missing homography", "ALIGN")
         return (lwir_pixmap, vis_pixmap)
 
     try:
@@ -1800,358 +1493,8 @@ def draw_fov_overlay(
         return (lwir_pixmap, vis_pixmap)
 
 
-def compute_stereo_rectification(
-    lwir_matrices: Dict[str, Any],
-    vis_matrices: Dict[str, Any],
-    extrinsic: Dict[str, Any],
-    display_size: Tuple[int, int],
-) -> Optional[Dict[str, Any]]:
-    """Compute stereo rectification maps and valid region for both cameras.
-
-    The rectification is computed at the calibration resolution of each camera,
-    then the maps are generated to output at display_size. This preserves the
-    original calibration accuracy while allowing display at any size.
-
-    Args:
-        lwir_matrices: LWIR intrinsic calibration dict
-        vis_matrices: Visible intrinsic calibration dict
-        extrinsic: Extrinsic calibration (R, T between cameras)
-        display_size: Target display size (width, height)
-
-    Returns:
-        Dict with rectification maps and valid regions, or None on failure
-    """
-    if cv2 is None or np is None:
-        return None
-
-    try:
-        # Extract intrinsic matrices (at calibration resolution)
-        K_lwir = _dict_to_matrix(lwir_matrices, (3, 3))
-        K_vis = _dict_to_matrix(vis_matrices, (3, 3))
-
-        # Get distortion coefficients
-        D_lwir = _dict_to_matrix({"data": lwir_matrices.get("distortion")}, (5,))
-        D_vis = _dict_to_matrix({"data": vis_matrices.get("distortion")}, (5,))
-        if D_lwir is None:
-            D_lwir = np.zeros(5)
-        if D_vis is None:
-            D_vis = np.zeros(5)
-
-        # Get calibration sizes
-        lwir_size_raw = lwir_matrices.get("image_size")
-        vis_size_raw = vis_matrices.get("image_size")
-
-        if isinstance(lwir_size_raw, list) and len(lwir_size_raw) >= 2:
-            lwir_calib_size = (int(lwir_size_raw[0]), int(lwir_size_raw[1]))
-        else:
-            lwir_calib_size = display_size
-
-        if isinstance(vis_size_raw, list) and len(vis_size_raw) >= 2:
-            vis_calib_size = (int(vis_size_raw[0]), int(vis_size_raw[1]))
-        else:
-            vis_calib_size = display_size
-
-        # Get extrinsic (R, T) - typically LWIR to Visible
-        R = _dict_to_matrix({"data": extrinsic.get("rotation") or extrinsic.get("R")}, (3, 3))
-        T = _dict_to_matrix({"data": extrinsic.get("translation") or extrinsic.get("T")}, (3, 1))
-
-        if K_lwir is None or K_vis is None or R is None or T is None:
-            log_warning("compute_stereo_rectification: missing matrix data", "ALIGN")
-            return None
-
-        log_debug(f"Stereo rectification: LWIR calib={lwir_calib_size}, Vis calib={vis_calib_size}", "ALIGN")
-        log_debug(f"Stereo rectification: K_lwir=\n{K_lwir}", "ALIGN")
-        log_debug(f"Stereo rectification: K_vis=\n{K_vis}", "ALIGN")
-
-        # Compute stereo rectification at LWIR resolution (smaller camera)
-        # We use LWIR size as the common output size since both cameras will display at that size
-        # stereoRectify expects both cameras to have same resolution, so we use the smaller one
-        common_size = lwir_calib_size
-
-        # Scale K_vis to match LWIR resolution for stereoRectify
-        scale_vis_x = common_size[0] / vis_calib_size[0]
-        scale_vis_y = common_size[1] / vis_calib_size[1]
-
-        K_vis_scaled = K_vis.copy()
-        K_vis_scaled[0, 0] *= scale_vis_x  # fx
-        K_vis_scaled[1, 1] *= scale_vis_y  # fy
-        K_vis_scaled[0, 2] *= scale_vis_x  # cx
-        K_vis_scaled[1, 2] *= scale_vis_y  # cy
-
-        log_debug(f"Stereo rectification: K_vis_scaled=\n{K_vis_scaled}", "ALIGN")
-        log_debug(f"Stereo rectification: R=\n{R}", "ALIGN")
-        log_debug(f"Stereo rectification: T={T.flatten()}", "ALIGN")
-
-        # Compute stereo rectification at common size
-        # Use alpha=1.0 to keep all pixels (may have black borders)
-        # alpha=0 would crop to valid region only but can give empty ROI
-        R1, R2, P1, P2, Q, roi_lwir, roi_vis = cv2.stereoRectify(
-            K_lwir, D_lwir, K_vis_scaled, D_vis,
-            common_size, R, T,
-            flags=cv2.CALIB_ZERO_DISPARITY,
-            alpha=1.0,  # 1 = keep all pixels (may have black borders)
-        )
-
-        log_debug(f"Stereo rectification: roi_lwir={roi_lwir}, roi_vis={roi_vis}", "ALIGN")
-        log_debug(f"Stereo rectification: P1=\n{P1}", "ALIGN")
-        log_debug(f"Stereo rectification: P2=\n{P2}", "ALIGN")
-
-        # Compute undistort+rectify maps
-        # LWIR: input at lwir_calib_size, output at display_size
-        # We need maps that account for the transformation from input to output
-
-        # Scale output P matrices if display_size differs from common_size
-        scale_out_x = display_size[0] / common_size[0]
-        scale_out_y = display_size[1] / common_size[1]
-
-        P1_display = P1.copy()
-        P1_display[0, :] *= scale_out_x
-        P1_display[1, :] *= scale_out_y
-
-        P2_display = P2.copy()
-        P2_display[0, :] *= scale_out_x
-        P2_display[1, :] *= scale_out_y
-
-        # For LWIR: input is at lwir_calib_size (same as common_size), output at display_size
-        map1_lwir, map2_lwir = cv2.initUndistortRectifyMap(
-            K_lwir, D_lwir, R1, P1_display, display_size, cv2.CV_32FC1
-        )
-
-        # For visible: input is at vis_calib_size, output at display_size
-        # We need to use original K_vis (not scaled) because the input image is at original resolution
-        # But we need the output to match LWIR's rectified space
-        # The visible input needs to be scaled to match common_size first
-        map1_vis, map2_vis = cv2.initUndistortRectifyMap(
-            K_vis_scaled, D_vis, R2, P2_display, display_size, cv2.CV_32FC1
-        )
-
-        # Scale ROIs to display size
-        roi_lwir_display = (
-            int(roi_lwir[0] * scale_out_x),
-            int(roi_lwir[1] * scale_out_y),
-            int(roi_lwir[2] * scale_out_x),
-            int(roi_lwir[3] * scale_out_y),
-        )
-        roi_vis_display = (
-            int(roi_vis[0] * scale_out_x),
-            int(roi_vis[1] * scale_out_y),
-            int(roi_vis[2] * scale_out_x),
-            int(roi_vis[3] * scale_out_y),
-        )
-
-        # Compute valid region intersection (common visible area)
-        x1 = max(roi_lwir_display[0], roi_vis_display[0])
-        y1 = max(roi_lwir_display[1], roi_vis_display[1])
-        x2 = min(roi_lwir_display[0] + roi_lwir_display[2], roi_vis_display[0] + roi_vis_display[2])
-        y2 = min(roi_lwir_display[1] + roi_lwir_display[3], roi_vis_display[1] + roi_vis_display[3])
-
-        valid_roi = (x1, y1, max(0, x2 - x1), max(0, y2 - y1)) if x2 > x1 and y2 > y1 else None
-
-        log_debug(f"Stereo rectification: ROI_LWIR={roi_lwir_display}, ROI_VIS={roi_vis_display}, valid={valid_roi}", "ALIGN")
-
-        return {
-            "map_lwir": (map1_lwir, map2_lwir),
-            "map_vis": (map1_vis, map2_vis),
-            "roi_lwir": roi_lwir_display,
-            "roi_vis": roi_vis_display,
-            "valid_roi": valid_roi,
-            "lwir_calib_size": lwir_calib_size,
-            "vis_calib_size": vis_calib_size,
-            "common_size": common_size,
-        }
-
-    except Exception as e:
-        log_warning(f"compute_stereo_rectification failed: {e}", "ALIGN")
-        import traceback
-        log_debug(f"Traceback: {traceback.format_exc()}", "ALIGN")
-        return None
-
-
-def apply_stereo_rectification(
-    lwir_pixmap: QPixmap,
-    vis_pixmap: QPixmap,
-    rect_info: Dict[str, Any],
-    show_valid_region: bool = True,
-    border_color: Tuple[int, int, int] = (0, 255, 255),
-) -> Tuple[QPixmap, QPixmap]:
-    """Apply stereo rectification to align both images to a common plane.
-
-    Both images are warped so that corresponding points lie on the same
-    horizontal line (epipolar alignment). The valid region is highlighted.
-
-    Args:
-        lwir_pixmap: LWIR image
-        vis_pixmap: Visible image
-        rect_info: Rectification info from compute_stereo_rectification
-        show_valid_region: Whether to highlight valid overlap region
-        border_color: Color for valid region border (BGR)
-
-    Returns:
-        Tuple of (rectified_lwir, rectified_vis) pixmaps
-    """
-    if cv2 is None or np is None or not rect_info:
-        return (lwir_pixmap, vis_pixmap)
-
-    try:
-        # Convert pixmaps to arrays
-        lwir_arr = _pixmap_to_array(lwir_pixmap)
-        vis_arr = _pixmap_to_array(vis_pixmap)
-
-        if lwir_arr is None or vis_arr is None:
-            log_warning("apply_stereo_rectification: failed to convert pixmaps", "ALIGN")
-            return (lwir_pixmap, vis_pixmap)
-
-        # Get rectification maps
-        map_lwir = rect_info["map_lwir"]
-        map_vis = rect_info["map_vis"]
-        common_size = rect_info.get("common_size", (lwir_arr.shape[1], lwir_arr.shape[0]))
-
-        # Log input sizes for debugging
-        log_debug(f"apply_stereo_rectification: lwir_arr={lwir_arr.shape}, vis_arr={vis_arr.shape}", "ALIGN")
-        log_debug(f"apply_stereo_rectification: map_lwir shape={map_lwir[0].shape}, map_vis shape={map_vis[0].shape}", "ALIGN")
-        log_debug(f"apply_stereo_rectification: common_size={common_size}", "ALIGN")
-
-        # The maps expect input at common_size (which is lwir_calib_size = 640x480)
-        # Input pixmaps should already be at display_size which should match common_size
-        # If sizes don't match, resize inputs to common_size
-        expected_h, expected_w = map_lwir[0].shape[:2]
-
-        if lwir_arr.shape[:2] != (expected_h, expected_w):
-            log_debug(f"apply_stereo_rectification: resizing lwir from {lwir_arr.shape[:2]} to {(expected_h, expected_w)}", "ALIGN")
-            lwir_arr = cv2.resize(lwir_arr, (expected_w, expected_h), interpolation=cv2.INTER_AREA)
-
-        if vis_arr.shape[:2] != (expected_h, expected_w):
-            log_debug(f"apply_stereo_rectification: resizing vis from {vis_arr.shape[:2]} to {(expected_h, expected_w)}", "ALIGN")
-            vis_arr = cv2.resize(vis_arr, (expected_w, expected_h), interpolation=cv2.INTER_AREA)
-
-        # Apply rectification using remap
-        lwir_rect = cv2.remap(lwir_arr, map_lwir[0], map_lwir[1], cv2.INTER_LINEAR,
-                              borderMode=cv2.BORDER_CONSTANT, borderValue=(40, 40, 40))
-        vis_rect = cv2.remap(vis_arr, map_vis[0], map_vis[1], cv2.INTER_LINEAR,
-                             borderMode=cv2.BORDER_CONSTANT, borderValue=(40, 40, 40))
-
-        # Highlight valid region
-        if show_valid_region:
-            valid_roi = rect_info.get("valid_roi")
-            if valid_roi and valid_roi[2] > 0 and valid_roi[3] > 0:
-                x, y, w, h = valid_roi
-                # Draw border around valid region on both images
-                cv2.rectangle(lwir_rect, (x, y), (x + w, y + h), border_color, 2)
-                cv2.rectangle(vis_rect, (x, y), (x + w, y + h), border_color, 2)
-
-                # Darken outside valid region
-                mask = np.zeros(lwir_rect.shape[:2], dtype=np.uint8)
-                mask[y:y+h, x:x+w] = 255
-
-                lwir_dark = (lwir_rect * 0.4).astype(np.uint8)
-                vis_dark = (vis_rect * 0.4).astype(np.uint8)
-
-                lwir_rect = np.where(mask[:, :, np.newaxis] > 0, lwir_rect, lwir_dark)
-                vis_rect = np.where(mask[:, :, np.newaxis] > 0, vis_rect, vis_dark)
-
-                # Re-draw border after darkening
-                cv2.rectangle(lwir_rect, (x, y), (x + w, y + h), border_color, 2)
-                cv2.rectangle(vis_rect, (x, y), (x + w, y + h), border_color, 2)
-
-        # Convert back to pixmaps
-        lwir_pm = _array_to_pixmap(lwir_rect)
-        vis_pm = _array_to_pixmap(vis_rect)
-
-        return (_pixmap_or(lwir_pm, lwir_pixmap), _pixmap_or(vis_pm, vis_pixmap))
-
-    except Exception as e:
-        log_warning(f"apply_stereo_rectification failed: {e}", "ALIGN")
-        return (lwir_pixmap, vis_pixmap)
-
-
-def align_image(
-    source_pixmap: QPixmap,
-    target_pixmap: QPixmap,
-    homography: Any,
-    show_non_overlap_grayscale: bool = True,
-    overlap_color: Optional[QColor] = None,
-) -> Tuple[QPixmap, QPixmap]:
-    """Align source image to target coordinate system.
-
-    The source image is warped using the homography to match the target's
-    perspective. Optionally shows areas outside the overlap in grayscale
-    and draws a rectangle around the aligned region.
-
-    Args:
-        source_pixmap: Source image to transform
-        target_pixmap: Target image (used for size, optionally modified)
-        homography: 3x3 homography matrix
-        show_non_overlap_grayscale: If True, areas outside overlap are grayscale
-        overlap_color: Color for overlap rectangle (e.g., red)
-
-    Returns:
-        Tuple of (aligned_source, modified_target) pixmaps
-    """
-    if cv2 is None or np is None or homography is None:
-        return (source_pixmap, target_pixmap)
-
-    try:
-        # Convert source pixmap to numpy array
-        source_arr = _pixmap_to_array(source_pixmap)
-        if source_arr is None:
-            log_warning("align_image: Could not convert source pixmap to array", "ALIGN")
-            return (source_pixmap, target_pixmap)
-
-        target_size = (target_pixmap.width(), target_pixmap.height())
-        log_debug(f"align_image: Warping source {source_arr.shape} to target size {target_size}", "ALIGN")
-
-        # Warp source image
-        warped = cv2.warpPerspective(
-            source_arr,
-            homography.astype(np.float32),
-            target_size,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=(0, 0, 0),
-        )
-
-        # Create mask for valid pixels (non-black after warp)
-        mask = (warped.sum(axis=2) > 0).astype(np.uint8)
-
-        # Compute overlap region
-        overlap = compute_overlap_region(
-            (source_pixmap.width(), source_pixmap.height()),
-            target_size,
-            homography,
-        )
-
-        # Apply grayscale to non-overlap areas if requested
-        if show_non_overlap_grayscale:
-            # Convert non-overlapping areas to grayscale
-            gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
-            gray_bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-
-            # Only keep color in overlap, grayscale outside
-            if overlap:
-                x, y, w, h = overlap
-                result = gray_bgr.copy()
-                result[y:y+h, x:x+w] = warped[y:y+h, x:x+w]
-                warped = result
-
-        # Draw overlap rectangle if color specified
-        if overlap_color and overlap:
-            x, y, w, h = overlap
-            r, g, b = overlap_color.red(), overlap_color.green(), overlap_color.blue()
-            cv2.rectangle(warped, (x, y), (x + w - 1, y + h - 1), (b, g, r), 2)
-
-        aligned_source = _array_to_pixmap(warped)
-
-        return (aligned_source, target_pixmap)
-
-    except Exception as e:
-        log_warning(f"Failed to align image: {e}", "ALIGN")
-        return (source_pixmap, target_pixmap)
-
-
 def _pixmap_to_array(pixmap: QPixmap) -> Optional[Any]:
     """Convert QPixmap to numpy BGR array."""
-    if np is None:
-        return None
-
     try:
         image = pixmap.toImage()
         image = image.convertToFormat(QImage.Format.Format_RGBA8888)
@@ -2208,104 +1551,3 @@ def _pixmap_or(pm: QPixmap, fallback: QPixmap) -> QPixmap:
     """Return pm unless it is null/empty. A null QPixmap is still truthy in Python, so the
     idiom `pm or fallback` never actually falls back — callers must test isNull() explicitly."""
     return pm if pm is not None and not pm.isNull() else fallback
-
-
-def get_alignment_info(
-    lwir_matrices: Optional[Dict[str, Any]],
-    visible_matrices: Optional[Dict[str, Any]],
-    extrinsic: Optional[Dict[str, Any]],
-    image_size: Tuple[int, int],
-) -> Dict[str, Any]:
-    """Get alignment information for the current calibration.
-
-    Args:
-        lwir_matrices: LWIR camera intrinsic calibration
-        visible_matrices: Visible camera intrinsic calibration
-        extrinsic: Extrinsic calibration between cameras
-        image_size: Image size (width, height) - fallback for display
-
-    Returns:
-        Dict with alignment info (fov, homography, overlap, source_channel, calib sizes)
-    """
-    result: Dict[str, Any] = {
-        "available": False,
-        "source_channel": None,  # Channel to transform (larger FOV)
-        "target_channel": None,  # Reference channel (smaller FOV)
-        "fov_lwir": (0.0, 0.0),
-        "fov_visible": (0.0, 0.0),
-        "homography": None,
-        "overlap": None,
-        "lwir_calib_size": None,
-        "vis_calib_size": None,
-    }
-
-    if not lwir_matrices or not visible_matrices or not extrinsic:
-        return result
-
-    # Extract calibration image sizes
-    lwir_size = lwir_matrices.get("image_size")
-    if isinstance(lwir_size, list) and len(lwir_size) >= 2:
-        result["lwir_calib_size"] = (int(lwir_size[0]), int(lwir_size[1]))
-    else:
-        result["lwir_calib_size"] = image_size
-
-    vis_size = visible_matrices.get("image_size")
-    if isinstance(vis_size, list) and len(vis_size) >= 2:
-        result["vis_calib_size"] = (int(vis_size[0]), int(vis_size[1]))
-    else:
-        result["vis_calib_size"] = image_size
-
-    # Calculate FOV for both cameras (uses image_size from calibration if available)
-    fov_lwir = calculate_fov(lwir_matrices, image_size)
-    fov_visible = calculate_fov(visible_matrices, image_size)
-
-    log_debug(f"FOV: LWIR={fov_lwir[0]:.1f}°x{fov_lwir[1]:.1f}°, Visible={fov_visible[0]:.1f}°x{fov_visible[1]:.1f}°", "ALIGN")
-
-    result["fov_lwir"] = fov_lwir
-    result["fov_visible"] = fov_visible
-
-    # Determine which has larger FOV (will be transformed to match smaller)
-    lwir_area = fov_lwir[0] * fov_lwir[1]
-    visible_area = fov_visible[0] * fov_visible[1]
-
-    if lwir_area <= 0 or visible_area <= 0:
-        return result
-
-    # Source = larger FOV camera, Target = smaller FOV camera
-    source_is_lwir: bool
-    if lwir_area > visible_area:
-        result["source_channel"] = "lwir"
-        result["target_channel"] = "visible"
-        source_matrix = lwir_matrices
-        target_matrix = visible_matrices
-        source_is_lwir = True
-    else:
-        result["source_channel"] = "visible"
-        result["target_channel"] = "lwir"
-        source_matrix = visible_matrices
-        target_matrix = lwir_matrices
-        source_is_lwir = False
-
-    # Get rotation and translation from extrinsic
-    rotation = extrinsic.get("R") or extrinsic.get("rotation")
-    translation = extrinsic.get("T") or extrinsic.get("translation")
-
-    if not rotation or not translation:
-        return result
-
-    # Compute homography (pass source_is_lwir for correct R,T direction)
-    homography = compute_alignment_homography(
-        source_matrix,
-        target_matrix,
-        rotation if isinstance(rotation, dict) else {"data": rotation},
-        translation if isinstance(translation, dict) else {"data": translation},
-        image_size,
-        source_is_lwir=source_is_lwir,
-    )
-
-    if homography is not None:
-        result["homography"] = homography
-        result["overlap"] = compute_overlap_region(image_size, image_size, homography)
-        result["available"] = True
-
-    return result

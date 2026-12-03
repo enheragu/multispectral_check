@@ -1,134 +1,125 @@
 #!/usr/bin/env python3
-"""Headless chessboard detection over a dataset (the GUI's "Detect chessboards" in CLI mode).
+"""Headless chessboard detection (the GUI's "Auto calibration search" in CLI mode).
 
-Runs the SAME detection pipeline the GUI uses (`analyze_pair_from_paths`) on every
-lwir/visible image of a dataset and writes the corners with `save_corners` — the exact
-same per-image `calibration/<base>.yaml` files the GUI produces. When the dataset is later
-opened in the GUI, `DatasetSession.load()` auto-marks every base that has a corner file
-(bottom-up consistency), so everything hooks up: marks, corner overlays and calibration views.
+Detects chessboards on the images of the datasets under the given dataset, collection or
+workspace folders: the images the GUI's auto-search scans (not tagged for delete, with both
+channels, not a calibration candidate yet) plus the candidates without results, less those
+that already have a corner file. Each detection goes to the image's corner file,
+calibration/<base>.yaml, stamped with origin cli; .image_labels.yaml is never written.
 
-Only bases with at least one channel detected get a corner file (mirrors the GUI, which does
-not store a file when nothing is found). A channel with no PNG is handled (detection returns
-None for it), so single-channel frames are fine.
+The corner files are imported the next time the dataset, or a collection holding it, is
+opened in the viewer: its detected images then become automatic calibration candidates
+with their results, as after an auto-search in the GUI.
+
+A dataset open in a viewer (or held by another tool) is locked, so it is skipped and
+reported, as is a read-only one; re-run with --only once it is free.
 
 Usage:
-    python scripts/detect_chessboards_cli.py --dataset /path/to/dataset [--workers 6] [--limit N]
+    python scripts/detect_chessboards_cli.py /data/workspace
+    python scripts/detect_chessboards_cli.py /data/calib_col --only 'set*' --workers 4 --dry-run
+
+Exit codes: 0 done, 1 some detection failed, 2 usage error, 3 some dataset was skipped (could not be locked),
+130 interrupted (Ctrl+C drops the pending detections and stops after the running ones; a second
+Ctrl+C aborts once the running detections end).
 """
 from __future__ import annotations
 
-import argparse
+import dataclasses
 import sys
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Dict, List, Optional, Sequence
 
 # Make the project source importable when run standalone.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from backend.services.calibration_corners_io import save_corners  # noqa: E402
-from backend.utils.calibration import analyze_pair_from_paths  # noqa: E402
+# First: importing cli turns OpenCV's OpenCL off, which must happen before cv2 is imported.
+from backend.utils import cli  # noqa: E402
+from backend.services.calibration.chessboard_batch import (  # noqa: E402
+    ChessboardBatchStats, run_chessboard_detection,
+)
+from backend.services.collection import DatasetRef  # noqa: E402
+from backend.services.dataset_lock import LockSkip  # noqa: E402
+from backend.services.progress_reporter import NestedProgress  # noqa: E402
+from backend.services.worker_limits import WorkerLimits  # noqa: E402
 from config import get_config  # noqa: E402
 
-try:
-    from tqdm import tqdm
-except ImportError:  # pragma: no cover
-    tqdm = None
+# Every int field of ChessboardBatchStats is a counter that adds up over datasets (its
+# module uses postponed annotations, so field.type is the string "int").
+_COUNTERS = tuple(field.name for field in dataclasses.fields(ChessboardBatchStats)
+                  if field.type == "int")
 
 
-def _list_bases(dataset: Path) -> list[str]:
-    """All frame bases that have an lwir and/or visible PNG (union of both channels)."""
-    bases: set[str] = set()
-    for ch in ("lwir", "visible"):
-        ch_dir = dataset / ch
-        if ch_dir.is_dir():
-            bases.update(p.stem for p in ch_dir.glob("*.png"))
-    return sorted(bases)
+def _skipped(stats: ChessboardBatchStats) -> str:
+    return (f"skipped: {stats.skipped_marked} tagged for delete, {stats.skipped_missing_pair} "
+            f"without both channels, {stats.skipped_done} already detected")
 
 
-def _channel_path(dataset: Path, channel: str, base: str):
-    p = dataset / channel / f"{base}.png"
-    return p if p.exists() else None
+def _summary(stats: ChessboardBatchStats) -> str:
+    return (f"{stats.saved} corner file(s) from {stats.targets} image(s) (both={stats.both}, "
+            f"lwir_only={stats.lwir_only}, visible_only={stats.visible_only}, none={stats.none}), "
+            f"{stats.errors} error(s); {_skipped(stats)}")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", required=True, type=Path, help="Dataset dir (must contain lwir/ and/or visible/)")
-    parser.add_argument("--workers", type=int, default=6, help="Parallel detection workers")
-    parser.add_argument("--limit", type=int, default=0, help="Only process the first N bases (0 = all)")
-    parser.add_argument("--overwrite", action="store_true", help="Re-detect bases that already have a corner file")
-    args = parser.parse_args()
+def _print_stats(ref: DatasetRef, stats: ChessboardBatchStats, dry_run: bool) -> None:
+    if dry_run:
+        locked_out = f"  [{cli.locked_out_tag(stats.locked_out)}: skipped]" if stats.locked_out else ""
+        print(f"{ref.path}: {stats.targets} of {stats.total} image(s) to detect; "
+              f"{_skipped(stats)}{locked_out}")
+    elif stats.locked_out:
+        print(f"{ref.path}: {cli.locked_out_tag(stats.locked_out)}, skipped")
+    else:
+        print(f"{ref.path}: {_summary(stats)}")
 
-    dataset: Path = args.dataset
-    if not dataset.is_dir():
-        print(f"ERROR: dataset not found: {dataset}", file=sys.stderr)
-        return 2
 
-    pattern = get_config().chessboard_size
-    calib_dir = dataset / "calibration"
-    existing = {p.stem for p in calib_dir.glob("*.yaml")} if calib_dir.is_dir() else set()
+def _total(runs: List[ChessboardBatchStats]) -> ChessboardBatchStats:
+    total = ChessboardBatchStats()
+    for stats in runs:
+        for name in _COUNTERS:
+            setattr(total, name, getattr(total, name) + getattr(stats, name))
+    return total
 
-    bases = _list_bases(dataset)
-    if not args.overwrite:
-        bases = [b for b in bases if b not in existing]
-    if args.limit:
-        bases = bases[: args.limit]
 
-    print(f"Dataset:  {dataset}")
-    print(f"Pattern:  {pattern}  |  workers: {args.workers}  |  already-detected (kept): {len(existing)}")
-    print(f"To process: {len(bases)} bases")
-    if not bases:
-        print("Nothing to do.")
-        return 0
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = cli.build_parser(__doc__, workers=WorkerLimits.calculate().calibration_detect, limit=True)
+    args = parser.parse_args(argv)
+    cli.configure(args)
+    targets = cli.resolve_targets(args)
+    pattern_size = get_config().chessboard_size
+    cancel = cli.cancel_event()
 
-    def detect(base: str):
-        lw = _channel_path(dataset, "lwir", base)
-        vs = _channel_path(dataset, "visible", base)
-        # Per-channel exceptions are logged (with traceback) inside analyze_pair_from_paths.
-        results, corners, errors = analyze_pair_from_paths(base, lw, vs, pattern)
-        return base, results, corners, errors
+    runs: List[ChessboardBatchStats] = []
+    locked_out: Dict[Path, LockSkip] = {}
+    with NestedProgress(len(targets), "Chessboards", slots=1, use_tqdm=not args.quiet,
+                        cancel_check=cancel.is_set) as progress:
+        for ref in targets:
+            if cancel.is_set():
+                break
+            with progress.child(len(ref.loader.image_bases), ref.key or ref.path.name) as reporter:
+                stats = run_chessboard_detection(
+                    ref, pattern_size=pattern_size, workers=args.workers, reporter=reporter,
+                    cancel=cancel, limit=args.limit, dry_run=args.dry_run,
+                )
+            progress.advance()
+            runs.append(stats)
+            if stats.locked_out:
+                locked_out[ref.path] = stats.locked_out
+            _print_stats(ref, stats, args.dry_run)
 
-    stats = {"both": 0, "lwir_only": 0, "visible_only": 0, "none": 0, "saved": 0, "errors": 0}
-    start = time.perf_counter()
-    bar = tqdm(total=len(bases), unit="img", ncols=100) if tqdm else None
-
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = [pool.submit(detect, b) for b in bases]
-        for fut in as_completed(futures):
-            base, results, corners, errors = fut.result()
-            if errors:
-                stats["errors"] += 1
-            lw_ok = results.get("lwir") is True
-            vs_ok = results.get("visible") is True
-            if lw_ok and vs_ok:
-                stats["both"] += 1
-            elif lw_ok:
-                stats["lwir_only"] += 1
-            elif vs_ok:
-                stats["visible_only"] += 1
-            else:
-                stats["none"] += 1
-            if lw_ok or vs_ok:
-                # Same save the GUI does (corners + per-channel meta + image_size).
-                save_corners(dataset, base, corners, image_sizes=corners.get("image_size"))
-                stats["saved"] += 1
-            if bar:
-                bar.update(1)
-                bar.set_postfix(both=stats["both"], saved=stats["saved"], none=stats["none"])
-    if bar:
-        bar.close()
-
-    elapsed = time.perf_counter() - start
-    print(
-        f"\nDone in {elapsed:.1f}s — saved {stats['saved']} corner files "
-        f"(both={stats['both']}, lwir_only={stats['lwir_only']}, visible_only={stats['visible_only']}, "
-        f"none={stats['none']})"
-    )
-    if stats["errors"]:
-        print(f"WARNING: {stats['errors']} bases had detection errors (traceback in the log above).")
-    print(f"Corner files written to: {calib_dir}")
-    print("Open the dataset in the GUI — bases with corner files are auto-marked as calibration candidates.")
-    return 0
+    total = _total([stats for stats in runs if not stats.locked_out])
+    if args.dry_run:
+        print(f"Dry run: {total.targets} image(s) would be detected with pattern {pattern_size}; "
+              f"nothing written")
+        cli.print_locked_out(locked_out)
+        return cli.EXIT_OK
+    cancelled = cancel.is_set()
+    interrupted = " (interrupted)" if cancelled else ""
+    print(f"Chessboards{interrupted} in {len(runs) - len(locked_out)} dataset(s): {_summary(total)}")
+    if total.saved:
+        print("Open the datasets (or their collection) in the viewer: their detected images then "
+              "become automatic calibration candidates.")
+    cli.print_locked_out(locked_out)
+    return cli.exit_code(cancelled, total.errors, len(locked_out))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(cli.run(main))

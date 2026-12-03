@@ -3,13 +3,18 @@
 Provides a dialog to edit annotation attributes including:
 - Class selection (with autocomplete)
 - Bounding box corners (P1=top-left, P2=bottom-right) with live preview
-- Universal attributes (source, confidence, occlusion, truncation)
+- Source and detection score of the annotation (read-only)
+- Universal attributes (one field per ``universal_attrs`` entry of the schema)
 - Class-specific attributes (dynamically generated based on selected class)
-- Advanced attributes fallback (YAML text for unsupported attribute types)
+- Advanced attributes (YAML text for keys the schema does not define)
+
+The dialog returns the complete attribute dict, which replaces the annotation's
+(LabelService.edit): an enum left unset removes its key, and a class change
+drops the attributes the new class does not define.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -21,6 +26,7 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -36,25 +42,29 @@ if TYPE_CHECKING:
     from backend.services.labels.label_types import (
         Annotation,
         AttributeDefinition,
-        ClassDefinition,
         LabelConfig,
     )
 
 import yaml
 
+from backend.services.labels.bbox_transform import bbox_to_xyxy, bbox_touches_edge
 from frontend.widgets import style
+
+# Universal attribute that gets the "bbox at image edge" hint
+_TRUNCATION_ATTR = "truncation"
 
 
 class LabelEditDialog(QDialog):
     """Dialog for editing annotation class and attributes."""
 
-    # Threshold for auto-detecting truncation at image edges
-    EDGE_THRESHOLD = 0.02  # 2% of image dimension
-
     # Placeholder text for enum combos when no value has been set.
-    # Annotations whose attribute is still at this value are considered
-    # "not reviewed" and the attribute is omitted from the saved dict.
+    # An attribute left at this value is omitted from get_attributes(),
+    # so saving removes the key from the annotation.
     _UNSET_PLACEHOLDER = "\u2014"  # em-dash  —
+
+    # Backgrounds of highlighted attribute fields
+    _SUGGESTED_BG = "#b8d4ff"  # filled by a machine, waiting for confirmation
+    _CONFLICT_BG = "#ffd29e"   # an adjacent frame says otherwise
 
     # Signal emitted when bbox changes (for live preview)
     # Emits: (x1, y1, x2, y2) as normalized corner coordinates
@@ -69,6 +79,7 @@ class LabelEditDialog(QDialog):
         is_new: bool = False,
         image_size: Optional[tuple] = None,
         on_bbox_changed: Optional[Callable[[float, float, float, float], None]] = None,
+        edge_check: Callable[[tuple], bool] = bbox_touches_edge,
     ):
         """Initialize the label edit dialog.
 
@@ -80,6 +91,9 @@ class LabelEditDialog(QDialog):
             is_new: True if creating new annotation, False if editing
             image_size: Original image size (width, height) for pixel display
             on_bbox_changed: Callback for live bbox preview (receives x1, y1, x2, y2 normalized)
+            edge_check: True when a box (as the dialog shows it) touches the image edge,
+                for the truncation hint. The viewer passes DisplayMapping.touches_edge,
+                so in an aligned view the image edge counts, not the edge of the view.
         """
         super().__init__(parent)
         self.config = config
@@ -88,6 +102,7 @@ class LabelEditDialog(QDialog):
         self.is_new = is_new
         self.image_size = image_size or (1920, 1080)  # Default assumption
         self._on_bbox_changed = on_bbox_changed
+        self._edge_check = edge_check
 
         self._class_widgets: Dict[str, QWidget] = {}
         self._universal_widgets: Dict[str, QWidget] = {}
@@ -96,6 +111,9 @@ class LabelEditDialog(QDialog):
         self._class_attrs_layout: Optional[QFormLayout] = None
         self._class_attrs_group: Optional[QGroupBox] = None
         self._advanced_group: Optional[QGroupBox] = None
+        # Universal truncation checkbox and its edge hint (when the schema defines it)
+        self._truncation_check: Optional[QCheckBox] = None
+        self._truncation_hint: Optional[QLabel] = None
 
         # Bbox corner spinboxes (P1=top-left, P2=bottom-right)
         self._p1_x_spin: Optional[QSpinBox] = None
@@ -106,15 +124,21 @@ class LabelEditDialog(QDialog):
         self._ok_button: Optional[QWidget] = None
         self._delete_requested: bool = False
 
-        # Track which attribute keys were suggested by propagation
-        _attrs = (annotation.attributes or {}) if annotation else {}
-        self._propagated_keys: set = set(_attrs.get("_propagated_attrs") or [])
+        # Attribute keys a machine filled (detector or propagation) and keys an adjacent
+        # frame contradicts (not reviewed yet): highlighted while the annotation's own
+        # class is shown, and confirmed by saving the dialog
+        self._suggested_keys: set = set(annotation.suggested_attrs) if annotation else set()
+        self._conflicts: Dict[str, Dict[str, Any]] = annotation.open_conflicts() if annotation else {}
+        self._shown_flagged_keys: set = set()  # the keys rendered highlighted now
 
         # Block signals during setup
         self._setup_in_progress = True
         self._setup_ui()
         self._populate_from_annotation()
         self._setup_in_progress = False
+        # The corners as first shown: the spin boxes hold whole pixels, so the box is
+        # only rebuilt from them once a corner changes (bbox_changed)
+        self._initial_corners = self._corners()
 
         # Trigger initial class change to populate attrs
         self._on_class_changed(self._class_combo.currentText())
@@ -159,10 +183,7 @@ class LabelEditDialog(QDialog):
 
         # Populate with classes from config
         if self.config:
-            choices = []
-            for cls_id, cls_def in sorted(self.config.classes.items(), key=lambda x: int(x[0])):
-                choices.append(f"{cls_id}: {cls_def.name}")
-            self._class_combo.addItems(choices)
+            self._class_combo.addItems(self.config.class_choices())
 
             # Setup autocomplete
             completer = self._class_combo.completer()
@@ -182,72 +203,23 @@ class LabelEditDialog(QDialog):
         bbox_layout.setSpacing(4)
 
         # Convert center format to corners
-        x_center, y_center, width, height = self.bbox
         img_w, img_h = self.image_size
-        x1 = int((x_center - width / 2) * img_w)
-        y1 = int((y_center - height / 2) * img_h)
-        x2 = int((x_center + width / 2) * img_w)
-        y2 = int((y_center + height / 2) * img_h)
+        left, top, right, bottom = bbox_to_xyxy(self.bbox)
+        x1 = int(left * img_w)
+        y1 = int(top * img_h)
+        x2 = int(right * img_w)
+        y2 = int(bottom * img_h)
 
-        # P1 (Top-Left Corner)
-        p1_layout = QHBoxLayout()
-        p1_layout.setSpacing(4)
-        p1_label = QLabel("P1 (top-left):")
-        p1_label.setFixedWidth(85)
-        p1_layout.addWidget(p1_label)
-
-        p1_x_label = QLabel("x:")
-        p1_x_label.setFixedWidth(12)
-        p1_layout.addWidget(p1_x_label)
-        self._p1_x_spin = QSpinBox()
-        self._p1_x_spin.setRange(0, img_w - 1)
-        self._p1_x_spin.setValue(max(0, x1))
-        self._p1_x_spin.setFixedWidth(70)
-        self._p1_x_spin.valueChanged.connect(self._on_bbox_spin_changed)
-        p1_layout.addWidget(self._p1_x_spin)
-
-        p1_y_label = QLabel("y:")
-        p1_y_label.setFixedWidth(12)
-        p1_layout.addWidget(p1_y_label)
-        self._p1_y_spin = QSpinBox()
-        self._p1_y_spin.setRange(0, img_h - 1)
-        self._p1_y_spin.setValue(max(0, y1))
-        self._p1_y_spin.setFixedWidth(70)
-        self._p1_y_spin.valueChanged.connect(self._on_bbox_spin_changed)
-        p1_layout.addWidget(self._p1_y_spin)
-        p1_layout.addStretch()
-
-        bbox_layout.addLayout(p1_layout)
-
-        # P2 (Bottom-Right Corner)
-        p2_layout = QHBoxLayout()
-        p2_layout.setSpacing(4)
-        p2_label = QLabel("P2 (bottom-right):")
-        p2_label.setFixedWidth(85)
-        p2_layout.addWidget(p2_label)
-
-        p2_x_label = QLabel("x:")
-        p2_x_label.setFixedWidth(12)
-        p2_layout.addWidget(p2_x_label)
-        self._p2_x_spin = QSpinBox()
-        self._p2_x_spin.setRange(1, img_w)
-        self._p2_x_spin.setValue(min(img_w, x2))
-        self._p2_x_spin.setFixedWidth(70)
-        self._p2_x_spin.valueChanged.connect(self._on_bbox_spin_changed)
-        p2_layout.addWidget(self._p2_x_spin)
-
-        p2_y_label = QLabel("y:")
-        p2_y_label.setFixedWidth(12)
-        p2_layout.addWidget(p2_y_label)
-        self._p2_y_spin = QSpinBox()
-        self._p2_y_spin.setRange(1, img_h)
-        self._p2_y_spin.setValue(min(img_h, y2))
-        self._p2_y_spin.setFixedWidth(70)
-        self._p2_y_spin.valueChanged.connect(self._on_bbox_spin_changed)
-        p2_layout.addWidget(self._p2_y_spin)
-        p2_layout.addStretch()
-
-        bbox_layout.addLayout(p2_layout)
+        # One grid row per corner, so the columns line up and every label fits its text
+        corners = QGridLayout()
+        corners.setHorizontalSpacing(4)
+        corners.setVerticalSpacing(4)
+        self._p1_x_spin, self._p1_y_spin = self._add_corner_row(
+            corners, 0, "P1 (top-left):", (0, img_w - 1), (0, img_h - 1), (max(0, x1), max(0, y1)))
+        self._p2_x_spin, self._p2_y_spin = self._add_corner_row(
+            corners, 1, "P2 (bottom-right):", (1, img_w), (1, img_h), (min(img_w, x2), min(img_h, y2)))
+        corners.setColumnStretch(5, 1)
+        bbox_layout.addLayout(corners)
 
         # Size info label
         self._size_label = QLabel()
@@ -277,26 +249,23 @@ class LabelEditDialog(QDialog):
         info_layout.addWidget(self._confidence_label)
         info_layout.addStretch()
         universal_layout.addRow(info_layout)
-        self._universal_widgets["source"] = self._source_label
-        self._universal_widgets["confidence"] = self._confidence_label
 
-        # Occlusion + Truncation on same row
-        occlusion_trunc_layout = QHBoxLayout()
-        occlusion_trunc_layout.addWidget(QLabel("Occlusion:"))
-        self._occlusion_combo = QComboBox()
-        self._occlusion_combo.addItems(["none", "partial", "heavy"])
-        self._occlusion_combo.setFixedWidth(80)
-        occlusion_trunc_layout.addWidget(self._occlusion_combo)
-        occlusion_trunc_layout.addSpacing(10)
-        self._truncation_check = QCheckBox("Truncated")
-        occlusion_trunc_layout.addWidget(self._truncation_check)
-        self._truncation_auto_label = QLabel("")
-        self._truncation_auto_label.setStyleSheet(f"color: {style.TEXT_CAPTION}; font-size: 10px;")
-        occlusion_trunc_layout.addWidget(self._truncation_auto_label)
-        occlusion_trunc_layout.addStretch()
-        universal_layout.addRow(occlusion_trunc_layout)
-        self._universal_widgets["occlusion"] = self._occlusion_combo
-        self._universal_widgets["truncation"] = self._truncation_check
+        # One field per universal attribute of the schema (every class has them)
+        universal_attrs = self.config.universal_attrs if self.config else {}
+        for attr_name, attr_def in universal_attrs.items():
+            widget = self._create_attr_widget(attr_def)
+            self._universal_widgets[attr_name] = widget
+            if attr_name == _TRUNCATION_ATTR and isinstance(widget, QCheckBox):
+                self._truncation_check = widget
+                self._truncation_hint = QLabel("")
+                self._truncation_hint.setStyleSheet(f"color: {style.TEXT_CAPTION}; font-size: 10px;")
+                truncation_layout = QHBoxLayout()
+                truncation_layout.addWidget(widget)
+                truncation_layout.addWidget(self._truncation_hint)
+                truncation_layout.addStretch()
+                universal_layout.addRow(self._attr_label_text(attr_name), truncation_layout)
+            else:
+                universal_layout.addRow(self._attr_label_text(attr_name), widget)
 
         # Check if bbox touches edges and auto-set truncation
         self._check_auto_truncation()
@@ -361,6 +330,29 @@ class LabelEditDialog(QDialog):
         # Initial validation
         self._validate_class_selection(self._class_combo.currentText())
 
+    def _add_corner_row(
+        self,
+        grid: QGridLayout,
+        row: int,
+        title: str,
+        x_range: Tuple[int, int],
+        y_range: Tuple[int, int],
+        value: Tuple[int, int],
+    ) -> Tuple[QSpinBox, QSpinBox]:
+        """Add one corner (title, then the x and y spin boxes) as row `row` of `grid`."""
+        grid.addWidget(QLabel(title), row, 0)
+        spins = []
+        for column, (axis, (low, high), start) in enumerate(zip("xy", (x_range, y_range), value)):
+            grid.addWidget(QLabel(f"{axis}:"), row, 1 + 2 * column)
+            spin = QSpinBox()
+            spin.setRange(low, high)
+            spin.setValue(start)
+            spin.setMinimumWidth(70)
+            spin.valueChanged.connect(self._on_bbox_spin_changed)
+            grid.addWidget(spin, row, 2 + 2 * column)
+            spins.append(spin)
+        return spins[0], spins[1]
+
     def _update_size_label(self) -> None:
         """Update the size info label with current dimensions."""
         if not self._p1_x_spin or not self._p2_x_spin:
@@ -423,29 +415,18 @@ class LabelEditDialog(QDialog):
 
     def _check_auto_truncation(self) -> None:
         """Check if bbox touches image edges and suggest truncation."""
-        if not self.bbox:
+        if not self.bbox or self._truncation_check is None:
             return
 
-        x_center, y_center, width, height = self.bbox
-        left = x_center - width / 2
-        right = x_center + width / 2
-        top = y_center - height / 2
-        bottom = y_center + height / 2
-
-        at_edge = (
-            left <= self.EDGE_THRESHOLD
-            or right >= (1.0 - self.EDGE_THRESHOLD)
-            or top <= self.EDGE_THRESHOLD
-            or bottom >= (1.0 - self.EDGE_THRESHOLD)
-        )
+        at_edge = self._edge_check(self.bbox)
 
         if at_edge and self.is_new:
             self._truncation_check.setChecked(True)
-            self._truncation_auto_label.setText("(auto: bbox at image edge)")
+            self._truncation_hint.setText("(auto: bbox at image edge)")
         elif at_edge:
-            self._truncation_auto_label.setText("(bbox at image edge)")
+            self._truncation_hint.setText("(bbox at image edge)")
         else:
-            self._truncation_auto_label.setText("")
+            self._truncation_hint.setText("")
 
     def _populate_from_annotation(self) -> None:
         """Populate dialog fields from existing annotation."""
@@ -465,27 +446,26 @@ class LabelEditDialog(QDialog):
         source = self.annotation.source.value if hasattr(self.annotation.source, 'value') else str(self.annotation.source)
         self._source_label.setText(source)
 
-        # Set confidence (read-only)
-        self._confidence_label.setText(f"{self.annotation.confidence:.2f}")
+        # Set detection score (read-only); a box drawn by hand has none
+        suggestion = self.annotation.provenance.suggestion
+        self._confidence_label.setText(f"{suggestion.score:.2f}" if suggestion else "—")
 
-        # Set attributes from annotation
+        # Universal attributes; the class ones are set by _on_class_changed
         attrs = self.annotation.attributes or {}
+        self._set_widget_values(self._universal_widgets, attrs)
+        if self._truncation_check is not None and attrs.get(_TRUNCATION_ATTR):
+            self._truncation_hint.setText("")  # Clear auto label if manually set
 
-        # Occlusion
-        occlusion = attrs.get("occlusion", "none")
-        idx = self._occlusion_combo.findText(str(occlusion))
-        if idx >= 0:
-            self._occlusion_combo.setCurrentIndex(idx)
+        self._populate_advanced_attrs(attrs)
 
-        # Truncation
-        truncation = attrs.get("truncation", False)
-        if truncation:
-            self._truncation_check.setChecked(True)
-            self._truncation_auto_label.setText("")  # Clear auto label if manually set
+    @staticmethod
+    def _attr_label_text(attr_name: str) -> str:
+        """Form label of an attribute field: ``age_group`` -> ``Age Group:``."""
+        return attr_name.replace('_', ' ').title() + ":"
 
-    def _populate_class_attrs(self, attrs: Dict[str, Any]) -> None:
-        """Populate class-specific attribute widgets."""
-        for attr_name, widget in self._class_attr_widgets.items():
+    def _set_widget_values(self, widgets: Dict[str, QWidget], attrs: Dict[str, Any]) -> None:
+        """Show the values of *attrs* in the attribute widgets (missing keys stay unset)."""
+        for attr_name, widget in widgets.items():
             value = attrs.get(attr_name)
 
             if isinstance(widget, QComboBox):
@@ -497,55 +477,60 @@ class LabelEditDialog(QDialog):
                 if idx >= 0:
                     widget.setCurrentIndex(idx)
             elif isinstance(widget, QCheckBox):
-                if value is not None:
+                if value is None:
+                    widget.setCheckState(Qt.CheckState.PartiallyChecked)  # unset
+                else:
                     widget.setChecked(bool(value))
             elif isinstance(widget, QDoubleSpinBox):
                 if value is not None:
                     widget.setValue(float(value))
 
+    def _schema_keys(self) -> set:
+        """Attribute keys the schema defines: the universal ones and those of every class."""
+        if not self.config:
+            return set()
+        keys = set(self.config.universal_attrs)
+        for cls_def in self.config.classes.values():
+            keys.update(cls_def.attributes)
+        return keys
+
     def _populate_advanced_attrs(self, attrs: Dict[str, Any]) -> None:
-        """Put non-standard attributes in advanced YAML section."""
-        if not self._advanced_text:
-            return
+        """Put the attributes the schema does not define in the advanced YAML section.
 
-        # Collect attrs not handled by standard widgets (skip internal propagation marker)
-        handled = {"occlusion", "truncation", "source", "confidence", "_propagated_attrs"}
-        handled.update(self._class_attr_widgets.keys())
-
-        extra = {k: v for k, v in attrs.items() if k not in handled}
-
+        Schema attributes have their own fields (or are dropped when the selected
+        class does not define them), so they never appear here.
+        """
+        extra = {k: v for k, v in attrs.items() if k not in self._schema_keys()}
         if extra:
-            self._advanced_text.setPlainText(yaml.dump(extra, default_flow_style=False))
+            self._advanced_text.setPlainText(yaml.safe_dump(extra, default_flow_style=False, sort_keys=False))
             # Expand the advanced section if there's content
-            if self._advanced_group:
-                self._advanced_group.setChecked(True)
+            self._advanced_group.setChecked(True)
 
-    def _pre_populate_advanced_with_schema(self, cls_def: "ClassDefinition") -> None:
-        """Pre-populate advanced section with schema attribute names as template."""
-        if not self._advanced_text or not cls_def:
-            return
+    def _parse_advanced_attrs(self) -> Dict[str, Any]:
+        """Attributes typed in the advanced YAML section (comments only or empty: none).
 
-        # Only pre-populate if no existing content and no class widgets created
-        current_text = self._advanced_text.toPlainText().strip()
-        if current_text or self._class_attr_widgets:
-            return
-
-        # Build template from class attributes
-        template_lines = ["# Class-specific attributes (uncomment and fill):"]
-        for attr_name, attr_def in cls_def.attributes.items():
-            if attr_def.options:
-                options_str = ", ".join(attr_def.options)
-                template_lines.append(f"# {attr_name}: {attr_def.options[0]}  # options: {options_str}")
-            elif attr_def.attr_type.value == "bool":
-                template_lines.append(f"# {attr_name}: false")
-            elif attr_def.attr_type.value == "float":
-                range_str = f"range: {attr_def.range}" if attr_def.range else ""
-                template_lines.append(f"# {attr_name}: 0.0  # {range_str}")
-            else:
-                template_lines.append(f"# {attr_name}: ")
-
-        if len(template_lines) > 1:
-            self._advanced_text.setPlainText("\n".join(template_lines))
+        Raises:
+            ValueError: the text is not a YAML mapping, or it sets a schema attribute
+                (those are set with their fields; another class's cannot be added).
+        """
+        text = self._advanced_text.toPlainText().strip()
+        if not text:
+            return {}
+        try:
+            extra = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"The Advanced (YAML) text is not valid YAML:\n{exc}") from exc
+        if extra is None:
+            return {}
+        if not isinstance(extra, dict):
+            raise ValueError("The Advanced (YAML) text must be 'key: value' lines.")
+        schema_keys = sorted(str(k) for k in set(extra) & self._schema_keys())
+        if schema_keys:
+            raise ValueError(
+                f"Advanced (YAML) cannot set schema attributes ({', '.join(schema_keys)}). "
+                "Set them with their fields; attributes of another class cannot be added."
+            )
+        return extra
 
     def _on_class_changed(self, text: str) -> None:
         """Handle class selection change - update class-specific attributes."""
@@ -569,58 +554,72 @@ class LabelEditDialog(QDialog):
 
         if not cls_def.attributes:
             self._class_attrs_group.setVisible(False)
-            # Pre-populate advanced section with schema template
-            self._pre_populate_advanced_with_schema(cls_def)
             return
 
         # Build widgets for class-specific attributes
         self._class_attrs_group.setVisible(True)
         self._class_attrs_group.setTitle(f"Attributes: {cls_def.name}")
 
+        # The marks belong to the annotation's class: another class shows none
+        own_class = self.annotation is not None and cls_id == str(self.annotation.class_id)
         for attr_name, attr_def in cls_def.attributes.items():
             widget = self._create_attr_widget(attr_def)
-            if widget:
-                label_text = attr_name.replace('_', ' ').title() + ":"
-                if attr_name in self._propagated_keys:
-                    lbl = QLabel(label_text)
-                    lbl.setStyleSheet("font-weight: bold; font-style: italic;")
-                    lbl.setToolTip("Suggested from an adjacent frame. Verify and correct it if needed.")
-                    self._class_attrs_layout.addRow(lbl, widget)
-                    widget.setStyleSheet("background-color: #b8d4ff;")
-                    widget.setToolTip("Suggested from the adjacent frame. Verify and correct it if needed.")
-                else:
-                    self._class_attrs_layout.addRow(label_text, widget)
-                self._class_attr_widgets[attr_name] = widget
+            label_text = self._attr_label_text(attr_name)
+            conflict = self._conflicts.get(attr_name) if own_class else None
+            if conflict is not None:
+                tip = (
+                    f"Adjacent frame {conflict.get('from')} says {conflict.get('value')!r}. "
+                    "Your value was kept: check which one is right. Saving marks this "
+                    "contradiction as checked, and it is not flagged again."
+                )
+                self._add_flagged_row(attr_name, f"\u26a0 {label_text}", widget, self._CONFLICT_BG, tip)
+            elif own_class and attr_name in self._suggested_keys:
+                tip = "Suggested automatically (detector or adjacent frame). Verify and correct it if needed."
+                self._add_flagged_row(attr_name, label_text, widget, self._SUGGESTED_BG, tip)
+            else:
+                self._class_attrs_layout.addRow(label_text, widget)
+            self._class_attr_widgets[attr_name] = widget
 
         # Populate from existing annotation if editing
         if self.annotation and self.annotation.attributes:
-            self._populate_class_attrs(self.annotation.attributes)
-            self._populate_advanced_attrs(self.annotation.attributes)
+            self._set_widget_values(self._class_attr_widgets, self.annotation.attributes)
 
-        # Connect change signals for propagated fields — after population to avoid spurious clears
-        self._connect_propagation_signals()
+        # Connect change signals for suggested fields — after population to avoid spurious clears
+        self._connect_suggestion_signals()
 
-    def _connect_propagation_signals(self) -> None:
-        """Connect widget change signals to clear the propagated mark on user edit."""
+    def _add_flagged_row(
+        self, key: str, label_text: str, widget: QWidget, background: str, tip: str,
+    ) -> None:
+        """Add a class attribute row highlighted as suggested or contradicted."""
+        self._shown_flagged_keys.add(key)
+        lbl = QLabel(label_text)
+        lbl.setStyleSheet("font-weight: bold; font-style: italic;")
+        lbl.setToolTip(tip)
+        self._class_attrs_layout.addRow(lbl, widget)
+        widget.setStyleSheet(f"background-color: {background};")
+        widget.setToolTip(tip)
+
+    def _connect_suggestion_signals(self) -> None:
+        """Connect widget change signals to clear the suggested mark on user edit."""
         for attr_name, widget in self._class_attr_widgets.items():
-            if attr_name not in self._propagated_keys:
+            if attr_name not in self._suggested_keys or attr_name in self._conflicts:
                 continue
             if isinstance(widget, QComboBox):
                 widget.currentIndexChanged.connect(
-                    lambda _, k=attr_name: self._clear_propagated(k)
+                    lambda _, k=attr_name: self._clear_suggested(k)
                 )
             elif isinstance(widget, QCheckBox):
                 widget.stateChanged.connect(
-                    lambda _, k=attr_name: self._clear_propagated(k)
+                    lambda _, k=attr_name: self._clear_suggested(k)
                 )
             elif isinstance(widget, QDoubleSpinBox):
                 widget.valueChanged.connect(
-                    lambda _, k=attr_name: self._clear_propagated(k)
+                    lambda _, k=attr_name: self._clear_suggested(k)
                 )
 
-    def _clear_propagated(self, key: str) -> None:
-        """Mark an attribute as manually edited, removing its propagated status."""
-        self._propagated_keys.discard(key)
+    def _clear_suggested(self, key: str) -> None:
+        """Mark an attribute as manually edited, removing its suggested status."""
+        self._suggested_keys.discard(key)
         widget = self._class_attr_widgets.get(key)
         if widget:
             widget.setStyleSheet("")
@@ -631,6 +630,7 @@ class LabelEditDialog(QDialog):
         for widget in self._class_attr_widgets.values():
             widget.deleteLater()
         self._class_attr_widgets.clear()
+        self._shown_flagged_keys.clear()
 
         # Clear the layout
         if self._class_attrs_layout:
@@ -639,23 +639,32 @@ class LabelEditDialog(QDialog):
                 if item.widget():
                     item.widget().deleteLater()
 
-    def _create_attr_widget(self, attr_def: "AttributeDefinition") -> Optional[QWidget]:
-        """Create appropriate widget for an attribute definition."""
+    def _create_attr_widget(self, attr_def: "AttributeDefinition") -> QWidget:
+        """Create appropriate widget for an attribute definition.
+
+        An enum (at its placeholder) and a bool (partly checked) start unset and
+        are not saved until a person sets them; a float field always yields a value.
+        """
         from backend.services.labels.label_types import AttributeType
 
-        if attr_def.attr_type == AttributeType.ENUM and attr_def.options:
+        if attr_def.attr_type == AttributeType.ENUM:
             combo = QComboBox()
-            # First item is a placeholder meaning "not reviewed yet".
+            # First item is a placeholder meaning "not set".
             # It will be skipped by get_attributes() when saving.
             combo.addItem(self._UNSET_PLACEHOLDER)
-            combo.addItems(attr_def.options)
+            combo.addItems(attr_def.options or [])
             combo.setCurrentIndex(0)  # Start at placeholder
             # Grey-out the placeholder item so it looks distinct
             combo.setItemData(0, combo.palette().placeholderText(), Qt.ItemDataRole.ForegroundRole)
             return combo
 
         elif attr_def.attr_type == AttributeType.BOOL:
+            # Three states, so a box nobody ticked is not saved as False (propagation
+            # would take that False for a value a person confirmed)
             check = QCheckBox()
+            check.setTristate(True)
+            check.setCheckState(Qt.CheckState.PartiallyChecked)
+            check.setToolTip("Partly checked: not set")
             return check
 
         elif attr_def.attr_type == AttributeType.FLOAT:
@@ -668,7 +677,18 @@ class LabelEditDialog(QDialog):
             spin.setSingleStep(0.1)
             return spin
 
-        return None
+        raise ValueError(f"Unsupported attribute type: {attr_def.attr_type}")
+
+    def _widget_value(self, widget: QWidget) -> Any:
+        """Value an attribute field holds (None for an enum at the placeholder or a
+        partly checked bool)."""
+        if isinstance(widget, QComboBox):
+            value = widget.currentText()
+            return value if value and value != self._UNSET_PLACEHOLDER else None
+        if isinstance(widget, QCheckBox):
+            state = widget.checkState()
+            return None if state == Qt.CheckState.PartiallyChecked else state == Qt.CheckState.Checked
+        return widget.value()
 
     def _validate_class_selection(self, text: str = "") -> None:
         """Enable OK button only if the current class text resolves to a valid config class."""
@@ -682,46 +702,29 @@ class LabelEditDialog(QDialog):
             self._ok_button.setToolTip("")
 
     def _resolve_class_id(self, text: str) -> Optional[str]:
-        """Resolve user input to a valid class ID using config.
-
-        Handles formats: '0: person', '0', 'person'.
-        Returns None if no config is loaded or class not found.
-        """
-        text = text.strip()
-        if not text:
-            return None
+        """Class ID the input names (LabelConfig.resolve_class); without a config, the text as-is."""
         if not self.config:
-            # No config loaded — accept anything as-is
-            return text
-        # Handle "id: name" format
-        if ":" in text:
-            leading = text.split(":", 1)[0].strip()
-            if leading and leading in self.config.classes:
-                return leading
-        # Direct ID match
-        if text in self.config.classes:
-            return text
-        # Name match (case-insensitive)
-        text_lower = text.lower()
-        for cls_id, cls_def in self.config.classes.items():
-            if cls_def.name.lower() == text_lower:
-                return cls_id
-            for alias in cls_def.aliases:
-                if alias.lower() == text_lower:
-                    return cls_id
-        return None
+            return text.strip() or None
+        return self.config.resolve_class(text)
 
     def accept(self) -> None:
-        """Validate class selection before accepting the dialog."""
+        """Validate class selection and the advanced YAML before accepting the dialog."""
+        from PyQt6.QtWidgets import QMessageBox
         resolved = self._resolve_class_id(self._class_combo.currentText())
         if resolved is None:
-            from PyQt6.QtWidgets import QMessageBox
             QMessageBox.warning(
                 self, "Invalid class",
                 "The selected class is not in the label configuration.\n\n"
                 "Please select a class from the dropdown or type a valid name."
             )
             self._class_combo.setFocus()
+            return
+        try:
+            self._parse_advanced_attrs()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Advanced attributes", str(exc))
+            self._advanced_group.setChecked(True)
+            self._advanced_text.setFocus()
             return
         super().accept()
 
@@ -743,6 +746,15 @@ class LabelEditDialog(QDialog):
         """Get the selected class ID (validated against config)."""
         return self._resolve_class_id(self._class_combo.currentText())
 
+    def _corners(self) -> Tuple[int, int, int, int]:
+        """The corner spin box values (x1, y1, x2, y2) in pixels."""
+        return (self._p1_x_spin.value(), self._p1_y_spin.value(),
+                self._p2_x_spin.value(), self._p2_y_spin.value())
+
+    def bbox_changed(self) -> bool:
+        """Whether a corner differs from the one first shown."""
+        return self._corners() != self._initial_corners
+
     def get_bbox(self) -> tuple:
         """Get the current bounding box (normalized center format)."""
         # Ensure bbox is updated from spinboxes
@@ -759,42 +771,32 @@ class LabelEditDialog(QDialog):
         return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
 
     def get_attributes(self) -> Dict[str, Any]:
-        """Get all attribute values from the dialog."""
+        """The complete attribute dict; it replaces the annotation's (LabelService.edit).
+
+        Holds the universal and selected-class fields (an enum left at the
+        placeholder or a partly checked bool is omitted, so saving removes that
+        key) plus the advanced
+        YAML keys. Attributes the selected class does not define are not
+        included, so a class change drops them.
+
+        Raises:
+            ValueError: invalid advanced YAML (accept() refuses it first).
+        """
         attrs: Dict[str, Any] = {}
-
-        # Universal editable attributes
-        attrs["occlusion"] = self._occlusion_combo.currentText()
-        attrs["truncation"] = self._truncation_check.isChecked()
-
-        # Class-specific attributes (skip unset placeholders)
-        for attr_name, widget in self._class_attr_widgets.items():
-            if isinstance(widget, QComboBox):
-                value = widget.currentText()
-                if value and value != self._UNSET_PLACEHOLDER:
-                    attrs[attr_name] = value
-            elif isinstance(widget, QCheckBox):
-                attrs[attr_name] = widget.isChecked()
-            elif isinstance(widget, QDoubleSpinBox):
-                attrs[attr_name] = widget.value()
-
-        # Advanced YAML attributes
-        if self._advanced_text:
-            yaml_text = self._advanced_text.toPlainText().strip()
-            if yaml_text:
-                try:
-                    extra = yaml.safe_load(yaml_text)
-                    if isinstance(extra, dict):
-                        # Only include non-commented values (never let YAML override marker)
-                        extra.pop("_propagated_attrs", None)
-                        attrs.update(extra)
-                except yaml.YAMLError:
-                    pass  # Ignore invalid YAML
-
-        # Persist propagation marker so the editor can highlight fields on re-open
-        if self._propagated_keys:
-            attrs["_propagated_attrs"] = sorted(self._propagated_keys)
-
+        for attr_name, widget in {**self._universal_widgets, **self._class_attr_widgets}.items():
+            value = self._widget_value(widget)
+            if value is not None:
+                attrs[attr_name] = value
+        attrs.update(self._parse_advanced_attrs())
         return attrs
+
+    def get_reviewed_attrs(self) -> List[str]:
+        """Suggested or contradicted keys rendered highlighted when the dialog was saved.
+
+        Saving confirms them (LabelService.edit, reviewed=...): their suggested mark
+        is cleared and their conflict is kept as reviewed, so it is not flagged again.
+        """
+        return sorted(self._shown_flagged_keys)
 
     @classmethod
     def edit_annotation(
@@ -804,13 +806,16 @@ class LabelEditDialog(QDialog):
         annotation: "Annotation",
         image_size: Optional[tuple] = None,
         on_bbox_changed: Optional[Callable[[float, float, float, float], None]] = None,
+        edge_check: Callable[[tuple], bool] = bbox_touches_edge,
     ) -> Optional[Dict[str, Any]]:
         """Show dialog to edit an existing annotation.
 
         Returns:
-            Dict with 'class_id', 'bbox', and 'attributes' if accepted,
+            Dict with 'class_id', 'bbox', 'attributes' and 'reviewed_attrs' (the
+            highlighted keys the person saw and saved, see get_reviewed_attrs) if accepted,
             Dict with 'deleted': True if user chose to delete,
-            None if cancelled.
+            None if cancelled. 'bbox' is None when no corner was changed, so the
+            caller keeps the exact box (the corners are whole pixels).
         """
         dialog = cls(
             parent, config,
@@ -818,6 +823,7 @@ class LabelEditDialog(QDialog):
             is_new=False,
             image_size=image_size,
             on_bbox_changed=on_bbox_changed,
+            edge_check=edge_check,
         )
         result_code = dialog.exec()
         if dialog._delete_requested:
@@ -825,8 +831,9 @@ class LabelEditDialog(QDialog):
         if result_code == QDialog.DialogCode.Accepted:
             return {
                 "class_id": dialog.get_class_id(),
-                "bbox": dialog.get_bbox(),
+                "bbox": dialog.get_bbox() if dialog.bbox_changed() else None,
                 "attributes": dialog.get_attributes(),
+                "reviewed_attrs": dialog.get_reviewed_attrs(),
             }
         return None
 
@@ -838,6 +845,7 @@ class LabelEditDialog(QDialog):
         bbox: tuple,
         image_size: Optional[tuple] = None,
         on_bbox_changed: Optional[Callable[[float, float, float, float], None]] = None,
+        edge_check: Callable[[tuple], bool] = bbox_touches_edge,
     ) -> Optional[Dict[str, Any]]:
         """Show dialog to create a new annotation.
 
@@ -850,6 +858,7 @@ class LabelEditDialog(QDialog):
             is_new=True,
             image_size=image_size,
             on_bbox_changed=on_bbox_changed,
+            edge_check=edge_check,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             return {

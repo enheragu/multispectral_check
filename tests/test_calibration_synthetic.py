@@ -7,34 +7,23 @@ project's configured ``chessboard_size``).
 """
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
-cv2 = pytest.importorskip("cv2")
+from backend.utils.calibration import detect_chessboard_in_image
+from chessboard_helpers import make_chessboard
 
-from backend.utils.calibration import detect_chessboard_from_path
 
-
-def _make_chessboard(path: Path, squares: int = 8, sq_px: int = 40, border: int = 40) -> None:
-    """Write a clean checkerboard PNG with a quiet white border.
-
-    ``squares`` x ``squares`` squares -> (squares-1) x (squares-1) inner corners.
-    """
-    board = np.zeros((squares * sq_px, squares * sq_px), np.uint8)
-    for r in range(squares):
-        for c in range(squares):
-            if (r + c) % 2 == 0:
-                board[r * sq_px:(r + 1) * sq_px, c * sq_px:(c + 1) * sq_px] = 255
-    img = np.full((squares * sq_px + 2 * border, squares * sq_px + 2 * border), 255, np.uint8)
-    img[border:border + squares * sq_px, border:border + squares * sq_px] = board
-    cv2.imwrite(str(path), img)
+# The intrinsic file a synthetic extrinsic solve names (_CalibrationExtrinsicTask intrinsic_ref)
+INTRINSIC_REF = {"file": "calibration_intrinsic.yaml", "solved_at": None, "sha256": "0" * 64}
 
 
 def test_detects_synthetic_7x7_board(tmp_path):
     path = tmp_path / "board.png"
-    _make_chessboard(path, squares=8)  # 8x8 squares -> 7x7 inner corners
+    make_chessboard(path, squares=8)  # 8x8 squares -> 7x7 inner corners
 
-    found, corners, _meta, image_size = detect_chessboard_from_path(path, (7, 7))
+    found, corners, _meta, image_size = detect_chessboard_in_image(cv2.imread(str(path)), (7, 7))
 
     assert found is True
     assert corners is not None and len(corners) == 49  # 7 * 7 inner corners
@@ -44,9 +33,9 @@ def test_detects_synthetic_7x7_board(tmp_path):
 
 def test_wrong_pattern_size_is_not_detected(tmp_path):
     path = tmp_path / "board.png"
-    _make_chessboard(path, squares=8)  # 7x7 inner corners
+    make_chessboard(path, squares=8)  # 7x7 inner corners
     # Asking for a 9x9 inner-corner grid on a 7x7 board must NOT spuriously match.
-    found, corners, _meta, _size = detect_chessboard_from_path(path, (9, 9))
+    found, corners, _meta, _size = detect_chessboard_in_image(cv2.imread(str(path)), (9, 9))
     assert not found or not corners
 
 
@@ -134,7 +123,7 @@ def test_extrinsic_solver_recovers_known_stereo_pose():
     R_gt, _ = cv2.Rodrigues(rvec_gt)
     T_gt = np.array([[-4.0], [0.5], [0.5]], dtype=np.float64)
 
-    task = _CalibrationExtrinsicTask(Path("/tmp/synthetic"), (7, 7), [], intr, intr)
+    task = _CalibrationExtrinsicTask(Path("/tmp/synthetic"), (7, 7), [], intr, intr, intrinsic_ref=INTRINSIC_REF)
     objp = task._object_points().astype(np.float64)
 
     tilts = [
@@ -224,8 +213,13 @@ def test_outlier_rejection_drops_corrupted_view_and_keeps_K():
 from backend.utils import calibration as calib_mod  # noqa: E402
 
 
+def _rgb(path: Path) -> np.ndarray:
+    """The RGB array the detection works on (detect_chessboard_in_image converts BGR to RGB)."""
+    return cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
+
+
 def _gt_inner_corners(squares: int = 8, sq_px: int = 40, border: int = 40) -> np.ndarray:
-    """Pixel positions of the inner corners drawn by `_make_chessboard` (same defaults)."""
+    """Pixel positions of the inner corners drawn by `make_chessboard` (same defaults)."""
     ks = [border + k * sq_px for k in range(1, squares)]
     return np.array([[x, y] for y in ks for x in ks], dtype=np.float64)
 
@@ -249,21 +243,21 @@ def test_normalize_corners_is_layout_agnostic():
 @pytest.mark.parametrize("stage", ["base_sb", "roi_sb", "withmeta_refine", "withmeta_interp"])
 def test_every_detection_path_returns_true_corners(tmp_path, monkeypatch, stage):
     path = tmp_path / "board.png"
-    _make_chessboard(path)
-    array = calib_mod._array_from_path(path)
+    make_chessboard(path)
+    array = _rgb(path)
     h, w = array.shape[:2]
     cache = calib_mod._ColorSpaceCache(array)
 
     if stage == "base_sb":
-        found, corners, meta, _ = calib_mod._run_chessboard_detection(array, (7, 7))
+        found, corners, meta = calib_mod._run_chessboard_detection(array, (7, 7))
     elif stage == "roi_sb":
-        found, corners, meta, _ = calib_mod._try_roi_based_sb(array, (7, 7), None, cache)
+        found, corners, meta = calib_mod._try_roi_based_sb(array, (7, 7), cache)
     elif stage == "withmeta_refine":
-        found, corners, meta, _ = calib_mod._try_with_meta(array, (7, 7), None, cache)
+        found, corners, meta = calib_mod._try_with_meta(array, (7, 7), cache)
     else:
         # Make the ROI-refinement SB fail so _try_with_meta returns the WithMeta corners themselves.
         monkeypatch.setattr(calib_mod.cv2, "findChessboardCornersSB", lambda *a, **k: (False, None))
-        found, corners, meta, _ = calib_mod._try_with_meta(array, (7, 7), None, cache)
+        found, corners, meta = calib_mod._try_with_meta(array, (7, 7), cache)
         assert meta is not None and len(meta) == 49
 
     assert found is True
@@ -274,20 +268,21 @@ def test_every_detection_path_returns_true_corners(tmp_path, monkeypatch, stage)
 def test_channel_error_is_isolated_and_logged(tmp_path, monkeypatch):
     """An exception in one channel must be logged and must not discard the other channel."""
     lwir, vis = tmp_path / "lwir.png", tmp_path / "visible.png"
-    _make_chessboard(lwir)
-    _make_chessboard(vis)
-    real_detect = calib_mod.detect_chessboard_from_path
+    make_chessboard(lwir)
+    make_chessboard(vis)
+    lwir_image, vis_image = cv2.imread(str(lwir)), cv2.imread(str(vis))
+    real_detect = calib_mod.detect_chessboard_in_image
 
-    def flaky_detect(image_path, pattern_size):
-        if image_path == lwir:
+    def flaky_detect(image, pattern_size, *, cancel=None):
+        if image is lwir_image:
             raise IndexError("simulated OpenCV API change")
-        return real_detect(image_path, pattern_size)
+        return real_detect(image, pattern_size, cancel=cancel)
 
     warnings = []
-    monkeypatch.setattr(calib_mod, "detect_chessboard_from_path", flaky_detect)
+    monkeypatch.setattr(calib_mod, "detect_chessboard_in_image", flaky_detect)
     monkeypatch.setattr(calib_mod, "log_warning", lambda msg, prefix="": warnings.append(msg))
 
-    results, corners, errors = calib_mod.analyze_pair_from_paths("b0", lwir, vis, (7, 7))
+    results, corners, errors = calib_mod.analyze_pair_images("b0", lwir_image, vis_image, (7, 7))
 
     assert results == {"lwir": None, "visible": True}
     assert corners["lwir"] is None and len(corners["visible"]) == 49
@@ -300,24 +295,25 @@ def test_detection_task_reports_channel_errors_before_completion(tmp_path, monke
     _ensure_qt()
     from backend.services.calibration import calibration_controller as ctrl_mod
 
-    lwir, vis = tmp_path / "lwir.png", tmp_path / "visible.png"
-    _make_chessboard(lwir)
-    _make_chessboard(vis)
+    from backend.dataset_loader import DatasetLoader
 
-    class _Loader:
-        def get_image_path(self, base, channel):
-            return lwir if channel == "lwir" else vis
+    (tmp_path / "lwir").mkdir()
+    (tmp_path / "visible").mkdir()
+    make_chessboard(tmp_path / "lwir" / "b0.png", border=50)  # 420x420: told apart by its size
+    make_chessboard(tmp_path / "visible" / "b0.png")  # 400x400
+    loader = DatasetLoader(str(tmp_path))
+    assert loader.load_dataset()
 
-    real_detect = calib_mod.detect_chessboard_from_path
+    real_detect = calib_mod.detect_chessboard_in_image
     monkeypatch.setattr(
         calib_mod,
-        "detect_chessboard_from_path",
-        lambda p, s: (_ for _ in ()).throw(IndexError("boom")) if p == lwir else real_detect(p, s),
+        "detect_chessboard_in_image",
+        lambda img, s, cancel=None: (_ for _ in ()).throw(IndexError("boom")) if img.shape[0] == 420 else real_detect(img, s, cancel=cancel),
     )
     monkeypatch.setattr(calib_mod, "log_warning", lambda *a, **k: None)
 
     events = []
-    task = ctrl_mod.CalibrationTask(0, "b0", _Loader(), (7, 7))
+    task = ctrl_mod.CalibrationTask(0, "b0", loader, (7, 7))
     task.signals.channel_errors.connect(lambda e, b, errs: events.append(("errors", b, dict(errs))))
     task.signals.completed.connect(lambda e, b, res, cor: events.append(("completed", b, dict(res))))
     task.signals.failed.connect(lambda e, b, msg: events.append(("failed", b, msg)))
@@ -344,7 +340,7 @@ def test_extrinsic_solve_flags_unreliable_result(tmp_path, noise_px, expect_reli
     intr = {"camera_matrix": K.tolist(), "distortion": [0.0] * 5, "image_size": [W, H]}
     R_gt, _ = cv2.Rodrigues(np.array([0.0, np.deg2rad(5.0), 0.0]))
     T_gt = np.array([[-4.0], [0.5], [0.5]])
-    task = _CalibrationExtrinsicTask(tmp_path, (7, 7), [], intr, intr)
+    task = _CalibrationExtrinsicTask(tmp_path, (7, 7), [], intr, intr, intrinsic_ref=INTRINSIC_REF)
     objp = task._object_points().astype(np.float64)
     rng = np.random.default_rng(0)
     samples = []
@@ -377,8 +373,8 @@ def test_detection_passes_flags_by_keyword(tmp_path, monkeypatch):
     """In findChessboardCorners/SB the third positional argument is `corners`, not `flags`: passing
     flags there made OpenCV silently ignore them (no exhaustive search, no accuracy refinement)."""
     path = tmp_path / "board.png"
-    _make_chessboard(path)
-    array = calib_mod._array_from_path(path)
+    make_chessboard(path)
+    array = _rgb(path)
     calls = []
 
     def spy(name):
@@ -394,8 +390,8 @@ def test_detection_passes_flags_by_keyword(tmp_path, monkeypatch):
     cache = calib_mod._ColorSpaceCache(array)
     calib_mod._run_chessboard_detection(array, (7, 7))
     calib_mod._fast_pattern_present(array, (7, 7))
-    calib_mod._try_roi_based_sb(array, (7, 7), None, cache)
-    calib_mod._try_with_meta(array, (7, 7), None, cache)
+    calib_mod._try_roi_based_sb(array, (7, 7), cache)
+    calib_mod._try_with_meta(array, (7, 7), cache)
 
     assert {name for name, _, _ in calls} == {
         "findChessboardCorners", "findChessboardCornersSB", "findChessboardCornersSBWithMeta"
@@ -410,8 +406,8 @@ def test_every_sb_call_is_seeded_for_reproducibility(tmp_path, monkeypatch):
     """The exhaustive SB search samples at random: without re-seeding OpenCV's RNG right before each
     call, the same image could be found in one run and missed in the next."""
     path = tmp_path / "board.png"
-    _make_chessboard(path)
-    array = calib_mod._array_from_path(path)
+    make_chessboard(path)
+    array = _rgb(path)
     events = []
     real_seed = calib_mod.cv2.setRNGSeed
     monkeypatch.setattr(calib_mod.cv2, "setRNGSeed", lambda s: (events.append(("seed", s)), real_seed(s))[1])
@@ -421,8 +417,8 @@ def test_every_sb_call_is_seeded_for_reproducibility(tmp_path, monkeypatch):
                             lambda *a, _n=name, _r=real, **k: (events.append((_n, None)), _r(*a, **k))[1])
     cache = calib_mod._ColorSpaceCache(array)
     calib_mod._run_chessboard_detection(array, (7, 7))
-    calib_mod._try_roi_based_sb(array, (7, 7), None, cache)
-    calib_mod._try_with_meta(array, (7, 7), None, cache)
+    calib_mod._try_roi_based_sb(array, (7, 7), cache)
+    calib_mod._try_with_meta(array, (7, 7), cache)
 
     sb_positions = [i for i, (kind, _) in enumerate(events) if kind.startswith("findChessboard")]
     assert sb_positions, "no SB call was made"

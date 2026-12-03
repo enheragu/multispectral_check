@@ -1,0 +1,31 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 5
+  suggestions:
+  - id: 1
+    class_id: '1'
+    bbox: [0.24249953031539917, 0.5325848460197449, 0.04673168063163757, 0.14545129239559174]
+    score: 0.4301123321056366
+    phrase: person
+    status: covered
+    covers: {label_id: 2, iou: 0.838}
+  - id: 2
+    class_id: '1'
+    bbox: [0.5417901277542114, 0.515109121799469, 0.033974334597587585, 0.1300961822271347]
+    score: 0.41278570890426636
+    phrase: person
+    status: covered
+    covers: {label_id: 1, iou: 0.7347}
+  - id: 3
+    class_id: '1'
+    bbox: [0.07126440107822418, 0.4478435516357422, 0.027541393414139748, 0.11966488510370255]
+    score: 0.40906837582588196
+    phrase: person
+    status: covered
+    covers: {label_id: 3, iou: 0.6731}
+  - id: 4
+    class_id: '1'
+    bbox: [0.814793050289154, 0.5085525512695312, 0.027348995208740234, 0.06983969360589981]
+    score: 0.26196035742759705
+    phrase: person
+    status: pending

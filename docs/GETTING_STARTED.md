@@ -4,7 +4,7 @@
 
 # Getting started
 
-This guide walks through the main tasks of the Multispectral Dataset Viewer, from opening a workspace to exporting a clean dataset. Each section lists the steps and shows where to click. In the screenshots, a red outline marks the menu entry or button to use.
+This guide walks through the main tasks of the Multispectral Dataset Viewer, from opening a workspace to exporting a clean dataset. Each section lists the steps and shows where to click. In the screenshots, a red outline marks the menu entry or button to use, and numbered red discs mark the areas described below the image.
 
 For every option of each menu, panel and shortcut, see [GUI_FUNCTIONALITIES.md](GUI_FUNCTIONALITIES.md). For how the calibration works internally, see [CALIBRATION.md](CALIBRATION.md).
 
@@ -31,11 +31,11 @@ For every option of each menu, panel and shortcut, see [GUI_FUNCTIONALITIES.md](
      <img src="media/getting_started/02_workspace_tab.png" alt="Workspace view tab with its areas numbered" width="100%">
    </p>
 
-   1. Tabs: **Workspace view** (this table) and **Dataset / Collection view** (the images of the open dataset).
-   2. Path of the open workspace.
-   3. **Open selected** loads the selected dataset or collection.
-   4. One row per collection and dataset, with its number of pairs, deleted pairs and their reasons, delete candidates, labels, calibration images, and the sweeps already run. The first row adds up the whole workspace.
-   5. Free-text notes of the selected dataset, saved automatically.
+   <img src="media/getting_started/markers/1.svg" height="20" alt="1"> Tabs: **Workspace view** (this table) and **Dataset / Collection view** (the images of the open dataset).<br>
+   <img src="media/getting_started/markers/2.svg" height="20" alt="2"> Path of the open workspace.<br>
+   <img src="media/getting_started/markers/3.svg" height="20" alt="3"> **Open selected** loads the selected dataset or collection.<br>
+   <img src="media/getting_started/markers/4.svg" height="20" alt="4"> One row per collection and dataset, with its number of pairs, deleted pairs and their reasons, delete candidates, labels, calibration images, and the sweeps already run. The first row adds up the whole workspace.<br>
+   <img src="media/getting_started/markers/5.svg" height="20" alt="5"> Free-text notes of the selected dataset, saved automatically.
 
 2. The dataset tab shows one image pair at a time.
 
@@ -43,13 +43,13 @@ For every option of each menu, panel and shortcut, see [GUI_FUNCTIONALITIES.md](
      <img src="media/getting_started/03_viewer.png" alt="Dataset / Collection view tab with its areas numbered" width="100%">
    </p>
 
-   1. Navigation: five pairs back, previous pair, go to a given image, next pair, and five pairs forward.
-   2. **Delete selected** moves the pairs tagged for deletion to the `to_delete` folder of the dataset, after a confirmation. The number in brackets is how many there are.
-   3. LWIR image, with the grid and, when present, the tags and the detected chessboard corners drawn over it.
-   4. Visible image, with the same overlays.
-   5. Metadata saved with each image.
-   6. Statistics of the dataset: tags, calibration detections, and calibration errors.
-   7. Status bar: messages on the left and the name of the current image on the right. While a task runs in the background, such as the duplicate sweep that starts the first time a dataset is opened, its progress bar appears just above, at the bottom right.
+   <img src="media/getting_started/markers/1.svg" height="20" alt="1"> Navigation: five pairs back, previous pair, go to a given image, next pair, and five pairs forward.<br>
+   <img src="media/getting_started/markers/2.svg" height="20" alt="2"> **Delete selected** moves the pairs tagged for deletion to the `to_delete` folder of the dataset, after a confirmation. The number in brackets is how many there are.<br>
+   <img src="media/getting_started/markers/3.svg" height="20" alt="3"> LWIR image, with the grid and, when present, the tags and the detected chessboard corners drawn over it.<br>
+   <img src="media/getting_started/markers/4.svg" height="20" alt="4"> Visible image, with the same overlays.<br>
+   <img src="media/getting_started/markers/5.svg" height="20" alt="5"> Metadata saved with each image.<br>
+   <img src="media/getting_started/markers/6.svg" height="20" alt="6"> Statistics of the dataset: tags, calibration detections, and calibration errors.<br>
+   <img src="media/getting_started/markers/7.svg" height="20" alt="7"> Status bar: messages on the left and the name of the current image on the right. While a task runs in the background, such as the duplicate sweep that starts the first time a dataset is opened, its progress bar appears just above, at the bottom right.
 
 3. Move between image pairs with ← and → (or Space). Shift+← and Shift+→ jump five pairs, and Ctrl+G goes to a given image. The window title shows the position in the dataset.
 4. Zoom with Ctrl+wheel and drag the image to pan.
@@ -127,18 +127,36 @@ Calibration needs a dataset with images of a chessboard seen by both cameras. Th
      <img src="media/getting_started/13_aligned_view.png" alt="Aligned LWIR and visible images in FOV Focus mode" width="100%">
    </p>
 
+   *View › Show Grid › Detailed* draws the same fine grid over both images, which helps to check that the same edges fall on the same lines.
+
 3. The alignment assumes that the scene is at a fixed distance (10 m by default), so objects much closer or farther may look shifted. Fine-tune the shift with Shift+A / Shift+D (horizontal) and Shift+W / Shift+S (vertical), one pixel per press. *View › Stereo Alignment › Reset Parallax* goes back to the computed value. The fine-tuning is kept while the calibration stays the same, and the shift is computed again when you open a dataset with a different calibration.
 
 ## 6. Label objects
 
 The app starts with the label schema of `config/labels_multispectral_dataset.yaml` (classes and their attributes). To use another one, choose *Labelling › Configure labels YAML…*.
 
-1. To label by hand, choose *Labelling › Manual labelling mode* (Ctrl+L) and drag a box over the object. The **New Label** dialog asks for the class and its attributes.
-2. To label automatically, choose a detector in *Labelling › Configure model…* (Grounding DINO, YOLO, or an ensemble of both), then *Run labelling on current* or *Run labelling on dataset…*. Automatic labels have a dash-dot border and a ⟳ mark. Right-click a label to accept, edit or delete it: automatic labels are saved only after you accept them.
-3. *Labelling › Label report…* summarizes the labels by class, channel and attribute.
+1. To label by hand, choose *Labelling › Manual labelling mode* (Ctrl+L) and drag a box over the object, in either image. When you release the mouse, the **New Label** dialog asks for the class and its attributes.
 
    <p align="center">
      <img src="media/getting_started/14_labelling_menu.png" alt="Labelling menu with Manual labelling mode outlined" width="100%">
+   </p>
+
+   <p align="center">
+     <img src="media/getting_started/14_draw_box.gif" alt="A box dragged over a person in the LWIR image opens the New Label dialog" width="100%">
+   </p>
+
+2. To label automatically, choose a detector in *Labelling › Configure model…* (Grounding DINO, YOLO, or an ensemble of both), then *Run labelling on current* or *Run labelling on dataset…*. The detections are kept as suggestions, shown with a dash-dot border and a ⟳ mark, until you review them: in manual or auto labelling mode, right-click one to accept, edit or reject it. Rejections are remembered, so a later run does not propose the same box again. Only accepted and hand-drawn boxes become labels.
+
+   <p align="center">
+     <img src="media/getting_started/14_suggestion_menu.png" alt="Pending suggestions with the right-click menu to accept, edit or reject one" width="100%">
+   </p>
+
+3. *Labelling › Label report…* summarizes the labels by class, channel and attribute. Its Review table shows, for each class, the suggestions by status (pending, accepted, edited, rejected, saved with another class, or covered by a label), the boxes drawn by hand, and the acceptance rate.
+
+   <p align="center">
+     <img src="media/getting_started/14_label_report.png" alt="Label report: overview and Review table" width="32%">
+     <img src="media/getting_started/14_label_report_distribution.png" alt="Label report: distribution of the labels by class, size and position" width="32%">
+     <img src="media/getting_started/14_label_report_classes.png" alt="Label report: attributes of each class" width="32%">
    </p>
 
 ## 7. Export the dataset
@@ -161,4 +179,4 @@ After an unexpected error, the app saves that file on its own and shows where. I
 
 ---
 
-The screenshots are generated with `scripts/docs/capture_screenshots.py`, which opens the app on a sample workspace and repeats these steps. Run it again after changing the interface.
+The screenshots are generated with `scripts/docs/capture_screenshots.py`, which opens the app on a sample workspace (small subsets of the Bremen and UMH datasets, with faces and license plates pixelated) and repeats these steps. Run it again after changing the interface.

@@ -1,0 +1,19 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 3
+  suggestions:
+  - id: 1
+    class_id: '1'
+    bbox: [0.06291980296373367, 0.5238413214683533, 0.12471368908882141, 0.7062274813652039]
+    score: 0.4073392152786255
+    phrase: person
+    attributes: {truncation: true}
+    status: covered
+    covers: {label_id: 1, iou: 0.9005}
+  - id: 2
+    class_id: '12'
+    bbox: [0.682876706123352, 0.5556182861328125, 0.14551925659179688, 0.19951963424682617]
+    score: 0.3208944499492645
+    phrase: trash can
+    attributes: {type: trash_can}
+    status: pending

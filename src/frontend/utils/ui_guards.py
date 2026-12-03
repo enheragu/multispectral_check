@@ -22,8 +22,7 @@ def require_dataset(viewer: "ImageViewer", title: str = "Action") -> bool:
     Returns:
         True if dataset/collection is loaded, False otherwise
     """
-    # Check for dataset (loader) or collection
-    if not viewer.session.loader and not viewer.session.collection:
+    if viewer.session.image_source is None:
         QMessageBox.information(viewer, title, MSG_LOAD_DATASET_FIRST)
         return False
     return True

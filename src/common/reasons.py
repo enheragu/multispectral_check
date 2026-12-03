@@ -10,7 +10,8 @@ REASON_SYNC = "sync_error"
 REASON_MISSING_PAIR = "missing_pair"
 REASON_PATTERN = "pattern"
 
-# Auto-detected reasons (never manually marked)
+# Reasons a sweep can set (missing-pair, duplicate, quality and pattern sweeps). The user can
+# also set any of them by hand; the mark's "auto" flag tells who set it.
 AUTO_REASONS = [
     REASON_MISSING_PAIR,
     REASON_DUPLICATE,

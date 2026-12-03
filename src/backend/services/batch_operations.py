@@ -1,19 +1,15 @@
-"""Batch operations runner for workspace/collection sweeps.
+"""Sweep runner shared by the workspace batch operations.
 
-Provides unified interface for running sweeps across multiple datasets,
-with progress reporting, cancellation, and parallel execution.
-
-This eliminates code duplication between workspace_dialog, collection sweeps,
-and other batch operations.
+run_sweeps_on_session applies a SweepConfig to one loaded DatasetSession; the
+workspace dialog drives it over every dataset and aggregates the per-dataset
+SweepResult values into a BatchSweepResult.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from pathlib import Path
-from threading import Lock
 from typing import Callable, List, Optional, TYPE_CHECKING
 
+from backend.utils.duplicates import incomplete_sweep_message
 from common.log_utils import log_debug
 
 if TYPE_CHECKING:
@@ -47,8 +43,13 @@ class SweepResult:
     success: bool = True
     error: Optional[str] = None
 
+    def fail(self, message: str) -> None:
+        """Record a problem of this dataset; several problems are joined in error."""
+        self.success = False
+        self.error = f"{self.error}; {message}" if self.error else message
+
     def summary_parts(self) -> List[str]:
-        """Return list of non-zero result descriptions."""
+        """Return list of non-zero result descriptions, and the error of a failed dataset."""
         parts = []
         if self.restored:
             parts.append(f"restored {self.restored}")
@@ -60,6 +61,8 @@ class SweepResult:
             parts.append(f"blur {self.blurry}/motion {self.motion}")
         if self.patterns:
             parts.append(f"patterns {self.patterns}")
+        if self.error:
+            parts.append(self.error)
         return parts
 
 
@@ -89,6 +92,10 @@ class BatchSweepResult:
         self.blurry += result.blurry
         self.motion += result.motion
         self.patterns += result.patterns
+
+    def failure_lines(self) -> List[str]:
+        """One "dataset: error" line per dataset whose sweeps failed or were incomplete."""
+        return [f"{r.dataset_name}: {r.error}" for r in self.results if not r.success]
 
 
 def run_sweeps_on_session(
@@ -124,26 +131,36 @@ def run_sweeps_on_session(
             result.restored = session.restore_from_trash()
 
         if config.run_missing and not is_cancelled():
-            session._auto_mark_missing_pairs()  # noqa: SLF001
-            session.state.rebuild_reason_counts()
-            session.mark_cache_dirty()
+            session.run_missing_pair_sweep()
 
+        # An image that cannot be read leaves the duplicate or quality sweep incomplete:
+        # reported in the result, while the following sweeps still run.
         if config.run_duplicates and not is_cancelled():
+            failed_bases: List[str] = []
             result.duplicates = session.run_duplicate_sweep(
                 cancel_check=is_cancelled,
                 reporter=reporter,
+                failed_bases=failed_bases,
             )
+            if failed_bases:
+                result.fail(incomplete_sweep_message(failed_bases, session.total_pairs()))
 
         if config.run_quality and not is_cancelled():
+            failed_bases = []
             result.blurry, result.motion = session.run_quality_sweep(
                 cancel_check=is_cancelled,
                 reporter=reporter,
+                failed_bases=failed_bases,
             )
+            if failed_bases:
+                result.fail(incomplete_sweep_message(
+                    failed_bases, session.total_pairs(), sweep="Quality"))
 
         if config.run_patterns and config.matcher and config.matcher.has_patterns and not is_cancelled():
             result.patterns = session.run_pattern_sweep(
                 config.matcher,
                 cancel_check=is_cancelled,
+                reporter=reporter,
             )
 
         if config.delete_marked and not is_cancelled():
@@ -151,158 +168,8 @@ def run_sweeps_on_session(
             result.deleted = outcome.moved
 
     except Exception as e:
-        result.success = False
-        result.error = str(e)
+        result.fail(str(e))
         log_debug(f"Sweep error on {result.dataset_name}: {e}", "BATCH")
 
     return result
-
-
-def run_batch_sweeps(
-    dataset_paths: List[Path],
-    config: SweepConfig,
-    *,
-    cancel_check: Optional[Callable[[], bool]] = None,
-    on_progress: Optional[Callable[[int, int, str], None]] = None,
-    on_dataset_complete: Optional[Callable[[SweepResult], None]] = None,
-    max_workers: int = 2,
-    use_tqdm: bool = True,
-) -> BatchSweepResult:
-    """Run sweeps on multiple datasets in parallel.
-
-    Args:
-        dataset_paths: List of dataset directories to process
-        config: Sweep configuration
-        cancel_check: Optional cancellation check
-        on_progress: Callback(completed, total, message) for UI updates
-        on_dataset_complete: Callback(result) after each dataset
-        max_workers: Max parallel workers
-        use_tqdm: Whether to show tqdm progress bar
-
-    Returns:
-        BatchSweepResult with aggregated counts
-    """
-    from backend.services.dataset_session import DatasetSession
-    from backend.services.cache_writer import write_cache_payload
-
-    batch_result = BatchSweepResult(total_datasets=len(dataset_paths))
-
-    if not dataset_paths:
-        return batch_result
-
-    # Thread-safe progress tracking
-    lock = Lock()
-    completed = 0
-
-    # Optional tqdm
-    pbar = None
-    if use_tqdm:
-        try:
-            from tqdm import tqdm
-            pbar = tqdm(total=len(dataset_paths), desc="Batch sweep", unit="ds", leave=False)
-        except ImportError:
-            pass
-
-    def process_dataset(path: Path) -> SweepResult:
-        nonlocal completed
-
-        if cancel_check and cancel_check():
-            return SweepResult(dataset_name=path.name, success=False, error="Cancelled")
-
-        # Load dataset
-        session = DatasetSession()
-        if not session.load(path):
-            result = SweepResult(dataset_name=path.name, success=False, error="Load failed")
-            with lock:
-                completed += 1
-                if pbar:
-                    pbar.update(1)
-            return result
-
-        # Run sweeps
-        result = run_sweeps_on_session(session, config, cancel_check=cancel_check)
-
-        # Save cache
-        payload = session.snapshot_cache_payload()
-        if payload:
-            write_cache_payload(payload)
-
-        # Update progress
-        with lock:
-            completed += 1
-            if pbar:
-                pbar.update(1)
-                pbar.set_postfix_str(", ".join(result.summary_parts()) or "ok")
-
-        if on_progress:
-            try:
-                msg = f"{result.dataset_name}: " + (", ".join(result.summary_parts()) or "ok")
-                on_progress(completed, len(dataset_paths), msg)
-            except RuntimeError:
-                pass
-
-        if on_dataset_complete:
-            try:
-                on_dataset_complete(result)
-            except RuntimeError:
-                pass
-
-        return result
-
-    # Run in parallel
-    try:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(process_dataset, path): path for path in dataset_paths}
-
-            for future in as_completed(futures):
-                if cancel_check and cancel_check():
-                    for f in futures:
-                        f.cancel()
-                    break
-
-                try:
-                    result = future.result()
-                    batch_result.add(result)
-                except Exception as e:
-                    path = futures[future]
-                    batch_result.add(SweepResult(
-                        dataset_name=path.name,
-                        success=False,
-                        error=str(e),
-                    ))
-    finally:
-        if pbar:
-            pbar.close()
-
-    return batch_result
-
-
-def collect_dataset_paths(
-    workspace_path: Path,
-    *,
-    _include_collections: bool = True,  # TODO: implement filtering by collection
-    _recursive: bool = True,  # TODO: implement non-recursive scan
-) -> List[Path]:
-    """Collect all dataset paths from a workspace.
-
-    Args:
-        workspace_path: Root workspace directory
-        _include_collections: Whether to include datasets within collections (not yet implemented)
-        _recursive: Whether to search recursively (not yet implemented)
-
-    Returns:
-        List of dataset directory paths
-    """
-    from backend.services.workspace_inspector import scan_workspace
-
-    infos = scan_workspace(workspace_path)
-
-    # Extract paths - only leaf datasets (not collections themselves)
-    paths = []
-    for info in infos:
-        # WorkspaceDatasetInfo has 'kind' field: 'dataset' or 'collection'
-        if info.kind == "dataset":
-            paths.append(info.path)
-
-    return sorted(paths)
 

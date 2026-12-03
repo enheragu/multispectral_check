@@ -7,15 +7,17 @@ Extracts overlay data from session/state and delegates rendering to OverlayWorkf
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PyQt6.QtCore import QObject
 from PyQt6.QtGui import QColor, QPixmap
 
-from common.dict_helpers import get_dict_path
 from common.reasons import format_reason_label
 from common.log_utils import log_debug
-from backend.utils.calibration import undistort_points
+from backend.services.labels.bbox_transform import DisplayMapping
+from backend.utils.stereo_alignment import (AlignmentTransform, align_fov_crop, align_fov_with_padding,
+                                            align_max_overlap, compute_alignment_homography)
 
 if TYPE_CHECKING:
     from backend.services.dataset_session import DatasetSession
@@ -32,6 +34,8 @@ class OverlayOrchestrator(QObject):
     that was previously scattered in ImageViewer.
     """
 
+    _MAX_ALIGNMENT_TRANSFORMS = 32
+
     def __init__(
         self,
         overlay_workflow: "OverlayWorkflow",
@@ -40,7 +44,8 @@ class OverlayOrchestrator(QObject):
         state: "ViewerState",
         *,
         get_label_boxes: Callable[[str, str], List[Tuple[str, float, float, float, float, QColor, bool]]],
-        get_label_signature: Callable[[str, str, List], Optional[Tuple[Any, ...]]],
+        get_label_signature: Callable[[str, str], Tuple[Any, ...]],
+        get_label_notice: Callable[[str, str], Optional[str]],
         get_error_thresholds: Callable[[], Dict[str, float]],
         parent: Optional[QObject] = None,
     ) -> None:
@@ -52,7 +57,10 @@ class OverlayOrchestrator(QObject):
             session: Dataset session providing loader and corners
             state: Viewer state with cache_data
             get_label_boxes: Callback to get label boxes for (base, channel)
-            get_label_signature: Callback to get label signature for cache
+            get_label_signature: Callback giving the signature of what the overlay
+                draws for (base, channel), labels and suggestions (cache invalidation)
+            get_label_notice: Callback giving a warning about the labels of (base, channel)
+                drawn with the info texts (e.g. outdated suggestions), or None
             get_error_thresholds: Callback to get calibration error thresholds
             parent: Optional parent QObject
         """
@@ -63,6 +71,7 @@ class OverlayOrchestrator(QObject):
         self.state = state
         self._get_label_boxes = get_label_boxes
         self._get_label_signature = get_label_signature
+        self._get_label_notice = get_label_notice
         self._get_error_thresholds = get_error_thresholds
 
         # View settings (controlled by ImageViewer)
@@ -86,9 +95,16 @@ class OverlayOrchestrator(QObject):
         self.parallax_v: float = 0.0
         self.apply_parallax_correction: bool = True
 
-        # Cached aligned pixmaps: {base: (mode, view_rectified, lwir_pixmap, vis_pixmap)}
-        # Only cache the last one to avoid memory bloat
-        self._aligned_cache: Optional[Tuple[str, str, bool, QPixmap, QPixmap, Any]] = None
+        # Last aligned pair: (alignment key, lwir_pixmap, vis_pixmap, transform); the key is
+        # (base, align_mode, view_rectified, parallax h, parallax v). Only the last one is kept
+        # to avoid memory bloat.
+        self._aligned_cache: Optional[
+            Tuple[Tuple[Any, ...], QPixmap, QPixmap, Optional[AlignmentTransform]]
+        ] = None
+        # Alignment transform per alignment key (small objects, a few recent bases), so
+        # display_mapping() finds the transform of the shown base even after the prefetcher
+        # rendered (and replaced _aligned_cache with) a neighbour.
+        self._alignment_transforms: "OrderedDict[Tuple[Any, ...], Optional[AlignmentTransform]]" = OrderedDict()
 
     def render_pair(self, base: str) -> Tuple[Optional[QPixmap], Optional[QPixmap]]:
         """Render overlayed pair for given base.
@@ -103,20 +119,16 @@ class OverlayOrchestrator(QObject):
         """
         # Extract mark/reason data (unified format: base -> {reason, auto})
         cd = self.state.cache_data
-        mark_entry = cd["marks"].get(base)
-        if isinstance(mark_entry, dict):
-            reason = mark_entry.get("reason")
-            auto_reason = mark_entry.get("auto", False)
-        else:
-            reason = mark_entry  # Legacy string format
-            auto_reason = False
+        mark_entry = cd["marks"].get(base) or {}
+        reason = mark_entry.get("reason")
+        auto_reason = mark_entry.get("auto", False)
 
         reason_label = format_reason_label(reason, auto=auto_reason) if reason else None
 
         # Calibration data
-        calibration_flag = base in self.state.calibration_marked
+        calibration_flag = self.state.is_calibration_marked(base)
         calibration_auto = self.state.is_calibration_auto(base)
-        calib_results = self.state.calibration_results.get(base, {})
+        calib_results = self.state.get_calibration_results(base)
         # Only load corners if we need to show them (calibration marked AND has detection)
         calib_corners: Dict[str, Any] = {}
         if calibration_flag and (calib_results.get("lwir") or calib_results.get("visible")):
@@ -130,9 +142,10 @@ class OverlayOrchestrator(QObject):
 
         # Error data
         thresholds = self._get_error_thresholds()
+        # Explicit keys, not a dotted path: bases may contain '.'
         calibration_errors: Dict[str, Optional[float]] = {
-            "lwir": get_dict_path(cd, f"reproj_errors.lwir.{base}"),
-            "visible": get_dict_path(cd, f"reproj_errors.visible.{base}"),
+            "lwir": cd["reproj_errors"]["lwir"].get(base),
+            "visible": cd["reproj_errors"]["visible"].get(base),
         }
         stereo_error = cd["extrinsic_errors"].get(base)
 
@@ -142,6 +155,8 @@ class OverlayOrchestrator(QObject):
         label_boxes_vis: List[Tuple[str, float, float, float, float, QColor, bool, bool]] = []
         label_sig_lwir: Optional[Tuple[Any, ...]] = None
         label_sig_vis: Optional[Tuple[Any, ...]] = None
+        label_notice_lwir: Optional[str] = None
+        label_notice_vis: Optional[str] = None
 
         if self.show_labels:
             # Get direct labels for each channel (is_projected=False)
@@ -167,66 +182,34 @@ class OverlayOrchestrator(QObject):
                 label_boxes_lwir.extend(projected_to_lwir)
                 label_boxes_vis.extend(projected_to_vis)
 
-            # Update signatures to include projected labels
-            label_sig_lwir = self._get_label_signature(base, "lwir", raw_lwir)
-            label_sig_vis = self._get_label_signature(base, "visible", raw_vis)
-            # Include cross-channel info in signature for cache invalidation
-            if label_sig_lwir and raw_vis:
-                label_sig_lwir = (*label_sig_lwir, "proj", len(raw_vis))
-            if label_sig_vis and raw_lwir:
-                label_sig_vis = (*label_sig_vis, "proj", len(raw_lwir))
+            # Each channel also draws the other channel's boxes (projected): both signatures count
+            sig_lwir = self._get_label_signature(base, "lwir")
+            sig_vis = self._get_label_signature(base, "visible")
+            label_sig_lwir = (sig_lwir, sig_vis)
+            label_sig_vis = (sig_vis, sig_lwir)
+            # An info text, so only with the info overlay
+            if self.show_overlays:
+                label_notice_lwir = self._get_label_notice(base, "lwir")
+                label_notice_vis = self._get_label_notice(base, "visible")
 
         # Get base pixmaps from session
         display_lwir, display_vis = self.session.prepare_display_pair(base, self.view_rectified)
 
-        # Get ORIGINAL image sizes from disk for corner coordinate transformation
-        # Corners are normalized relative to the original image file, not the display pixmap
-        lwir_original_size = self.session.get_original_image_size(base, "lwir")
-        vis_original_size = self.session.get_original_image_size(base, "visible")
-
         # Apply stereo alignment if enabled (any mode except "disabled")
         alignment_transform = None
         if self.align_mode != "disabled" and display_lwir and display_vis:
-            effective_h, effective_v = self._effective_parallax()
-            # Check alignment cache
+            key = self._alignment_key(base)
             cache = self._aligned_cache
-            if (
-                cache is not None
-                and cache[0] == base
-                and cache[1] == self.align_mode
-                and cache[2] == self.view_rectified
-                and cache[5] == effective_h
-                and cache[6] == effective_v
-            ):
-                # Cache hit - use cached aligned pixmaps
-                display_lwir, display_vis = cache[3], cache[4]
-                alignment_transform = cache[7]
-                # Keep the global transform in sync with the displayed base. Readers
-                # (image_viewer corner geometry at 2696/2880) use cache_data["_alignment_transform"],
-                # which otherwise retains the previous base's transform on a cache hit.
-                self.state.cache_data["_alignment_transform"] = alignment_transform
+            if cache is not None and cache[0] == key:
+                display_lwir, display_vis, alignment_transform = cache[1], cache[2], cache[3]
                 log_debug(f"Alignment cache hit for {base}", "ALIGN")
             else:
-                # Cache miss - compute alignment
-                display_lwir, display_vis = self._apply_stereo_alignment(
+                display_lwir, display_vis, alignment_transform = self._apply_stereo_alignment(
                     display_lwir, display_vis, self.align_mode
                 )
-                # Get the transform that was stored during alignment
-                alignment_transform = self.state.cache_data.get("_alignment_transform")
-                # Cache the result
-                self._aligned_cache = (
-                    base, self.align_mode, self.view_rectified,
-                    display_lwir, display_vis,
-                    effective_h, effective_v,
-                    alignment_transform,
-                )
+                self._aligned_cache = (key, display_lwir, display_vis, alignment_transform)
                 log_debug(f"Alignment cache miss for {base}, cached", "ALIGN")
-
-        # Get calibration matrices for corner transformation
-        cd = self.state.cache_data
-        matrices = cd.get("_matrices") or {}
-        lwir_matrices = matrices.get("lwir") or {}
-        vis_matrices = matrices.get("visible") or {}
+            self._remember_alignment(key, alignment_transform)
 
         # When show_overlays is False, suppress info overlays (but keep grid and labels)
         if not self.show_overlays:
@@ -247,7 +230,6 @@ class OverlayOrchestrator(QObject):
             base,
             "lwir",
             display_lwir,
-            view_rectified=self.view_rectified,
             grid_mode=self.grid_mode,
             reason=reason,
             reason_label=reason_label,
@@ -262,10 +244,8 @@ class OverlayOrchestrator(QObject):
             thresholds=thresholds,
             label_boxes=label_boxes_lwir,
             label_sig=label_sig_lwir,
-            alignment_transform=alignment_transform,
-            original_size=lwir_original_size,
-            camera_matrix=lwir_matrices.get("camera_matrix"),
-            distortion=lwir_matrices.get("distortion"),
+            label_notice=label_notice_lwir,
+            mapping=self._display_mapping(base, "lwir", alignment_transform),
         )
 
         # Render Visible with overlays
@@ -274,7 +254,6 @@ class OverlayOrchestrator(QObject):
             base,
             "visible",
             display_vis,
-            view_rectified=self.view_rectified,
             grid_mode=self.grid_mode,
             reason=reason,
             reason_label=reason_label,
@@ -289,13 +268,72 @@ class OverlayOrchestrator(QObject):
             thresholds=thresholds,
             label_boxes=label_boxes_vis,
             label_sig=label_sig_vis,
-            alignment_transform=alignment_transform,
-            original_size=vis_original_size,
-            camera_matrix=vis_matrices.get("camera_matrix"),
-            distortion=vis_matrices.get("distortion"),
+            label_notice=label_notice_vis,
+            mapping=self._display_mapping(base, "visible", alignment_transform),
         )
 
         return display_lwir, display_vis
+
+    def display_mapping(self, base: str, channel: str) -> DisplayMapping:
+        """How stored boxes of *base* map to the image the viewer shows for *channel*.
+
+        The same mapping render_pair draws the labels with, so the GUI hit-tests and
+        edits the boxes the user sees. The alignment is the one render_pair applies to
+        *base* with the current view settings (none when it cannot align it), whichever
+        base was rendered last.
+        """
+        return self._display_mapping(base, channel, self._alignment_for(base))
+
+    def _alignment_for(self, base: str) -> Optional[AlignmentTransform]:
+        """Alignment transform render_pair applies to *base* (None when not aligned)."""
+        if self.align_mode == "disabled":
+            return None
+        key = self._alignment_key(base)
+        if key in self._alignment_transforms:
+            self._alignment_transforms.move_to_end(key)
+            return self._alignment_transforms[key]
+        cache = self._aligned_cache
+        if cache is not None and cache[0] == key:
+            transform = cache[3]
+        else:
+            # Not rendered with these settings (or forgotten): align it as render_pair would.
+            lwir, vis = self.session.prepare_display_pair(base, self.view_rectified)
+            transform = None
+            if lwir and vis:
+                _, _, transform = self._apply_stereo_alignment(lwir, vis, self.align_mode)
+        self._remember_alignment(key, transform)
+        return transform
+
+    def _remember_alignment(
+        self, key: Tuple[Any, ...], transform: Optional[AlignmentTransform],
+    ) -> None:
+        self._alignment_transforms[key] = transform
+        self._alignment_transforms.move_to_end(key)
+        while len(self._alignment_transforms) > self._MAX_ALIGNMENT_TRANSFORMS:
+            self._alignment_transforms.popitem(last=False)
+
+    def _drop_aligned(self) -> None:
+        """Forget aligned pixmaps and transforms (view, parallax or calibration changed)."""
+        self._aligned_cache = None
+        self._alignment_transforms.clear()
+
+    def _display_mapping(
+        self, base: str, channel: str, alignment: Optional[AlignmentTransform],
+    ) -> DisplayMapping:
+        """DisplayMapping of *channel* for the current view settings and *alignment*."""
+        matrices = self.session.calibration_matrices(channel) or {}
+        return DisplayMapping(
+            channel=channel,
+            original_size=self.session.get_original_image_size(base, channel),
+            rectified=self.view_rectified,
+            camera_matrix=matrices.get("camera_matrix"),
+            distortion=matrices.get("distortion"),
+            alignment=alignment,
+        )
+
+    def _alignment_key(self, base: str) -> Tuple[Any, ...]:
+        """Everything the aligned pair of *base* depends on (cache key)."""
+        return (base, self.align_mode, self.view_rectified, *self._effective_parallax())
 
     def ensure_cached(self, base: str) -> None:
         """Ensure overlay for base is in cache by rendering it."""
@@ -328,7 +366,7 @@ class OverlayOrchestrator(QObject):
         self._cached_extrinsic_id = None
         self._cached_lwir_calib_size = None
         self._cached_vis_calib_size = None
-        self._aligned_cache = None
+        self._drop_aligned()
 
     def _project_labels(
         self,
@@ -355,14 +393,10 @@ class OverlayOrchestrator(QObject):
             return []
 
         # Get calibration data for projection
-        cd = self.state.cache_data
-        matrices = cd.get("_matrices") or {}
-
         # Need both intrinsics and extrinsic
-        # Note: _extrinsic is the key for extrinsic calibration data
-        lwir_mat = matrices.get("lwir") or {}
-        vis_mat = matrices.get("visible") or {}
-        extrinsic = cd.get("_extrinsic") or {}
+        lwir_mat = self.session.calibration_matrices("lwir") or {}
+        vis_mat = self.session.calibration_matrices("visible") or {}
+        extrinsic = self.session.calibration_extrinsic or {}
 
         if not lwir_mat or not vis_mat or not extrinsic:
             log_debug(
@@ -424,12 +458,6 @@ class OverlayOrchestrator(QObject):
 
         Reuses compute_alignment_homography from stereo_alignment.py.
         """
-        try:
-            import numpy as np
-            from backend.utils.stereo_alignment import compute_alignment_homography
-        except ImportError:
-            return None
-
         # Determine source and target matrices
         if source_channel == "visible":
             source_mat = vis_mat
@@ -451,8 +479,8 @@ class OverlayOrchestrator(QObject):
             homography = compute_alignment_homography(
                 source_matrix=source_mat,
                 target_matrix=target_mat,
-                rotation=extrinsic.get("rotation") or extrinsic.get("R"),
-                translation=extrinsic.get("translation") or extrinsic.get("T"),
+                rotation=extrinsic["rotation"],
+                translation=extrinsic["translation"],
                 image_size=source_size,
                 source_is_lwir=source_is_lwir,
                 parallax_h=effective_h,
@@ -473,7 +501,7 @@ class OverlayOrchestrator(QObject):
         """Set whether to show rectified images."""
         if rectified != self.view_rectified:
             self.view_rectified = rectified
-            self._aligned_cache = None  # Invalidate aligned cache on view change
+            self._drop_aligned()  # Invalidate aligned cache on view change
             self.invalidate()
 
     def set_align_mode(self, mode: str) -> None:
@@ -503,7 +531,7 @@ class OverlayOrchestrator(QObject):
             self.parallax_v = v
             # Force homography recomputation (parallax changes the matrix)
             self._cached_homography = None
-            self._aligned_cache = None
+            self._drop_aligned()
             self.invalidate()
 
     def set_apply_parallax_correction(self, enabled: bool) -> None:
@@ -512,7 +540,7 @@ class OverlayOrchestrator(QObject):
         if enabled != self.apply_parallax_correction:
             self.apply_parallax_correction = enabled
             self._cached_homography = None
-            self._aligned_cache = None
+            self._drop_aligned()
             self.invalidate()
 
     def set_grid_mode(self, mode: str) -> None:
@@ -547,73 +575,12 @@ class OverlayOrchestrator(QObject):
             self.show_overlays = show
             self.invalidate()
 
-    def _transform_corners_for_rectified(
-        self,
-        corners: Optional[List[Tuple[float, float]]],
-        channel: str,
-        original_size: Optional[Tuple[int, int]],
-    ) -> Optional[List[Tuple[float, float]]]:
-        """Transform corner points if view_rectified is enabled.
-
-        Corners are detected on the RAW (distorted) image but displayed on
-        the undistorted image. This function transforms them using undistortPoints.
-
-        Args:
-            corners: Normalized corner coordinates (0-1 relative to original image)
-            channel: "lwir" or "visible"
-            original_size: (width, height) of original image
-
-        Returns:
-            Transformed corners (still normalized) or original if no transform needed
-        """
-        if not corners or not self.view_rectified or not original_size:
-            return corners
-
-        # Get calibration matrices for this channel
-        cd = self.state.cache_data
-        matrices = cd.get("_matrices", {}).get(channel)
-        if not matrices:
-            log_debug(f"_transform_corners_for_rectified [{channel}]: no matrices, skipping", "OVERLAY")
-            return corners
-
-        camera_matrix = matrices.get("camera_matrix")
-        distortion = matrices.get("distortion")
-        if camera_matrix is None or distortion is None:
-            log_debug(f"_transform_corners_for_rectified [{channel}]: no camera/distortion, skipping", "OVERLAY")
-            return corners
-
-        orig_w, orig_h = original_size
-
-        # Denormalize corners to pixel coordinates
-        pixel_corners = [(u * orig_w, v * orig_h) for u, v in corners]
-
-        # Transform through undistort
-        transformed = undistort_points(
-            pixel_corners, camera_matrix, distortion, original_size
-        )
-
-        # Re-normalize to 0-1 range
-        # Note: after undistort, coordinates might be slightly outside 0-1
-        result = [(x / orig_w, y / orig_h) for x, y in transformed]
-
-        # Log sample transformation
-        if corners:
-            u0, v0 = corners[0]
-            u1, v1 = result[0]
-            log_debug(
-                f"_transform_corners_for_rectified [{channel}]: "
-                f"({u0:.4f},{v0:.4f}) -> ({u1:.4f},{v1:.4f})",
-                "OVERLAY"
-            )
-
-        return result
-
     def _apply_stereo_alignment(
         self,
         lwir_pixmap: QPixmap,
         vis_pixmap: QPixmap,
         mode: str,
-    ) -> Tuple[QPixmap, QPixmap]:
+    ) -> Tuple[QPixmap, QPixmap, Optional[AlignmentTransform]]:
         """Apply stereo alignment based on mode.
 
         Args:
@@ -625,28 +592,21 @@ class OverlayOrchestrator(QObject):
                 - 'max_overlap': Show maximum overlap area without green padding
 
         Returns:
-            Tuple of (aligned_lwir, aligned_vis)
+            Tuple of (aligned_lwir, aligned_vis, transform); the pixmaps unchanged and
+            no transform when the calibration does not allow alignment.
         """
-        from backend.utils.stereo_alignment import (
-            compute_alignment_homography,
-            align_fov_with_padding,
-            align_fov_crop,
-            align_max_overlap,
-        )
-
         log_debug(f"_apply_stereo_alignment called with mode={mode}", "ALIGN")
 
         # Get calibration data
-        cd = self.state.cache_data
-        lwir_matrices = cd.get("_matrices", {}).get("lwir")
-        vis_matrices = cd.get("_matrices", {}).get("visible")
-        extrinsic = cd.get("_extrinsic")
+        lwir_matrices = self.session.calibration_matrices("lwir")
+        vis_matrices = self.session.calibration_matrices("visible")
+        extrinsic = self.session.calibration_extrinsic
 
         log_debug(f"Matrices available: lwir={lwir_matrices is not None}, vis={vis_matrices is not None}, ext={extrinsic is not None}", "ALIGN")
 
         if not lwir_matrices or not vis_matrices or not extrinsic:
             log_debug("Missing calibration data for alignment", "ALIGN")
-            return (lwir_pixmap, vis_pixmap)
+            return (lwir_pixmap, vis_pixmap, None)
 
         # Get calibration sizes
         lwir_size_raw = lwir_matrices.get("image_size")
@@ -672,8 +632,8 @@ class OverlayOrchestrator(QObject):
             # Compute and cache homography LWIR → Visible
             homography = compute_alignment_homography(
                 lwir_matrices, vis_matrices,
-                extrinsic.get("rotation") or extrinsic.get("R"),
-                extrinsic.get("translation") or extrinsic.get("T"),
+                extrinsic["rotation"],
+                extrinsic["translation"],
                 lwir_calib_size,
                 source_is_lwir=True,
                 parallax_h=effective_h,
@@ -690,7 +650,7 @@ class OverlayOrchestrator(QObject):
 
         if homography is None:
             log_debug("Failed to compute alignment homography", "ALIGN")
-            return (lwir_pixmap, vis_pixmap)
+            return (lwir_pixmap, vis_pixmap, None)
 
         # Apply alignment based on mode
         if mode == "fov_focus":
@@ -718,9 +678,6 @@ class OverlayOrchestrator(QObject):
                 vis_calib_size,
             )
 
-        # Store transform for use in corner overlays and other GUI elements
         if transform is not None:
-            self.state.cache_data["_alignment_transform"] = transform
-            log_debug(f"Stored alignment transform: output_size={transform.output_size}", "ALIGN")
-
-        return (lwir_aligned, vis_aligned)
+            log_debug(f"Alignment transform: output_size={transform.output_size}", "ALIGN")
+        return (lwir_aligned, vis_aligned, transform)

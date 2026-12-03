@@ -1,19 +1,22 @@
 """High-level cache and calibration persistence helpers."""
 from __future__ import annotations
 
+import threading
 import time
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from backend.dataset_layout import is_collection_dir
+from backend.services.calibration.calibration_entries import OUTLIER_CHANNELS
 from backend.utils.cache import (CacheData, DatasetCache,
-                                 deserialize_dataset_entry,
-                                 ensure_dataset_entry, load_cache, save_cache,
-                                 overrides_to_yaml, serialize_dataset_entry, touch_dataset,
-                                 trim_cache)
-from common.log_utils import log_debug, log_info, log_perf, log_warning
-from common.yaml_utils import load_yaml, save_yaml
+                                 ensure_dataset_entry, load_cache,
+                                 normalize_dataset_entry, save_cache,
+                                 overrides_to_yaml, serialize_calibration,
+                                 serialize_dataset_entry, touch_dataset, trim_cache)
+from common.log_utils import log_debug, log_error, log_info, log_perf, log_warning
+from common.yaml_utils import file_stamp, load_yaml, save_yaml
 from config import get_config
 
 if TYPE_CHECKING:
@@ -22,42 +25,68 @@ if TYPE_CHECKING:
 
 # Image labels cache (marks in unified format, reason_counts, overrides, archived)
 
+# yaml_utils.file_stamp of a dataset cache file as it was read (None: the file did not exist).
+DatasetStamp = Optional[Tuple[int, int, int]]
 
-def _is_collection(dataset_path: Path) -> bool:
-    """Check if a dataset path is actually a collection (has child datasets)."""
-    if not dataset_path.exists() or not dataset_path.is_dir():
-        return False
+# SaveOutcome.status values.
+SAVE_WRITTEN = "written"
+SAVE_CONFLICT = "conflict"  # changed on disk since it was read: the entry went to a conflict copy
+SAVE_REFUSED = "refused"    # an earlier save of this holder found a conflict: the entry went to
+                            # the holder's conflict copy again; no save of the file until a reload
+SAVE_FAILED = "failed"      # the file could not be written (save_yaml logged why)
 
-    # Check if any subdirectory is a dataset (has lwir and visible folders)
-    for entry in dataset_path.iterdir():
-        if not entry.is_dir():
-            continue
-        if (entry / "lwir").exists() and (entry / "visible").exists():
-            return True
-    return False
+
+@dataclass(frozen=True)
+class SaveOutcome:
+    """What save_dataset_cache_file did. conflict_path is the conflict copy this save wrote
+    (conflict/refused; None when it could not be written)."""
+    status: str
+    cache_path: Path
+    conflict_path: Optional[Path] = None
 
 
 @dataclass(frozen=True)
 class CachePersistPayload:
-    cache_data: CacheData
-    dataset_cache_path: Optional[Path]
+    """A dataset cache write. The global app cache is never part of it: CacheService.save()
+    writes that on the UI thread when the recents or preferences change.
+
+    base is the holder's read of the file the entry comes from (see save_dataset_cache_file);
+    every payload of one holder shares it, so a conflict found by one save refuses the others.
+    """
+    dataset_cache_path: Path
     dataset_entry: DatasetCache
+    base: "SaveBase"
 
 
 class CacheService:
-    """Encapsulate signature/calibration persistence and dataset bookkeeping."""
+    """Encapsulate signature/calibration persistence and dataset bookkeeping.
 
-    def __init__(self) -> None:
-        t = time.perf_counter()
-        self._cache: CacheData = load_cache()
-        log_perf(f"load_cache {time.perf_counter() - t:.3f}s")
+    ``app_cache`` selects whether the service uses the global app cache
+    (~/.config/multispectral_viewer/cache.yaml: recents, last dataset, preferences). Only the
+    GUI's own session opts in. Headless services (workspace, collection and batch operations,
+    CLIs) never load or save it: they read and write only the dataset cache files, and their
+    preferences live in memory.
+    """
+
+    def __init__(self, app_cache: bool = False) -> None:
+        self._app_cache = app_cache
+        if app_cache:
+            t = time.perf_counter()
+            self._cache: CacheData = load_cache()
+            log_perf(f"load_cache {time.perf_counter() - t:.3f}s")
+        else:
+            self._cache = {}
 
         self._dataset_path: Optional[str] = None
         self._dataset_cache_path: Optional[Path] = None
         self._dataset_entry: DatasetCache = empty_dataset_entry()
+        self._dataset_base = SaveBase(None)  # this holder's read of the dataset cache file
         self._workspace_root: Optional[Path] = None  # Workspace root to exclude from recent
-        if "dataset_kinds" not in self._cache or not isinstance(self._cache.get("dataset_kinds"), dict):
-            self._cache["dataset_kinds"] = {}
+
+    @property
+    def workspace_root(self) -> Optional[Path]:
+        """The GUI's workspace root (DatasetSession.workspace_root reads it from here)."""
+        return self._workspace_root
 
     def set_workspace_root(self, workspace_root: Optional[Path]) -> None:
         """Set workspace root to exclude from recent history."""
@@ -67,64 +96,53 @@ class CacheService:
     # Lifecycle helpers
     # ------------------------------------------------------------------
     def set_active_dataset(self, dataset_path: Optional[Path]) -> None:
-        self._dataset_path = str(dataset_path) if dataset_path else None
-        if self._dataset_path:
-            # Don't record workspace root in recent history
-            if self._workspace_root and dataset_path and dataset_path == self._workspace_root:
-                log_debug(f"Skipping workspace root {dataset_path.name} from recent history", "CACHE")
-                self._dataset_cache_path = Path(self._dataset_path) / get_config().dataset_cache_filename
-                self._dataset_entry = load_dataset_cache_file(self._dataset_cache_path)
-                return
-
-            # Determine what to record in recent history
-            # Priority: If loading a collection directly, record it.
-            # If loading a child dataset, record its parent collection.
-            path_to_record = self._dataset_path
-            if dataset_path:
-                parent = dataset_path.parent
-                is_parent_workspace = self._workspace_root and parent == self._workspace_root
-
-                # Case 1: Loading a collection directly (current path IS a collection)
-                if _is_collection(dataset_path):
-                    path_to_record = str(dataset_path)
-                    log_debug(f"Recording collection {dataset_path.name} (loaded directly)", "CACHE")
-                # Case 2: Loading a child dataset whose parent is a collection
-                elif parent and parent != dataset_path and _is_collection(parent) and not is_parent_workspace:
-                    path_to_record = str(parent)
-                    log_debug(f"Recording collection {parent.name} instead of child {dataset_path.name}", "CACHE")
-                # Case 3: Loading a standalone dataset
-                else:
-                    log_debug(f"Recording standalone dataset {dataset_path.name}", "CACHE")
-
-            self._cache["last_dataset"] = path_to_record
-            ensure_dataset_entry(self._cache, path_to_record)
-            touch_dataset(self._cache, path_to_record)
-            trim_cache(self._cache)
-            self._dataset_cache_path = Path(self._dataset_path) / get_config().dataset_cache_filename
-            self._dataset_entry = load_dataset_cache_file(self._dataset_cache_path)
-
-            # If image_labels.yaml doesn't exist but .summary_cache.yaml does, load sweep_flags from summary cache
-            config = get_config()
-            if not self._dataset_entry or not self._dataset_entry.get("sweep_flags"):
-                summary_cache_path = Path(self._dataset_path) / config.summary_cache_filename
-                if summary_cache_path.exists():
-                    summary_data = load_dataset_cache_file(summary_cache_path)
-                    if summary_data and isinstance(summary_data, dict):
-                        # Merge sweep_flags from summary into entry
-                        sweep_flags = summary_data.get("sweep_flags", {})
-                        if sweep_flags and any(sweep_flags.values()):  # Only if there are actual flags set
-                            if not self._dataset_entry:
-                                self._dataset_entry = empty_dataset_entry()
-                            if not self._dataset_entry.get("sweep_flags"):
-                                self._dataset_entry["sweep_flags"] = {}
-                            self._dataset_entry["sweep_flags"].update(sweep_flags)
-                            log_debug(f"Loaded sweep_flags from summary: {sweep_flags}", "CACHE")
-
-            # Persist changes to recent datasets
-            self.save()
-        else:
+        if not dataset_path:
+            self._dataset_path = None
             self._dataset_cache_path = None
             self._dataset_entry = empty_dataset_entry()
+            self._dataset_base = SaveBase(None)
+            return
+
+        self._dataset_path = str(dataset_path)
+        self._dataset_cache_path = dataset_path / get_config().dataset_cache_filename
+        self._dataset_entry, stamp = load_dataset_cache_file(self._dataset_cache_path)
+        # A new read: a new base, which saves again even if the previous one had a conflict.
+        self._dataset_base = SaveBase(stamp)
+        # Don't record workspace root in recent history
+        if self._workspace_root and dataset_path == self._workspace_root:
+            log_debug(f"Skipping workspace root {dataset_path.name} from recent history", "CACHE")
+            return
+
+        if self._app_cache:
+            self._record_recent(dataset_path)
+
+    def _record_recent(self, dataset_path: Path) -> None:
+        """Record the opened path as last dataset and in the recents, then persist them."""
+        # Determine what to record in recent history
+        # Priority: If loading a collection directly, record it.
+        # If loading a child dataset, record its parent collection.
+        path_to_record = str(dataset_path)
+        parent = dataset_path.parent
+        is_parent_workspace = self._workspace_root and parent == self._workspace_root
+
+        # Case 1: Loading a collection directly (current path IS a collection)
+        if is_collection_dir(dataset_path):
+            log_debug(f"Recording collection {dataset_path.name} (loaded directly)", "CACHE")
+        # Case 2: Loading a child dataset whose parent is a collection
+        elif (parent and parent != dataset_path and not is_parent_workspace
+              and is_collection_dir(parent)):
+            path_to_record = str(parent)
+            log_debug(f"Recording collection {parent.name} instead of child {dataset_path.name}", "CACHE")
+        # Case 3: Loading a standalone dataset
+        else:
+            log_debug(f"Recording standalone dataset {dataset_path.name}", "CACHE")
+
+        self._cache["last_dataset"] = path_to_record
+        ensure_dataset_entry(self._cache, path_to_record)
+        touch_dataset(self._cache, path_to_record)
+        trim_cache(self._cache)
+        # Persist changes to recent datasets
+        self.save()
 
     def set_dataset_note(self, dataset_path: Path, note: str) -> None:
         """Keep the active entry's note in step with a note saved to the dataset cache file.
@@ -140,32 +158,6 @@ class CacheService:
     def last_dataset(self) -> Optional[str]:
         value = self._cache.get("last_dataset")
         return value if isinstance(value, str) else None
-
-    def record_dataset_kind(self, dataset_path: Path, kind: str) -> None:
-        kinds = self._cache.get("dataset_kinds")
-        if not isinstance(kinds, dict):
-            kinds = {}
-            self._cache["dataset_kinds"] = kinds
-        kinds[str(dataset_path)] = kind
-        self.save()  # Persist changes
-
-    def dataset_kind(self, dataset_path: Path) -> str:
-        """Get dataset kind. Returns 'dataset', 'collection', or 'unknown'."""
-        kinds = self._cache.get("dataset_kinds")
-        if not isinstance(kinds, dict):
-            return "unknown"
-        value = kinds.get(str(dataset_path))
-        return value if isinstance(value, str) else "unknown"
-
-    def set_dataset_kind(self, dataset_path: Path, kind: str) -> None:
-        """Set dataset kind ('dataset' or 'collection') in memory WITHOUT persisting.
-
-        Differs from record_dataset_kind (which calls save()); used by tests that
-        must seed the kind without writing the global cache to disk.
-        """
-        if "dataset_kinds" not in self._cache:
-            self._cache["dataset_kinds"] = {}
-        self._cache["dataset_kinds"][str(dataset_path)] = kind
 
     def _ensure_preferences(self) -> Dict[str, Any]:
         prefs = self._cache.get("preferences")
@@ -207,10 +199,13 @@ class CacheService:
             pass
         if self._dataset_path == path_str:
             self._dataset_entry = empty_dataset_entry()
+            self._dataset_base = SaveBase(file_stamp(cache_file))
         self.save()
 
     def save(self) -> None:
-        save_cache(self._cache)
+        """Persist the global app cache; headless services keep it in memory only."""
+        if self._app_cache:
+            save_cache(self._cache)
 
     def recent_datasets(self, limit: int = 5) -> List[str]:
         datasets = self._cache.get("datasets")
@@ -226,7 +221,7 @@ class CacheService:
                 continue
             parent = path.parent
             is_parent_workspace = self._workspace_root and parent == self._workspace_root
-            if parent and _is_collection(parent) and not is_parent_workspace:
+            if parent and not is_parent_workspace and is_collection_dir(parent):
                 continue
             if self._workspace_root and path == self._workspace_root:
                 continue
@@ -248,17 +243,9 @@ class CacheService:
         archived_entries: Dict[str, Dict[str, Any]],
         total_pairs: int,
     ) -> None:
-        """Snapshot state to cache. Uses ViewerState.cache_data as single source of truth."""
+        """Snapshot state to the dataset cache entry. Uses ViewerState.cache_data as single source of truth."""
         if not self._dataset_path:
             return
-
-        entry = ensure_dataset_entry(self._cache, self._dataset_path)
-        if isinstance(self._dataset_entry, dict) and isinstance(self._dataset_entry.get("note"), str):
-            entry["note"] = self._dataset_entry.get("note", "")
-        self._write_snapshot_entry(entry, state, archived_entries, total_pairs)
-        touch_dataset(self._cache, self._dataset_path)
-        trim_cache(self._cache)
-        self._cache["last_dataset"] = self._dataset_path
 
         if self._dataset_cache_path:
             dataset_entry = deepcopy(self._dataset_entry) if self._dataset_entry else empty_dataset_entry()
@@ -287,31 +274,31 @@ class CacheService:
         if manual_count > 0 or auto_count > 0:
             log_info(f"Saving marks: {total_marks} total ({manual_count} manual, {auto_count} auto)", "CACHE")
 
-        # Calibration (serialize the whole calibration dict, preserving auto flag)
+        # Calibration (types normalized, runtime keys such as corners dropped, other keys kept)
         calib_raw = cd.get("calibration", {})
         serialized_calib = serialize_calibration(calib_raw)
         entry["calibration"] = serialized_calib
 
         # Log calibration outliers for debugging
-        outlier_counts = {"lwir": 0, "visible": 0, "stereo": 0}
+        outlier_counts = {ch: 0 for ch in OUTLIER_CHANNELS}
         for base_entry in serialized_calib.values():
             if isinstance(base_entry, dict):
                 outlier_dict = base_entry.get("outlier", {})
                 if isinstance(outlier_dict, dict):
-                    for ch in ("lwir", "visible", "stereo"):
+                    for ch in OUTLIER_CHANNELS:
                         if outlier_dict.get(ch):
                             outlier_counts[ch] += 1
         total_calib = len(serialized_calib)
         if total_calib > 0:
-            log_info(f"Saving calibration: {total_calib} entries, outliers: lwir={outlier_counts['lwir']} visible={outlier_counts['visible']} stereo={outlier_counts['stereo']}", "CACHE")
+            counts = " ".join(f"{ch}={count}" for ch, count in outlier_counts.items())
+            log_info(f"Saving calibration: {total_calib} entries, outliers: {counts}", "CACHE")
 
         # NOTE: reproj_errors and extrinsic_errors are NOT persisted here - both are
         # regenerated from the dedicated .calibration_errors_cached.yaml on load (single source).
 
         # Other fields
-        # The global cache is saved as is (no serialize step), so convert here with the cache.py helper.
         entry["overrides"] = overrides_to_yaml(cd["overrides"])
-        entry["archived"] = serialize_archived_entries(archived_entries)
+        entry["archived"] = deepcopy(archived_entries)
         entry["total_pairs"] = int(total_pairs)
 
         sweep_flags = cd.get("sweep_flags")
@@ -319,287 +306,23 @@ class CacheService:
             entry["sweep_flags"] = dict(sweep_flags)
 
 
-    def build_persist_payload(self) -> CachePersistPayload:
-        cache_copy = deepcopy(self._cache)
-        entry_copy = deepcopy(self._dataset_entry)
-        return CachePersistPayload(cache_copy, self._dataset_cache_path, entry_copy)
-
-    def get_last_collection(self) -> Optional[str]:
-        value = self.get_preference("last_collection")
-        return value if isinstance(value, str) else None
-
-    def set_last_collection(self, collection_path: Optional[Path]) -> None:
-        self.set_preference("last_collection", str(collection_path) if collection_path else None)
-
-    def recent_collections(self, limit: int = 5) -> List[str]:
-        raw = self.get_preference("recent_collections", [])
-        if not isinstance(raw, list):
-            return []
-        entries = [p for p in raw if isinstance(p, str)]
-        return entries[:limit]
-
-    def touch_collection(self, collection_path: Path, *, limit: int = 10) -> None:
-        prefs = self._ensure_preferences()
-        raw = prefs.get("recent_collections")
-        entries: List[str] = []
-        if isinstance(raw, list):
-            entries = [p for p in raw if isinstance(p, str)]
-        path_str = str(collection_path)
-        entries = [p for p in entries if p != path_str]
-        entries.insert(0, path_str)
-        entries = entries[: max(1, int(limit))]
-        prefs["recent_collections"] = entries
-        prefs["last_collection"] = path_str
-        self.save()
-
-
-# ----------------------------------------------------------------------
-# Serialization helpers
-# ----------------------------------------------------------------------
-# TODO(refactor): Reduce serialization to only complex types (bytes, numpy)
-# Simple dicts (marks, reason_counts, etc) should be used directly with type validation
-
-
-def _deserialize_hex_to_bytes(data: Any) -> Optional[bytes]:
-    """Helper: Deserialize hex string to bytes."""
-    if isinstance(data, str):
-        try:
-            return bytes.fromhex(data)
-        except ValueError:
+    def build_persist_payload(self) -> Optional[CachePersistPayload]:
+        """The open dataset's entry to save; None when no dataset is open."""
+        if self._dataset_cache_path is None:
             return None
-    return None
+        return CachePersistPayload(self._dataset_cache_path, deepcopy(self._dataset_entry), self._dataset_base)
 
-
-def deserialize_signatures(raw: Any) -> Dict[str, Dict[str, Optional[bytes]]]:
-    """✅ NECESSARY: Handles bytes type (hex -> bytes)."""
-    cache: Dict[str, Dict[str, Optional[bytes]]] = {}
-    if not isinstance(raw, dict):
-        return cache
-    for base, bucket in raw.items():
-        if not isinstance(base, str) or not isinstance(bucket, dict):
-            continue
-        decoded: Dict[str, Optional[bytes]] = {}
-        for type_dir, value in bucket.items():
-            if not isinstance(type_dir, str):
-                continue
-            decoded[type_dir] = _deserialize_hex_to_bytes(value) if value else None
-        if decoded:
-            cache[base] = decoded
-    return cache
-
-
-def serialize_archived_entries(entries: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
-    """Serialize archived entries. Only corners need conversion (numpy arrays), rest passes through."""
-    payload: Dict[str, Any] = {}
-    for base, data in entries.items():
-        if not isinstance(base, str) or not isinstance(data, dict):
-            continue
-        # Pass through all fields, only serialize corners if present
-        entry = dict(data)  # shallow copy
-        if "calibration_corners" in entry:
-            entry["calibration_corners"] = _serialize_corners_bucket(entry.get("calibration_corners"))
-        payload[base] = entry
-    return payload
-
-
-def deserialize_archived_entries(raw: Any) -> Dict[str, Dict[str, Any]]:
-    """Deserialize archived entries. Only corners need conversion (numpy arrays), rest passes through."""
-    if not isinstance(raw, dict):
-        return {}
-    restored: Dict[str, Dict[str, Any]] = {}
-    for base, data in raw.items():
-        if not isinstance(base, str) or not isinstance(data, dict):
-            continue
-        # Pass through all fields, only deserialize corners if present
-        entry = dict(data)  # shallow copy
-        if "calibration_corners" in entry:
-            entry["calibration_corners"] = _deserialize_corners_bucket(entry.get("calibration_corners"))
-        restored[base] = entry
-    return restored
-
-
-def serialize_calibration(
-    calibration_dict: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Convert ViewerState calibration dict to YAML per-base dict structure.
-
-    Preserves: auto, outlier (nested dict), results
-    NOTE: Corners deliberately excluded - stored in calibration/*.yaml files separately.
-    NOTE: 'marked' field removed - presence in dict implies marked.
-    """
-    payload: Dict[str, Any] = {}
-
-    if not isinstance(calibration_dict, dict):
-        return payload
-
-    for base, entry in calibration_dict.items():
-        if not isinstance(base, str) or not isinstance(entry, dict):
-            continue
-        # Presence in dict = marked, so all entries should be serialized
-        # Only skip if it's an empty dict somehow
-        if not entry:
-            continue
-
-        # Extract outlier from nested dict format
-        outlier_dict = entry.get("outlier", {})
-        if isinstance(outlier_dict, dict):
-            outlier_lwir = bool(outlier_dict.get("lwir", False))
-            outlier_visible = bool(outlier_dict.get("visible", False))
-            outlier_stereo = bool(outlier_dict.get("stereo", False))
-        else:
-            outlier_lwir = False
-            outlier_visible = False
-            outlier_stereo = False
-
-        base_payload: Dict[str, Any] = {
-            "auto": bool(entry.get("auto", False)),
-            "outlier": {
-                "lwir": outlier_lwir,
-                "visible": outlier_visible,
-                "stereo": outlier_stereo,
-            },
-            "results": entry.get("results", {}),
-        }
-        if entry.get("has_interp"):
-            base_payload["has_interp"] = True
-        payload[base] = base_payload
-    return payload
-
-
-def deserialize_calibration(raw: Any) -> Dict[str, Dict[str, Any]]:
-    """Convert YAML per-base dict structure to ViewerState calibration dict.
-
-    Returns dict with structure: {base: {marked, auto, outlier: {...}, results}}
-    NOTE: Corners always loaded on-demand from calibration/*.yaml files.
-    NOTE: 'marked' is inferred from presence in dict (always True when entry exists).
-    """
-    calibration: Dict[str, Dict[str, Any]] = {}
-
-    if not isinstance(raw, dict):
-        return calibration
-
-    for base, entry in raw.items():
-        if not isinstance(base, str) or not isinstance(entry, dict):
-            continue
-
-        # Extract results if valid
-        entry_results = entry.get("results", {})
-        results = {}
-        if isinstance(entry_results, dict):
-            results = {
-                k: v for k, v in entry_results.items()
-                if k in ("lwir", "visible") and (isinstance(v, bool) or v is None)
-            }
-
-        # Extract outlier from nested dict format (new format only)
-        outlier_dict = entry.get("outlier", {})
-        if isinstance(outlier_dict, dict):
-            outlier = {
-                "lwir": bool(outlier_dict.get("lwir", False)),
-                "visible": bool(outlier_dict.get("visible", False)),
-                "stereo": bool(outlier_dict.get("stereo", False)),
-            }
-        else:
-            # Legacy format not supported - use defaults
-            outlier = {"lwir": False, "visible": False, "stereo": False}
-
-        # Presence in dict = marked (no explicit 'marked' field stored)
-        base_entry: Dict[str, Any] = {
-            "auto": bool(entry.get("auto", False)),
-            "outlier": outlier,
-            "results": results,
-        }
-        if entry.get("has_interp"):
-            base_entry["has_interp"] = True
-        calibration[base] = base_entry
-
-    # Log loaded calibration outliers for debugging
-    outlier_counts = {"lwir": 0, "visible": 0, "stereo": 0}
-    for base_entry in calibration.values():
-        outlier_dict = base_entry.get("outlier", {})
-        for ch in ("lwir", "visible", "stereo"):
-            if outlier_dict.get(ch):
-                outlier_counts[ch] += 1
-    if calibration:
-        log_debug(f"Loaded calibration: {len(calibration)} entries, outliers: lwir={outlier_counts['lwir']} visible={outlier_counts['visible']} stereo={outlier_counts['stereo']}", "CACHE")
-
-    return calibration
-
-
-def _serialize_corners_bucket(
-    bucket: Optional[Dict[str, Optional[List[List[float]]]]],
-) -> Dict[str, Any]:
-    if not isinstance(bucket, dict):
-        return {}
-    payload: Dict[str, Any] = {}
-    for type_dir, points in bucket.items():
-        if type_dir not in {"lwir", "visible"}:
-            continue
-        if not points:
-            payload[type_dir] = []
-            continue
-        serialized: List[List[float]] = []
-        for pair in points:
-            if (
-                isinstance(pair, list)
-                and len(pair) == 2
-                and all(isinstance(coord, (int, float)) for coord in pair)
-            ):
-                serialized.append([float(pair[0]), float(pair[1])])
-        payload[type_dir] = serialized
-    return payload
-
-
-def _deserialize_corners_bucket(raw: Any) -> Dict[str, Optional[List[List[float]]]]:
-    """Deserialize corner points. Uses List[List[float]] instead of tuples for YAML compatibility."""
-    if not isinstance(raw, dict):
-        return {}
-    bucket: Dict[str, Optional[List[List[float]]]] = {}
-    for type_dir, value in raw.items():
-        if type_dir not in {"lwir", "visible"}:
-            continue
-        if value is None:
-            bucket[type_dir] = None
-            continue
-        if not isinstance(value, list):
-            continue
-        points: List[List[float]] = []
-        for pair in value:
-            if (
-                isinstance(pair, list)
-                and len(pair) == 2
-                and all(isinstance(coord, (int, float)) for coord in pair)
-            ):
-                points.append([float(pair[0]), float(pair[1])])
-        bucket[type_dir] = points
-    return bucket
-
-
-def is_matrix3x3(value: Any) -> bool:
-    if not isinstance(value, (list, tuple)) or len(value) != 3:
-        return False
-    return all(
-        isinstance(row, (list, tuple))
-        and len(row) == 3
-        and all(isinstance(num, (int, float)) for num in row)
-        for row in value
-    )
-
-
-def is_distortion_vector(value: Any) -> bool:
-    if not isinstance(value, (list, tuple)) or not value:
-        return False
-    return all(isinstance(num, (int, float)) for num in value)
-
-
-def is_vector3(value: Any) -> bool:
-    if not isinstance(value, (list, tuple)) or len(value) != 3:
-        return False
-    return all(isinstance(num, (int, float)) for num in value)
+    def not_saving(self) -> Dict[Path, Optional[Path]]:
+        """The open dataset's cache file -> its conflict copy, when its saves are refused
+        after a conflict (SaveBase); empty otherwise. Never waits for a save in progress."""
+        base = self._dataset_base
+        if self._dataset_cache_path is None or not base.conflicted:
+            return {}
+        return {self._dataset_cache_path: base.conflict_path}
 
 
 def empty_dataset_entry() -> DatasetCache:
-    # Schema must match _normalize_dataset_entry (backend/utils/cache.py). The
+    # Schema must match normalize_dataset_entry (backend/utils/cache.py). The
     # 'signatures'/'matrices'/'extrinsic' keys were never read, persisted, or
     # produced by normalize — dropped to keep the empty and loaded shapes equal.
     return {
@@ -620,36 +343,131 @@ def empty_dataset_entry() -> DatasetCache:
     }
 
 
-def load_dataset_cache_file(cache_path: Path) -> DatasetCache:
-    """Load dataset cache file."""
+def load_dataset_cache_file(cache_path: Path) -> Tuple[DatasetCache, DatasetStamp]:
+    """Load a dataset cache file: its entry, and the file's stamp (taken before the read).
+
+    The holder of the entry keeps the stamp as its SaveBase, the base of the entry's saves
+    (save_dataset_cache_file).
+    """
+    stamp = file_stamp(cache_path)
     raw = load_yaml(cache_path)
     if raw=={} or raw is None:
-        return empty_dataset_entry()
-    return deserialize_dataset_entry(raw)
+        return empty_dataset_entry(), stamp
+    return normalize_dataset_entry(raw), stamp
 
 
-def save_dataset_cache_file(cache_path: Path, entry: DatasetCache) -> None:
+# A writer never replaces a dataset cache file whose current stamp it has not seen.
+# _own_writes: the stamp of this process's last write of each file (updated only on a write,
+# never on a read; keys are resolved paths). _SAVE_LOCK serialises the check-and-write of the
+# saves (held across the disk I/O) and guards _own_writes and every SaveBase's conflict state.
+_SAVE_LOCK = threading.Lock()
+_own_writes: Dict[Path, DatasetStamp] = {}
+
+
+class SaveBase:
+    """What one holder of a dataset cache entry read: the base of all the saves of that entry.
+
+    A holder is whatever keeps an entry in memory and saves it later: a CacheService (the
+    viewer's, a headless session's), a Collection for each child, a one-off read-change-save.
+    ``stamp`` is the file's stamp when the holder read it (load_dataset_cache_file).
+
+    ``conflicted``: a save of this holder found the file changed on disk by another program.
+    The file is kept; from then on every save of this holder is refused and rewrites the
+    holder's own conflict copy instead, so the copy always holds the holder's latest state.
+    ``conflict_path`` is that copy, None while it could not be written (the state then exists
+    only in memory). Only reading the file again gives the holder a new base that saves again:
+    no other holder's read or save clears a conflict.
+
+    Only save_dataset_cache_file changes it (under _SAVE_LOCK); reading the attributes never
+    waits for a save in progress, so the UI thread can ask.
+    """
+
+    __slots__ = ("stamp", "conflicted", "conflict_path", "_copy_target")
+
+    def __init__(self, stamp: DatasetStamp) -> None:
+        self.stamp = stamp
+        self.conflicted = False
+        self.conflict_path: Optional[Path] = None
+        self._copy_target: Optional[Path] = None  # the copy this holder rewrites, once chosen
+
+
+def save_dataset_cache_file(cache_path: Path, entry: DatasetCache, base: SaveBase) -> SaveOutcome:
+    """Save a dataset cache entry held since ``base`` was read, unless the file changed on disk.
+
+    The file on disk must still have base.stamp, or the stamp of this process's own last write
+    of it (another save of an entry this process holds). Otherwise another program changed it:
+    the file is kept, the entry is saved next to it as ``<name><dataset_conflict_infix><time>``
+    (hidden, no .yaml suffix, never replacing another conflict copy), base becomes conflicted
+    and the outcome is 'conflict'. Every later save with that base is 'refused' and rewrites
+    the same copy. The outcome's conflict_path is None when the copy could not be written.
+
+    Known gap: after an external change not yet seen by any save, a save made here from a
+    fresh read (a note saved in the workspace table, a workspace operation) becomes this
+    process's last write, so an older holder that has not conflicted yet passes the check and
+    replaces the external change.
+    """
+    key = cache_path.resolve()
     payload = serialize_dataset_entry(entry)
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return
-    try:
-        save_yaml(cache_path, payload, sort_keys=True)
-    except OSError:
-        return
+    with _SAVE_LOCK:
+        if base.conflicted:
+            return SaveOutcome(SAVE_REFUSED, cache_path, _write_conflict_copy(cache_path, base, payload))
+        on_disk = file_stamp(cache_path)
+        if on_disk != base.stamp and not (key in _own_writes and _own_writes[key] == on_disk):
+            base.conflicted = True
+            kept = _write_conflict_copy(cache_path, base, payload)
+            if kept is not None:
+                log_error(f"{cache_path} was changed by another program after it was read here. "
+                          f"It is kept as it is; the changes made here were saved to {kept.name}, "
+                          "and this file is not saved again until it is read again.", "CACHE")
+            else:
+                log_error(f"{cache_path} was changed by another program after it was read here. "
+                          "It is kept as it is, but the changes made here could NOT be saved to a "
+                          "conflict copy either: they exist only in memory, and this file is not "
+                          "saved again until it is read again.", "CACHE")
+            return SaveOutcome(SAVE_CONFLICT, cache_path, kept)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log_warning(f"Cannot create {cache_path.parent}: {exc}", "CACHE")
+            return SaveOutcome(SAVE_FAILED, cache_path)
+        if not save_yaml(cache_path, payload, sort_keys=True):
+            return SaveOutcome(SAVE_FAILED, cache_path)
+        _own_writes[key] = file_stamp(cache_path)
+        return SaveOutcome(SAVE_WRITTEN, cache_path)
 
+
+def _write_conflict_copy(cache_path: Path, base: SaveBase, payload: Dict[str, Any]) -> Optional[Path]:
+    """Write a conflicted holder's entry to its conflict copy (under _SAVE_LOCK); None if it failed.
+
+    The first copy of a holder gets a name no other file has; later ones rewrite it.
+    """
+    if base._copy_target is None:
+        config = get_config()
+        stem = f"{cache_path.name}{config.dataset_conflict_infix}{time.strftime(config.dataset_conflict_time_format)}"
+        target = cache_path.with_name(stem)
+        counter = 2
+        while target.exists():
+            target = cache_path.with_name(f"{stem}-{counter}")
+            counter += 1
+        base._copy_target = target
+    if save_yaml(base._copy_target, payload, sort_keys=True):
+        base.conflict_path = base._copy_target
+    else:
+        log_error(f"Could not save the changes made here to {base._copy_target}: they exist only in memory.", "CACHE")
+        base.conflict_path = None
+    return base.conflict_path
 
 
 __all__ = [
     "CachePersistPayload",
     "CacheService",
-    "deserialize_signatures",
-    "serialize_calibration",
-    "deserialize_calibration",
-    "is_matrix3x3",
-    "is_distortion_vector",
-    "is_vector3",
+    "DatasetStamp",
+    "SAVE_CONFLICT",
+    "SAVE_FAILED",
+    "SAVE_REFUSED",
+    "SAVE_WRITTEN",
+    "SaveBase",
+    "SaveOutcome",
     "empty_dataset_entry",
     "load_dataset_cache_file",
     "save_dataset_cache_file",

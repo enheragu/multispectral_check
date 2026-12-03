@@ -3,17 +3,24 @@ from __future__ import annotations
 
 import html
 import math
-import re
-from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from backend.services.calibration.calibration_report_cache import report_data
+from backend.services.calibration.calibration_resolver import (SQUARE_SIZE_FROM_APP, SQUARE_SIZE_FROM_FILE,
+                                                               SQUARE_SIZE_FROM_WORKSPACE, CalibrationFileRef,
+                                                               CalibrationReadError, CalibrationResolution,
+                                                               CalibrationSource, LoadedCalibration,
+                                                               effective_square_size_mm)
 from backend.utils.calibration_geometry import (
     apply_brown_conrady,
     euler_from_rotation,
     fov_degrees,
 )
-from common.yaml_utils import load_yaml, save_yaml
+from common.provenance import parse_iso
+from common.ui_messages import (MSG_CALIBRATION_REPORT_OWN, MSG_EXTRINSIC_STALE, calibration_broken_header,
+                                calibration_imported_header, calibration_inherited_header,
+                                calibration_source_name)
 from PyQt6.QtCore import Qt, QRect, QRectF, QSizeF, QUrl, QPointF, QMarginsF
 from PyQt6.QtGui import (
     QColor,
@@ -50,6 +57,14 @@ LWIR_CHART_COLOR = style.LWIR_CHART_QCOLOR
 VISIBLE_CHART_COLOR = style.VISIBLE_CHART_QCOLOR
 LWIR_CHART_FILL = style.LWIR_CHART_FILL_QCOLOR
 VISIBLE_CHART_FILL = style.VISIBLE_CHART_FILL_QCOLOR
+# The note on an extrinsic solved with other intrinsics: a warning, not an error.
+STALE_NOTE_COLOR = "#b35900"
+
+_SQUARE_SIZE_ORIGIN = {
+    SQUARE_SIZE_FROM_FILE: "from the calibration file",
+    SQUARE_SIZE_FROM_WORKSPACE: "from the workspace settings",
+    SQUARE_SIZE_FROM_APP: "app default",
+}
 
 
 def _summary_text(payload: dict, sample_str: str) -> str:
@@ -65,55 +80,117 @@ def _summary_text(payload: dict, sample_str: str) -> str:
     return text
 
 
+def _solved_text(updated_at: Any) -> str:
+    """A solve time (``updated_at`` as written) in local time; the raw text if it does not parse."""
+    if not updated_at or isinstance(updated_at, dict):
+        return "Not specified"
+    parsed = parse_iso(str(updated_at))
+    return parsed.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if parsed else str(updated_at)
+
+
+def _file_solved_text(ref: Optional[CalibrationFileRef]) -> str:
+    return _solved_text(ref.solved_at_raw) if ref is not None else "not solved"
+
+
+def _clear_layout(layout) -> None:
+    """Delete every widget of ``layout``, those of nested layouts (the button row) included."""
+    while layout.count():
+        item = layout.takeAt(0)
+        if item.widget() is not None:
+            item.widget().deleteLater()
+        elif item.layout() is not None:
+            _clear_layout(item.layout())
+            item.layout().deleteLater()
+
+
 class CalibrationCheckDialog(QDialog):
-    def __init__(
-        self,
-        parent,
-        matrices: Optional[Dict[str, dict]] = None,
-        extrinsic: Optional[Dict[str, dict]] = None,
-        intrinsic_path: Optional[Path] = None,
-        extrinsic_path: Optional[Path] = None,
-        dataset_paths: Optional[List[str]] = None,
-        dataset_path: Optional[Path] = None,
-    ) -> None:
+    """The Calibration Report of the calibration a dataset uses (``loaded``: the session's
+    LoadedCalibration, which carries its resolution)."""
+
+    def __init__(self, parent, loaded: LoadedCalibration) -> None:
         super().__init__(parent)
-        self.matrices = matrices or {}
-        self.extrinsic = extrinsic or {}
-        self.intrinsic_path = intrinsic_path
-        self.extrinsic_path = extrinsic_path
-        self.dataset_paths = dataset_paths or []
-        self.dataset_path = dataset_path
-        self.file_metadata = self._load_file_metadata()
         self.setWindowTitle("Calibration report")
         self.setMinimumWidth(style.DIALOG_REPORT_MIN_W)
-        self._report_data: dict = {}
+        self._set_data(loaded)
         self._build_ui()
 
-    def _load_report_data(self) -> None:
-        """Populate self._report_data from cache or by computing from corner files."""
-        if not self.dataset_path:
-            return
-        from config import APP_VERSION
-        from backend.services.calibration.calibration_report_cache import (
-            build_report_cache, load_report_cache,
-        )
-        updated_at = self.file_metadata.get("updated_at")
-        cached = load_report_cache(self.dataset_path, APP_VERSION, updated_at)
-        if cached is not None:
-            self._report_data = cached
-            return
-        # Cache missing or stale — build it now (also writes to disk)
-        build_report_cache(
-            dataset_path=self.dataset_path,
-            matrices=self.matrices,
-            file_metadata={**self.file_metadata, "updated_at": updated_at},
-        )
-        cached = load_report_cache(self.dataset_path, APP_VERSION, updated_at)
-        self._report_data = cached or {}
+    @property
+    def resolution(self) -> CalibrationResolution:
+        return self.loaded.resolution
+
+    def _set_data(self, loaded: LoadedCalibration) -> None:
+        self.loaded = loaded
+        self.matrices = loaded.matrices
+        self.extrinsic = loaded.extrinsic or {}
+        self._square_size_mm, self._square_size_note = self._square_size()
+        self._square_size_m = self._square_size_mm / 1000.0 if self._square_size_mm else None
+        self._report_data = self._load_report_data()
+
+    def _square_size(self) -> Tuple[Optional[float], str]:
+        """Square side in mm (effective_square_size_mm) and where it comes from, as text."""
+        if self.resolution.broken:
+            return None, "Not specified"
+        try:
+            square_size_mm, origin = effective_square_size_mm(self.loaded)
+        except CalibrationReadError as exc:
+            return None, f"Unknown: {exc}"
+        if square_size_mm is None:
+            return None, "Not specified"
+        return square_size_mm, f"{square_size_mm:g} mm ({_SQUARE_SIZE_ORIGIN[origin]})"
+
+    def _load_report_data(self) -> Dict[str, Any]:
+        """Chart data (calibration_report_cache.report_data), pose distances in metres when the
+        square size is known and in pattern squares otherwise."""
+        data = report_data(self.loaded) or {}
+        scale = self._square_size_m
+        if not data:
+            return {}
+
+        def _scaled(poses):
+            return [(tx, ty, d * scale if scale else d) for tx, ty, d in poses]
+
+        return {
+            "lwir_quads": data.get("lwir_quads") or [],
+            "vis_quads": data.get("vis_quads") or [],
+            "lwir_poses": _scaled(data.get("lwir_poses") or []),
+            "vis_poses": _scaled(data.get("vis_poses") or []),
+            "dist_unit": "m" if scale else "grid sq.",
+            "datasets": data.get("datasets") or [],
+        }
+
+    def _source_name(self) -> str:
+        """The dataset or collection the calibration comes from, as the workspace names it (its
+        folder name when it lies outside the workspace and the path is absolute), for the
+        "Datasets used" table cell ("—" when there is no name)."""
+        resolution = self.resolution
+        return calibration_source_name(resolution.source_dataset, resolution.source_dir) or "—"
+
+    def _header_lines(self) -> List[Tuple[str, Optional[str]]]:
+        """The report's header as (text, color or None) lines; the card and the PDF show the same."""
+        resolution = self.resolution
+        if resolution.broken:
+            text = calibration_broken_header(resolution.source.value, resolution.source_dataset,
+                                             resolution.problem, resolution.source_dir)
+            return [(text, style.TEXT_ERROR)]
+        if resolution.inherited:
+            lines = [(calibration_inherited_header(resolution.source.value, resolution.source_dataset,
+                                                   _file_solved_text(resolution.intrinsic),
+                                                   _file_solved_text(resolution.extrinsic),
+                                                   resolution.source_dir), None)]
+        elif resolution.source is CalibrationSource.IMPORTED:
+            lines = [(calibration_imported_header(resolution.source_dataset), None)]
+        else:
+            lines = [(MSG_CALIBRATION_REPORT_OWN, None)]
+        if resolution.extrinsic_stale:
+            lines.append((MSG_EXTRINSIC_STALE, STALE_NOTE_COLOR))
+        return lines
 
     def _build_ui(self) -> None:
-        self._load_report_data()
-        layout = QVBoxLayout(self)
+        # Not ``self.layout() or …``: a QLayout with no items is falsy (it defines __len__), so a
+        # rebuild would install a second layout that Qt rejects and leave the widgets unlaid out
+        layout = self.layout()
+        if layout is None:
+            layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(0)
 
@@ -125,39 +202,42 @@ class CalibrationCheckDialog(QDialog):
         card_layout.setContentsMargins(14, 14, 14, 14)
         card_layout.setSpacing(12)
 
-        header = QLabel("Latest computed calibration matrices and reprojection errors.")
-        header.setWordWrap(True)
-        header.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        # header.setStyleSheet("font-weight: 700; font-size: 13px; color: #0f1115;")
-        card_layout.addWidget(header)
+        for text, color in self._header_lines():
+            header = QLabel(text)
+            header.setWordWrap(True)
+            header.setTextFormat(Qt.TextFormat.PlainText)
+            header.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            if color:
+                header.setStyleSheet(f"color: {color}; font-weight: 600;")
+            card_layout.addWidget(header)
 
-        metadata_group = self._file_info_group()
-        if metadata_group:
-            card_layout.addWidget(style.section_heading_label("Calibration information:"))
-            card_layout.addWidget(metadata_group)
+        card_layout.addWidget(style.section_heading_label("Calibration information:"))
+        card_layout.addWidget(self._file_info_group())
 
-        card_layout.addWidget(style.section_heading_label("Intrinsic calibration:"))
-        card_layout.addWidget(self._intrinsic_group())
-        card_layout.addWidget(style.section_heading_label("Extrinsic calibration:"))
-        card_layout.addWidget(self._extrinsic_group())
+        # A broken calibration has no matrices or charts to show: only the problem
+        if not self.resolution.broken:
+            card_layout.addWidget(style.section_heading_label("Intrinsic calibration:"))
+            card_layout.addWidget(self._intrinsic_group())
+            card_layout.addWidget(style.section_heading_label("Extrinsic calibration:"))
+            card_layout.addWidget(self._extrinsic_group())
 
-        # Chessboard coverage charts
-        coverage_widget = self._chessboard_coverage_group()
-        if coverage_widget:
-            card_layout.addWidget(style.section_heading_label("Chessboard coverage:"))
-            card_layout.addWidget(coverage_widget)
+            # Chessboard coverage charts
+            coverage_widget = self._chessboard_coverage_group()
+            if coverage_widget:
+                card_layout.addWidget(style.section_heading_label("Chessboard coverage:"))
+                card_layout.addWidget(coverage_widget)
 
-        # Distortion map
-        distortion_widget = self._distortion_map_group()
-        if distortion_widget:
-            card_layout.addWidget(style.section_heading_label("Distortion map:"))
-            card_layout.addWidget(distortion_widget)
+            # Distortion map
+            distortion_widget = self._distortion_map_group()
+            if distortion_widget:
+                card_layout.addWidget(style.section_heading_label("Distortion map:"))
+                card_layout.addWidget(distortion_widget)
 
-        # Pattern pose diversity
-        pose_widget = self._pose_diversity_group()
-        if pose_widget:
-            card_layout.addWidget(style.section_heading_label("Calibration pattern pose diversity:"))
-            card_layout.addWidget(pose_widget)
+            # Pattern pose diversity
+            pose_widget = self._pose_diversity_group()
+            if pose_widget:
+                card_layout.addWidget(style.section_heading_label("Calibration pattern pose diversity:"))
+                card_layout.addWidget(pose_widget)
 
         card_layout.addStretch(1)
 
@@ -176,9 +256,7 @@ class CalibrationCheckDialog(QDialog):
         ver_label.setStyleSheet("color: #9099a8; font-size: 12px;")
         btn_row.addWidget(ver_label)
         btn_row.addStretch(1)
-        has_intrinsic = self.intrinsic_path and self.intrinsic_path.exists()
-        has_extrinsic = self.extrinsic_path and self.extrinsic_path.exists()
-        if has_intrinsic or has_extrinsic:
+        if not self.resolution.broken and self._calibration_files():
             open_button = QPushButton("Open calibration files")
             open_button.clicked.connect(self._open_calibration_files)
             btn_row.addWidget(open_button)
@@ -189,83 +267,53 @@ class CalibrationCheckDialog(QDialog):
 
         self.resize(style.DIALOG_REPORT_MIN_W + 40, 800)
 
-    def refresh_data(
-        self,
-        matrices: Optional[Dict[str, dict]],
-        extrinsic: Optional[Dict[str, dict]],
-        intrinsic_path: Optional[Path],
-        extrinsic_path: Optional[Path] = None,
-        dataset_paths: Optional[List[str]] = None,
-        dataset_path: Optional[Path] = None,
-    ) -> None:
-        self.matrices = matrices or {}
-        self.extrinsic = extrinsic or {}
-        self.intrinsic_path = intrinsic_path
-        self.extrinsic_path = extrinsic_path
-        self.dataset_paths = dataset_paths or []
-        self.dataset_path = dataset_path
-        self.file_metadata = self._load_file_metadata()
+    def refresh_data(self, loaded: LoadedCalibration) -> None:
+        self._set_data(loaded)
         self._rebuild_ui()
 
     def _rebuild_ui(self) -> None:
-        layout = self.layout()
-        if layout:
-            while layout.count():
-                item = layout.takeAt(0)
-                if item is None:
-                    break
-                widget = item.widget()
-                if widget:
-                    widget.deleteLater()
+        _clear_layout(self.layout())
         self._build_ui()
 
-    def _file_info_group(self) -> Optional[QWidget]:
-        # Show info if we have any metadata or dataset paths
-        if not self.file_metadata and not self.dataset_paths:
-            return None
+    def _calibration_files(self) -> List[Path]:
+        """The files the calibration was read from, those still on disk."""
+        refs = (self.resolution.intrinsic, self.resolution.extrinsic)
+        paths: List[Path] = []
+        for ref in refs:
+            if ref is not None and ref.path.exists() and ref.path not in paths:
+                paths.append(ref.path)
+        return paths
+
+    def _info_rows(self) -> List[Tuple[str, str]]:
+        """(label, value) rows of the 'Calibration information' section, for the card and the PDF."""
+        resolution = self.resolution
+        intrinsic, extrinsic = resolution.intrinsic, resolution.extrinsic
+        rows = [
+            ("Intrinsic file", intrinsic.path.name if intrinsic else "—"),
+            ("Extrinsic file", extrinsic.path.name if extrinsic else "—"),
+            ("Location", str(resolution.source_dir) if resolution.source_dir else "—"),
+            ("Computed", f"intrinsic {_file_solved_text(intrinsic)}; stereo {_file_solved_text(extrinsic)}"),
+            ("Pattern", self._format_pattern_label(self.loaded.pattern_size)),
+            ("Square side", self._square_size_note),
+        ]
+        # The datasets whose chessboards the calibration and the charts come from (not an
+        # imported file's: they are unknown; nor a broken one's: nothing is used)
+        if not resolution.broken and resolution.source in (
+                CalibrationSource.OWN, CalibrationSource.COLLECTION, CalibrationSource.WORKSPACE_DEFAULT):
+            children = self._report_data.get("datasets") or []
+            used = self._source_name() + (f" ({', '.join(children)})" if children else "")
+            rows.append(("Datasets used", used))
+        return rows
+
+    def _file_info_group(self) -> QWidget:
         panel, layout = style.make_panel("file_info_panel")
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
-
-        # Intrinsic file
-        intrinsic_name = self.file_metadata.get("intrinsic_file", "—")
-        intrinsic_label = QLabel(intrinsic_name)
-        intrinsic_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow(self._field_label("Intrinsic file"), intrinsic_label)
-
-        # Extrinsic file
-        extrinsic_name = self.file_metadata.get("extrinsic_file", "—")
-        extrinsic_label = QLabel(extrinsic_name)
-        extrinsic_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow(self._field_label("Extrinsic file"), extrinsic_label)
-
-        # Location (parent directory)
-        file_path = self.file_metadata.get("file_path", "—")
-        path_label = QLabel(file_path)
-        path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow(self._field_label("Location"), path_label)
-
-        # Timestamp
-        timestamp = QLabel(self._format_timestamp(self.file_metadata.get("updated_at")))
-        timestamp.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow(self._field_label("Computed"), timestamp)
-
-        # Pattern and square
-        pattern = QLabel(self._format_pattern_label(self.file_metadata.get("pattern_size")))
-        pattern.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow(self._field_label("Pattern"), pattern)
-        square = QLabel(self._format_square_label(self.file_metadata.get("square_size")))
-        square.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        form.addRow(self._field_label("Square side"), square)
-
-        # Datasets used (now inside calibration info section)
-        if self.dataset_paths:
-            datasets_text = ", ".join(Path(p).name for p in self.dataset_paths)
-            datasets_label = QLabel(datasets_text)
-            datasets_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            datasets_label.setWordWrap(True)
-            form.addRow(self._field_label("Datasets used"), datasets_label)
-
+        for name, value in self._info_rows():
+            label = QLabel(value)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            label.setWordWrap(True)
+            form.addRow(self._field_label(name), label)
         layout.addLayout(form)
         return panel
 
@@ -298,13 +346,12 @@ class CalibrationCheckDialog(QDialog):
             layout.addLayout(form)
             return panel
 
-        # Resolve square size → meters for unit-aware display (done first so frame_note can reference it)
-        square_size_m = self._resolve_square_size_m()
+        square_size_m = self._square_size_m
 
         if square_size_m:
             frame_note_text = (
                 "Extrinsic transform maps points from the LWIR camera frame into the visible camera frame. "
-                f"Translation converted to meters using the stored square size ({square_size_m * 1000:.1f} mm). "
+                f"Translation converted to meters using the square size ({square_size_m * 1000:.1f} mm). "
                 "Rotation shown as ZYX Euler angles."
             )
         else:
@@ -330,9 +377,7 @@ class CalibrationCheckDialog(QDialog):
         baseline_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow(self._field_label("Baseline (‖T‖)"), baseline_label)
 
-        updated = payload.get("updated_at")
-        updated_str = str(updated) if updated and not isinstance(updated, dict) else None
-        updated_label = QLabel(self._format_timestamp(updated_str))
+        updated_label = QLabel(_solved_text(payload.get("updated_at")))
         updated_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow(self._field_label("Computed"), updated_label)
 
@@ -541,26 +586,6 @@ class CalibrationCheckDialog(QDialog):
     # --- Shared extrinsic value computations (used by both the interactive panel and
     #     the PDF export, which render them differently) ---
 
-    def _resolve_square_size_m(self) -> Optional[float]:
-        """Chessboard square size in meters from file metadata, or None if unavailable.
-
-        Accepts a {"value", "unit"} dict (mm/cm/m) or a bare number (assumed mm).
-        """
-        sq_meta = self.file_metadata.get("square_size")
-        if isinstance(sq_meta, dict):
-            val = sq_meta.get("value")
-            unit = (sq_meta.get("unit") or "").lower()
-            if isinstance(val, (int, float)):
-                if unit == "mm":
-                    return float(val) / 1000.0
-                if unit == "cm":
-                    return float(val) / 100.0
-                if unit in ("m", "meters"):
-                    return float(val)
-        elif isinstance(sq_meta, (int, float)):
-            return float(sq_meta) / 1000.0  # bare number → assume mm
-        return None
-
     def _extrinsic_translation_text(self, translation, square_size_m: Optional[float]) -> str:
         if square_size_m:
             t_m = [v * square_size_m for v in translation]
@@ -608,7 +633,7 @@ class CalibrationCheckDialog(QDialog):
         def _mono(text: str) -> str:
             return f'<span style="font-family:monospace;">{text}</span>'
 
-        square_size_m = self._resolve_square_size_m()
+        square_size_m = self._square_size_m
 
         rows = ""
         samples = payload.get("samples", 0)
@@ -617,9 +642,7 @@ class CalibrationCheckDialog(QDialog):
         summary = f"Samples: {samples} used" + (f", {rejected} rejected" if rejected else "")
         rows += _row("Summary", _summary_text(payload, summary))
 
-        updated = payload.get("updated_at")
-        updated_str = str(updated) if updated and not isinstance(updated, dict) else None
-        rows += _row("Computed", self._format_timestamp(updated_str))
+        rows += _row("Computed", _solved_text(payload.get("updated_at")))
 
         baseline = payload.get("baseline")
         rows += _row("Baseline (‖T‖)", self._extrinsic_baseline_text(baseline, square_size_m))
@@ -648,7 +671,7 @@ class CalibrationCheckDialog(QDialog):
         import base64
         from PyQt6.QtCore import QBuffer, QIODevice
         from config import APP_VERSION
-        from datetime import date, datetime
+        from datetime import date
 
         def _pix_url(pix: QPixmap) -> str:
             buf = QBuffer()
@@ -672,50 +695,31 @@ class CalibrationCheckDialog(QDialog):
             )
 
         # ---- header metadata ----
-        cal_raw = self.file_metadata.get("updated_at", "")
-        try:
-            if cal_raw:
-                _c = re.sub(r'([+\-]\d{2}:\d{2})Z$', r'\1', cal_raw)
-                if _c.endswith('Z'):
-                    _c = _c[:-1] + '+00:00'
-                cal_date = datetime.fromisoformat(_c).strftime("%Y-%m-%d %H:%M")
-            else:
-                cal_date = ""
-        except Exception:
-            cal_date = cal_raw
-        pattern = self.file_metadata.get("pattern_size")
-        pattern_str = (
-            f"{pattern[0]}×{pattern[1]}"
-            if isinstance(pattern, (list, tuple)) and len(pattern) == 2 else ""
-        )
-        sq = self.file_metadata.get("square_size")
-        sq_str = (
-            f"{sq.get('value')} {sq.get('unit', '')}"
-            if isinstance(sq, dict) and sq.get("value") else ""
-        )
-        file_path = self.file_metadata.get("file_path", "")
-
+        # The intrinsic solve time, or the stereo one for an extrinsic-only calibration
+        solved_at = next((ref.solved_at for ref in (self.resolution.intrinsic, self.resolution.extrinsic)
+                          if ref is not None and ref.solved_at is not None), None)
+        pattern = self.loaded.pattern_size
         meta_parts = [f"Generated: {date.today()}", f"GUI v{APP_VERSION}"]
-        if cal_date:
-            meta_parts.append(f"Calibration: {cal_date}")
-        if pattern_str:
-            meta_parts.append(f"Pattern: {pattern_str}")
-        if sq_str:
-            meta_parts.append(f"Square: {sq_str}")
+        if solved_at is not None:
+            meta_parts.append(f"Calibration: {solved_at.astimezone().strftime('%Y-%m-%d %H:%M')}")
+        if pattern:
+            meta_parts.append(f"Pattern: {pattern[0]}×{pattern[1]}")
+        if self._square_size_mm:
+            meta_parts.append(f"Square: {self._square_size_mm:g} mm")
         meta_line = " &nbsp;&middot;&nbsp; ".join(meta_parts)
-        path_line = f'<br/><span style="font-size:7pt;">{file_path}</span>' if file_path else ""
+        source_dir = self.resolution.source_dir
+        path_line = (f'<br/><span style="font-size:7pt;">{html.escape(str(source_dir))}</span>'
+                     if source_dir else "")
+
+        # ---- report header (same lines as the card) ----
+        header_html = "".join(
+            f'<p style="{f"color:{color}; font-weight:bold;" if color else ""}">'
+            f'{html.escape(text).replace(chr(10), "<br/>")}</p>'
+            for text, color in self._header_lines()
+        )
 
         # ---- calibration information ----
-        info_rows = ""
-        info_rows += _row("Intrinsic file", self.file_metadata.get("intrinsic_file", "—"))
-        info_rows += _row("Extrinsic file", self.file_metadata.get("extrinsic_file", "—"))
-        if file_path:
-            info_rows += _row("Location", file_path)
-        info_rows += _row("Computed", self._format_timestamp(cal_raw))
-        info_rows += _row("Pattern", self._format_pattern_label(pattern))
-        info_rows += _row("Square side", self._format_square_label(sq))
-        if self.dataset_paths:
-            info_rows += _row("Datasets used", ", ".join(Path(p).name for p in self.dataset_paths))
+        info_rows = "".join(_row(name, html.escape(value)) for name, value in self._info_rows())
 
         # ---- intrinsic calibration ----
         def _channel_rows(key: str, title: str) -> str:
@@ -822,13 +826,8 @@ class CalibrationCheckDialog(QDialog):
             f" td.lbl {{ font-weight: bold; color: {style.TEXT_TITLE}; }}"
         )
 
-        return (
-            f'<!DOCTYPE html><html><head><meta charset="utf-8"><style>{css}</style></head><body>'
-            f'<p style="color:#9099a8; font-size:8pt; padding-bottom:3pt; margin-bottom:6pt;'
-            f' border-bottom:1px solid #c0c6d0;">{meta_line}{path_line}</p>'
-            f'<h2>Calibration Report</h2>'
-            f'<h3>Calibration information</h3>'
-            f'{_panel(f"<table class=\'data\' width=\'100%\' cellspacing=\'0\'>{info_rows}</table>")}'
+        # A broken calibration has no matrices or charts to show: only the problem
+        calibration_html = "" if self.resolution.broken else (
             f'<h3>Intrinsic calibration</h3>'
             f'{_panel(f"<table class=\'data\' width=\'100%\' cellspacing=\'0\'>{intr_rows}</table>")}'
             f'<h3>Extrinsic calibration</h3>'
@@ -836,6 +835,17 @@ class CalibrationCheckDialog(QDialog):
             f'{coverage_html}'
             f'{distortion_html}'
             f'{pose_html}'
+        )
+
+        return (
+            f'<!DOCTYPE html><html><head><meta charset="utf-8"><style>{css}</style></head><body>'
+            f'<p style="color:#9099a8; font-size:8pt; padding-bottom:3pt; margin-bottom:6pt;'
+            f' border-bottom:1px solid #c0c6d0;">{meta_line}{path_line}</p>'
+            f'<h2>Calibration Report</h2>'
+            f'{header_html}'
+            f'<h3>Calibration information</h3>'
+            f'{_panel(f"<table class=\'data\' width=\'100%\' cellspacing=\'0\'>{info_rows}</table>")}'
+            f'{calibration_html}'
             f'</body></html>'
         )
 
@@ -859,70 +869,14 @@ class CalibrationCheckDialog(QDialog):
         getattr(doc, "print")(printer)
 
     def _open_calibration_files(self) -> None:
-        """Open both calibration files in external editor."""
-        if self.intrinsic_path and self.intrinsic_path.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.intrinsic_path.resolve())))
-        if self.extrinsic_path and self.extrinsic_path.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.extrinsic_path.resolve())))
-
-    def _load_file_metadata(self) -> Dict[str, Any]:
-        metadata: Dict[str, Any] = {}
-
-        # Load intrinsic metadata
-        if self.intrinsic_path and self.intrinsic_path.exists():
-            payload = load_yaml(self.intrinsic_path)
-            if payload:
-                metadata["intrinsic_file"] = self.intrinsic_path.name
-                metadata["file_path"] = str(self.intrinsic_path.parent)
-                metadata["pattern_size"] = payload.get("pattern_size")
-                metadata["square_size"] = payload.get("square_size") or payload.get("square_length")
-                metadata["updated_at"] = payload.get("updated_at")
-            else:
-                metadata["intrinsic_file"] = self.intrinsic_path.name + " (error reading)"
-
-        # Load extrinsic metadata
-        if self.extrinsic_path and self.extrinsic_path.exists():
-            payload = load_yaml(self.extrinsic_path)
-            if payload:
-                metadata["extrinsic_file"] = self.extrinsic_path.name
-                # Use extrinsic timestamp if intrinsic didn't have one
-                if not metadata.get("updated_at"):
-                    metadata["updated_at"] = payload.get("updated_at")
-                if not metadata.get("file_path"):
-                    metadata["file_path"] = str(self.extrinsic_path.parent)
-            else:
-                metadata["extrinsic_file"] = self.extrinsic_path.name + " (error reading)"
-
-        return metadata
-
-    def _format_timestamp(self, raw: Optional[str]) -> str:
-        if not raw or not isinstance(raw, str):
-            return "Not specified"
-        try:
-            # Normalize malformed "+00:00Z" (offset + trailing Z) before parsing
-            cleaned = re.sub(r'([+\-]\d{2}:\d{2})Z$', r'\1', raw)
-            if cleaned.endswith('Z'):
-                cleaned = cleaned[:-1] + '+00:00'
-            parsed = datetime.fromisoformat(cleaned)
-            local_dt = parsed.astimezone()
-            return local_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
-        except Exception:  # noqa: BLE001
-            return raw
+        """Open the calibration files in the external editor."""
+        for path in self._calibration_files():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
     def _format_pattern_label(self, pattern: Optional[Any]) -> str:
         if isinstance(pattern, (list, tuple)) and len(pattern) == 2:
             cols, rows = pattern
             return f"{cols} × {rows} corners"
-        return "Not specified"
-
-    def _format_square_label(self, value: Optional[Any]) -> str:
-        if isinstance(value, dict):
-            magnitude = value.get("value")
-            unit = value.get("unit", "units")
-            if isinstance(magnitude, (int, float)):
-                return f"{magnitude:.3f} {unit}"
-        if isinstance(value, (int, float)):
-            return f"{value:.3f} units"
         return "Not specified"
 
 

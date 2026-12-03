@@ -7,7 +7,6 @@ exactly as "Delete selected pairs" (DatasetSession.delete_marked_entries) does.
 import pytest
 
 pytest.importorskip("PyQt6")
-pytest.importorskip("cv2")
 
 import viewer_harness as vh
 from backend.services.dataset_session import DatasetSession

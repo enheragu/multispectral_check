@@ -9,6 +9,29 @@ import tempfile
 # that build a QApplication use the offscreen platform unless one is set already.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from common.opencv_runtime import disable_opencl  # noqa: E402
+
+disable_opencl()  # as the app does, before anything imports cv2: no test runs OpenCV on the GPU
+
+from backend.services import dataset_lock  # noqa: E402
+from backend.utils import table_writer  # noqa: E402
+from viewer_harness import point_app_home  # noqa: E402 - after the Qt platform is chosen
+import backend.utils.cache as _app_cache  # noqa: E402
+
+
+def _file_state(path):
+    """(exists, mtime_ns, size) of a file, to notice any write to it."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return (False, None, None)
+    return (True, stat.st_mtime_ns, stat.st_size)
+
+
+# The developer's real app cache, read before any test patches HOME or CACHE_FILE.
+_REAL_APP_CACHE = _app_cache.CACHE_FILE
+_REAL_APP_CACHE_STATE = _file_state(_REAL_APP_CACHE)
+
 
 def pytest_configure(config):
     """Registrar marcadores personalizados."""
@@ -22,6 +45,60 @@ def tmp_path():
     """Directorio temporal para tests."""
     with tempfile.TemporaryDirectory() as tmpdir:
         yield Path(tmpdir)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def real_app_cache_untouched():
+    """Fail the run if any test wrote the developer's real app cache (isolated_app_home must hold)."""
+    yield
+    if _file_state(_REAL_APP_CACHE) != _REAL_APP_CACHE_STATE:
+        pytest.fail(f"The real app cache {_REAL_APP_CACHE} changed during the test run "
+                    "(a test escaped isolated_app_home, or a viewer running meanwhile saved it)", pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def isolated_app_home(tmp_path, monkeypatch):
+    """No test reads or writes the developer's real ~/.config cache: HOME goes to tmp_path."""
+    point_app_home(tmp_path, monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def isolated_table_logs(tmp_path, monkeypatch):
+    """Table logs (workspace sweep summary, calibration outliers) go to tmp_path, not src/logs/.
+
+    The default is patched on the function object itself, so the modules that imported the
+    function by name use it too.
+    """
+    monkeypatch.setitem(table_writer.write_table_to_log.__kwdefaults__, "logs_dir", tmp_path / "logs")
+
+
+@pytest.fixture(autouse=True)
+def dataset_lock_holder():
+    """Tests take dataset locks as a viewer would (the viewer and CLIs name themselves at startup)."""
+    dataset_lock.set_process_holder("gui", "pytest")
+
+
+@pytest.fixture(autouse=True)
+def release_dataset_sessions():
+    """Each test ends like a process exit: every DatasetSession it made is reset, freeing its locks.
+
+    Not built on monkeypatch, so the reset runs after the test's own patches are undone.
+    """
+    from backend.services.dataset_session import DatasetSession
+    sessions = []  # strong references: a collected session would leave its locks registered
+    original_init = DatasetSession.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        sessions.append(self)
+
+    DatasetSession.__init__ = tracking_init
+    try:
+        yield
+    finally:
+        DatasetSession.__init__ = original_init
+        for session in sessions:
+            session.reset_state()
 
 
 @pytest.fixture

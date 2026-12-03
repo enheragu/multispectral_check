@@ -37,3 +37,50 @@ def test_never_opened_dataset_reports_its_pair_count(tmp_path: Path):
     stats = summary.to_stats()
     assert stats.total_pairs == 4
     assert stats.tagged_manual == 0 and stats.calibration_marked == 0
+
+
+def _write(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"png")
+
+
+def _pair_counts(ds: Path) -> tuple:
+    """Return the pair count from the handler, the workspace inspector and the loader."""
+    from backend.dataset_loader import DatasetLoader
+    from backend.services.dataset_handler import DatasetHandler
+    from backend.services.workspace_inspector import collect_dataset_info
+
+    handler_count = DatasetHandler(ds).load_summary(force_rebuild=True).to_stats().total_pairs
+    info = collect_dataset_info(ds)
+    assert info is not None
+    loader = DatasetLoader(str(ds))
+    loader.load_dataset()
+    return handler_count, info.stats.total_pairs, len(loader.image_bases)
+
+
+def test_nested_bases_count_the_same_everywhere(tmp_path: Path):
+    _ensure_qt()
+    ds = tmp_path / "ds"
+    for channel in ("lwir", "visible"):
+        _write(ds / channel / "0001.png")
+        _write(ds / channel / "seq_a" / "0001.png")  # same stem, other folder: another pair
+        _write(ds / channel / "seq_b" / "deep" / "0002.png")
+        _write(ds / channel / "to_delete" / "0009.png")  # trashed inside the channel: skipped
+    _write(ds / "visible" / "seq_a" / "0003.jpg")  # single-channel frame counts (union)
+    (ds / "lwir" / "seq_a" / "notes.txt").write_text("not an image")
+
+    assert _pair_counts(ds) == (4, 4, 4)
+
+
+def test_channel_prefix_is_stripped_only_for_its_own_channel(tmp_path: Path):
+    _ensure_qt()
+    from backend.dataset_loader import list_channel_bases
+
+    ds = tmp_path / "ds"
+    _write(ds / "lwir" / "lwir_0001.png")
+    _write(ds / "visible" / "0001.jpg")
+    assert _pair_counts(ds) == (1, 1, 1)
+
+    # A file carrying the other channel's prefix keeps it: it is not the same frame.
+    _write(ds / "lwir" / "visible_0002.png")
+    assert list_channel_bases(ds, "lwir") == {"0001", "visible_0002"}

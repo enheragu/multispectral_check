@@ -8,11 +8,9 @@ deterministic and Qt-free.
 """
 from pathlib import Path
 
+import cv2
 import numpy as np
-import pytest
 import yaml
-
-cv2 = pytest.importorskip("cv2")
 
 from config import get_config
 from backend.services.export.exporter import (
@@ -20,6 +18,7 @@ from backend.services.export.exporter import (
     ExportRequest,
     _count_total_image_units,
     _load_marked_bases,
+    _open_dataset,
     run_export,
 )
 from backend.services.export.image_pipeline import TransformParams
@@ -109,7 +108,7 @@ def test_count_total_image_units_excludes_marked(tmp_path):
     _make_dataset(ds, ["b1", "b2", "b3"], marks={"b2": "blurry"})
     req = _request(ds, tmp_path / "out")
     # 2 unmarked bases x 2 channels
-    assert _count_total_image_units(req) == 4
+    assert _count_total_image_units([_open_dataset(ds)], req.channels) == 4
 
 
 def test_export_info_records_the_parallax_applied_per_dataset(tmp_path):
@@ -125,7 +124,7 @@ def test_export_info_records_the_parallax_applied_per_dataset(tmp_path):
     result.datasets.append(DatasetReport(relative_path="ds", parallax_h_px=3.5, parallax_v_px=-1.0))
     result.datasets.append(DatasetReport(relative_path="no_parallax"))
 
-    _write_export_info(result.output_root, request, result, used_calibrations=[])
+    _write_export_info(result.output_root, request, result, calibrations={})
     info = yaml.safe_load((result.output_root / ".export_info.yaml").read_text())
 
     assert "parallax_h_px" not in info["parameters"]

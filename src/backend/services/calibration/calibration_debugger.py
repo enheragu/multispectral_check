@@ -1,4 +1,4 @@
-"""Builds calibration debug artifacts and readable status summaries."""
+"""Builds calibration debug artifacts (corner overlays of cached detections) and status summaries."""
 
 from __future__ import annotations
 
@@ -8,19 +8,17 @@ from typing import Any, Dict, List, Optional, Tuple
 from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import QColor, QPainter, QPixmap
 
+from backend.dataset_layout import CHANNEL_DIR_NAMES
 from backend.services.dataset_session import DatasetSession
-from backend.utils.calibration import (
-    CalibrationCorners,
-    CalibrationDebugBundle,
-    CalibrationResult,
-    analyze_pair,
-)
+from backend.utils.calibration import CalibrationCorners, CalibrationResult
 
-CHANNEL_ORDER = ("lwir", "visible")
+# One channel's overlay: detected, corners_found, expected_corners, refined, pixmap
+CalibrationDebugPayload = Dict[str, Any]
+CalibrationDebugBundle = Dict[str, Optional[CalibrationDebugPayload]]
 
 
 class CalibrationDebugger:
-    """Handle calibration analysis, status formatting, and debug artifact creation."""
+    """Status formatting and debug overlays of the detections already cached (never detects)."""
 
     def __init__(
         self,
@@ -33,23 +31,8 @@ class CalibrationDebugger:
         self.debug_dir_name = debug_dir_name
 
     # ------------------------------------------------------------------
-    # Analysis helpers
+    # Detection state
     # ------------------------------------------------------------------
-    def analyze(
-        self,
-        base: str,
-        debug_enabled: bool,
-    ) -> Tuple[CalibrationResult, CalibrationCorners, CalibrationDebugBundle]:
-        lwir_pixmap, vis_pixmap = self.session.load_raw_pixmaps(base)
-        results, corners, _, debug_bundle = analyze_pair(
-            base,
-            lwir_pixmap,
-            vis_pixmap,
-            self.chessboard_size,
-            debug=debug_enabled,
-        )
-        return results, corners, debug_bundle
-
     def needs_corner_refresh(
         self,
         results: Optional[CalibrationResult],
@@ -138,7 +121,7 @@ class CalibrationDebugger:
             return None, []
         lines = [f"[calibration-debug] {base}"]
         saved_paths: List[Path] = []
-        for channel in CHANNEL_ORDER:
+        for channel in CHANNEL_DIR_NAMES:
             payload = bundle.get(channel) if isinstance(bundle, dict) else None
             if not payload:
                 lines.append(f"  - {channel}: no frame")

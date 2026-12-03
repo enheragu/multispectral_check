@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-import cv2
-import numpy as np
 from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap
 
+from backend.dataset_layout import CHANNEL_DIR_NAMES
+from backend.services.labels.bbox_transform import DisplayMapping
 from backend.services.lru_index import LRUIndex
 from backend.utils.overlays import (
     draw_calibration_overlay,
@@ -19,9 +19,6 @@ from backend.utils.overlays import (
 )
 from common.reasons import REASON_STYLES
 from common.log_utils import log_debug
-
-if TYPE_CHECKING:
-    from backend.utils.stereo_alignment import AlignmentTransform
 
 # LabelOverlay: (display_name, x_center, y_center, width, height, color, is_projected, is_auto)
 # is_projected=True means label was computed from other channel, shown with dashed line
@@ -58,7 +55,7 @@ class OverlayWorkflow:
         bucket = self._overlay_cache.get(base)
         if not bucket:
             return False
-        for channel in ("lwir", "visible"):
+        for channel in CHANNEL_DIR_NAMES:
             entry = bucket.get(channel)
             if not entry or not entry.pixmap or entry.pixmap.isNull():
                 return False
@@ -94,6 +91,7 @@ class OverlayWorkflow:
         label_sig: Optional[Tuple[Any, ...]] = None,
         alignment_output_size: Optional[Tuple[int, int]] = None,
         corner_meta: Optional[List[float]] = None,
+        label_notice: Optional[str] = None,
     ) -> Tuple[Any, ...]:
         def _rounded_errors(errors: Optional[Dict[str, Optional[float]]]) -> Optional[Tuple[Tuple[str, float], ...]]:
             if not errors:
@@ -125,6 +123,7 @@ class OverlayWorkflow:
             _rounded_thresholds(thresholds),
             label_sig,
             alignment_output_size,
+            label_notice or "",
         )
 
     def _get_cached_overlay(
@@ -163,126 +162,17 @@ class OverlayWorkflow:
     def _transform_label_boxes(
         self,
         label_boxes: List[LabelOverlay],
-        channel: str,
-        alignment_transform: Optional["AlignmentTransform"],
-        original_size: Optional[Tuple[int, int]],
-        view_rectified: bool,
-        camera_matrix: Optional[Any],
-        distortion: Optional[Any],
-        display_size: Tuple[int, int],
+        mapping: DisplayMapping,
     ) -> List[LabelOverlay]:
-        """Transform label box coordinates for alignment and undistort.
+        """Map label boxes (stored, original-image coordinates) to the displayed image.
 
-        Labels are stored in normalized coordinates relative to the ORIGINAL image.
-        When alignment or undistort is active, we need to transform these coordinates
-        to match the displayed image.
-
-        Args:
-            label_boxes: List of (display_name, x_c, y_c, w, h, color, is_projected)
-            channel: 'lwir' or 'visible'
-            alignment_transform: Transform for stereo alignment (or None)
-            original_size: (width, height) of original image
-            view_rectified: Whether undistort is applied
-            camera_matrix: Camera matrix for undistort
-            distortion: Distortion coefficients
-            display_size: (width, height) of display image
-
-        Returns:
-            Transformed label boxes with coordinates in display space
+        A box with no part in view is dropped.
         """
-        if not label_boxes:
-            return []
-
-        # If no transform needed, just return as-is
-        if not alignment_transform and not view_rectified:
-            return label_boxes
-
-        if not original_size:
-            return label_boxes
-
-        orig_w, orig_h = original_size
-        disp_w, disp_h = display_size
-
         transformed: List[LabelOverlay] = []
-
         for display_name, xc, yc, w, h, color, is_projected, is_auto in label_boxes:
-            # Convert center-format bbox corners to pixel coords
-            # We transform all 4 corners and recompute the bbox
-            half_w, half_h = w / 2, h / 2
-            corners_norm = [
-                (xc - half_w, yc - half_h),  # top-left
-                (xc + half_w, yc - half_h),  # top-right
-                (xc + half_w, yc + half_h),  # bottom-right
-                (xc - half_w, yc + half_h),  # bottom-left
-            ]
-
-            # Denormalize to original pixel coords
-            corners_px = np.array([
-                [cx * orig_w, cy * orig_h] for cx, cy in corners_norm
-            ], dtype=np.float32)
-
-            if alignment_transform:
-                # Transform through alignment
-                if channel == "visible":
-                    transformed_corners = alignment_transform.transform_vis_corners_complete(
-                        corners_px / np.array([orig_w, orig_h]),  # Re-normalize for the API
-                        original_size,
-                        view_rectified,
-                        camera_matrix,
-                        distortion,
-                    )
-                else:
-                    transformed_corners = alignment_transform.transform_lwir_corners_complete(
-                        corners_px / np.array([orig_w, orig_h]),  # Re-normalize for the API
-                        original_size,
-                        view_rectified,
-                        camera_matrix,
-                        distortion,
-                    )
-                # transformed_corners are now in output pixel coords
-            elif view_rectified and camera_matrix is not None and distortion is not None:
-                # Only undistort, no alignment
-                try:
-                    cam = np.array(camera_matrix, dtype=np.float32)
-                    dist = np.array(distortion, dtype=np.float32).reshape(-1)
-                    new_cam, _ = cv2.getOptimalNewCameraMatrix(
-                        cam, dist, (orig_w, orig_h), 1, (orig_w, orig_h)
-                    )
-                    pts_reshaped = corners_px.reshape(-1, 1, 2)
-                    undistorted = cv2.undistortPoints(pts_reshaped, cam, dist, P=new_cam)
-                    transformed_corners = undistorted.reshape(-1, 2)
-                except Exception:
-                    transformed_corners = corners_px
-            else:
-                transformed_corners = corners_px
-
-            # Convert to normalized display coords
-            # Find the bounding box of transformed corners
-            min_x = float(transformed_corners[:, 0].min())
-            max_x = float(transformed_corners[:, 0].max())
-            min_y = float(transformed_corners[:, 1].min())
-            max_y = float(transformed_corners[:, 1].max())
-
-            # Clamp to display bounds
-            min_x = max(0.0, min_x)
-            max_x = min(float(disp_w), max_x)
-            min_y = max(0.0, min_y)
-            max_y = min(float(disp_h), max_y)
-
-            new_w = max_x - min_x
-            new_h = max_y - min_y
-
-            if new_w <= 0 or new_h <= 0:
-                continue  # Skip if box became invalid
-
-            # Normalize to display size
-            new_xc = (min_x + max_x) / 2 / disp_w
-            new_yc = (min_y + max_y) / 2 / disp_h
-            new_w_norm = new_w / disp_w
-            new_h_norm = new_h / disp_h
-
-            transformed.append((display_name, new_xc, new_yc, new_w_norm, new_h_norm, color, is_projected, is_auto))
-
+            box = mapping.to_display((xc, yc, w, h))
+            if box is not None:
+                transformed.append((display_name, *box, color, is_projected, is_auto))
         return transformed
 
     def render(
@@ -291,7 +181,6 @@ class OverlayWorkflow:
         channel: str,
         pixmap: Optional[QPixmap],
         *,
-        view_rectified: bool,
         grid_mode: str,
         reason: Optional[str],
         reason_label: Optional[str],
@@ -306,13 +195,19 @@ class OverlayWorkflow:
         thresholds: Optional[Dict[str, float]],
         label_boxes: List[LabelOverlay],
         label_sig: Optional[Tuple[Any, ...]],
-        alignment_transform: Optional["AlignmentTransform"] = None,
-        original_size: Optional[Tuple[int, int]] = None,
-        camera_matrix: Optional[Any] = None,
-        distortion: Optional[Any] = None,
+        label_notice: Optional[str],
+        mapping: DisplayMapping,
     ) -> Optional[QPixmap]:
+        """Draw the overlays of one channel on a copy of *pixmap* (cached per signature).
+
+        *mapping* maps stored coordinates (labels, calibration corners) to the
+        displayed image; it also says whether the view is rectified and aligned.
+        *label_notice* is a warning about the channel's labels or suggestions, drawn
+        with the info texts.
+        """
         if not pixmap or pixmap.isNull():
             return None
+        view_rectified = mapping.rectified
         signature = self.build_signature(
             view_rectified,
             grid_mode,
@@ -327,8 +222,9 @@ class OverlayWorkflow:
             stereo_error,
             thresholds,
             label_sig,
-            alignment_output_size=alignment_transform.output_size if alignment_transform else None,
+            alignment_output_size=mapping.alignment.output_size if mapping.alignment else None,
             corner_meta=corner_meta,
+            label_notice=label_notice,
         )
         cached = self._get_cached_overlay(base, channel, signature)
         if cached is not None:
@@ -375,102 +271,41 @@ class OverlayWorkflow:
             threshold = (thresholds or {}).get("stereo", 0.0)
             color = CALIBRATION_ERROR_COLOR if threshold and float(stereo_error) > threshold else CALIBRATION_BORDER_COLOR
             label_entries.append((f"Stereo {float(stereo_error):.3f} px", color))
+        if label_notice:
+            label_entries.append((label_notice, WARNING_LABEL_COLOR))
         if label_entries:
             draw_overlay_labels(painter, base_pix.width(), base_pix.height(), label_entries)
 
         # Transform and draw label boxes
         if label_boxes:
-            transformed_boxes = self._transform_label_boxes(
-                label_boxes,
-                channel,
-                alignment_transform,
-                original_size,
-                view_rectified,
-                camera_matrix,
-                distortion,
-                (base_w, base_h),
-            )
-            draw_label_boxes(painter, base_w, base_h, transformed_boxes)
+            draw_label_boxes(painter, base_w, base_h, self._transform_label_boxes(label_boxes, mapping))
 
-        # Draw corners - helper function for rendering a set of corners
-        def draw_corner_set(
-            points: List[List[float]],
-            color: QColor,
-            meta: Optional[List[float]] = None,
-        ) -> None:
-            r = max(3, overlay_pen_width)
-            r_interp = max(4, overlay_pen_width + 1)
-            pen_interp = QPen(INTERPOLATED_CORNER_COLOR, overlay_pen_width)
-            orig_w, orig_h = original_size  # type: ignore[misc]
-
-            if alignment_transform:
-                corners_array = np.array(points, dtype=np.float32)
-                if channel == "visible":
-                    output_coords = alignment_transform.transform_vis_corners_complete(
-                        corners_array, original_size, view_rectified, camera_matrix, distortion,
-                    )
-                else:
-                    output_coords = alignment_transform.transform_lwir_corners_complete(
-                        corners_array, original_size, view_rectified, camera_matrix, distortion,
-                    )
-                for i in range(len(points)):
-                    x, y = int(output_coords[i, 0]), int(output_coords[i, 1])
-                    is_interp = meta is not None and i < len(meta) and meta[i] <= _META_DIRECT_THRESH
-                    if is_interp:
-                        painter.setPen(pen_interp)
-                        painter.setBrush(Qt.BrushStyle.NoBrush)
-                        painter.drawLine(x - r_interp, y - r_interp, x + r_interp, y + r_interp)
-                        painter.drawLine(x - r_interp, y + r_interp, x + r_interp, y - r_interp)
-                    else:
-                        painter.setPen(color)
-                        painter.setBrush(color)
-                        painter.drawEllipse(QPoint(x, y), r, r)
-            else:
-                # No alignment - batch process all corners
-                scale_x = base_w / orig_w if orig_w > 0 else 1.0
-                scale_y = base_h / orig_h if orig_h > 0 else 1.0
-
-                # Denormalize all points at once
-                coords = np.array([[u * orig_w, v * orig_h] for u, v in points], dtype=np.float32)
-
-                # Apply undistort if needed (vectorized)
-                if view_rectified and camera_matrix is not None and distortion is not None:
-                    try:
-                        cam = np.array(camera_matrix, dtype=np.float32)
-                        dist = np.array(distortion, dtype=np.float32).reshape(-1)
-                        new_cam, _ = cv2.getOptimalNewCameraMatrix(
-                            cam, dist, (orig_w, orig_h), 1, (orig_w, orig_h)
-                        )
-                        pts_reshaped = coords.reshape(-1, 1, 2)
-                        undistorted = cv2.undistortPoints(pts_reshaped, cam, dist, P=new_cam)
-                        coords = undistorted.reshape(-1, 2)
-                    except Exception:
-                        pass
-
-                # Scale and draw
-                for i, (orig_x, orig_y) in enumerate(coords):
-                    x, y = int(orig_x * scale_x), int(orig_y * scale_y)
-                    is_interp = meta is not None and i < len(meta) and meta[i] <= _META_DIRECT_THRESH
-                    if is_interp:
-                        painter.setPen(pen_interp)
-                        painter.setBrush(Qt.BrushStyle.NoBrush)
-                        painter.drawLine(x - r_interp, y - r_interp, x + r_interp, y + r_interp)
-                        painter.drawLine(x - r_interp, y + r_interp, x + r_interp, y - r_interp)
-                    else:
-                        painter.setPen(color)
-                        painter.setBrush(color)
-                        painter.drawEllipse(QPoint(x, y), r, r)
-
-        if corner_points and original_size:
+        # Calibration corners (stored normalised to the original image) in display pixels;
+        # interpolated corners are drawn as an orange cross
+        if corner_points and mapping.original_size:
             dot_color = WARNING_LABEL_COLOR if warning_text else CALIBRATION_BORDER_COLOR
             u0, v0 = corner_points[0]
             log_debug(
-                f"Corner transform [{channel}]: orig_size={original_size}, base={base_w}x{base_h}, "
-                f"has_align={alignment_transform is not None}, view_rectified={view_rectified}, "
+                f"Corner transform [{channel}]: orig_size={mapping.original_size}, base={base_w}x{base_h}, "
+                f"has_align={mapping.alignment is not None}, view_rectified={view_rectified}, "
                 f"corner0=({u0:.4f},{v0:.4f})",
                 "OVERLAY"
             )
-            draw_corner_set(corner_points, dot_color, corner_meta)
+            r = max(3, overlay_pen_width)
+            r_interp = max(4, overlay_pen_width + 1)
+            pen_interp = QPen(INTERPOLATED_CORNER_COLOR, overlay_pen_width)
+            for i, (px, py) in enumerate(mapping.points_to_display(corner_points)):
+                x, y = int(px), int(py)
+                is_interp = corner_meta is not None and i < len(corner_meta) and corner_meta[i] <= _META_DIRECT_THRESH
+                if is_interp:
+                    painter.setPen(pen_interp)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawLine(x - r_interp, y - r_interp, x + r_interp, y + r_interp)
+                    painter.drawLine(x - r_interp, y + r_interp, x + r_interp, y - r_interp)
+                else:
+                    painter.setPen(dot_color)
+                    painter.setBrush(dot_color)
+                    painter.drawEllipse(QPoint(x, y), r, r)
 
         painter.end()
         bucket = self._overlay_cache.setdefault(base, {})

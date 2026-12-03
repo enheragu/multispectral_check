@@ -6,25 +6,23 @@ results back into the dataset calibration file with detailed per-pair errors.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import cv2
+import numpy as np
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 
+from backend.services.calibration.calibration_entries import ORIGIN_SWEEP_STEREO
+from backend.services.calibration.calibration_resolver import CalibrationSource
 from backend.services.calibration.outlier_rejection import compute_reject_threshold, unreliable_reason
 from backend.services.dataset_session import DatasetSession
 from common.log_utils import log_info, log_warning
+from common.provenance import stamp
+from common.ui_messages import calibration_source_text
 from common.yaml_utils import load_yaml, save_yaml
 from config import get_config
-
-try:  # pragma: no cover - optional dependency
-    import cv2
-    import numpy as np
-except ImportError:  # pragma: no cover
-    cv2 = None  # type: ignore
-    np = None  # type: ignore
 
 
 @dataclass(frozen=True)
@@ -53,13 +51,19 @@ class _CalibrationExtrinsicTask(QRunnable):
         samples: List[CalibrationExtrinsicSample],
         lwir_intrinsic: dict,
         visible_intrinsic: dict,
+        *,
+        intrinsic_ref: Dict[str, Any],
     ) -> None:
+        """``intrinsic_ref`` ({file, solved_at, sha256}, CalibrationFileRef.record) names the
+        intrinsic file the intrinsics come from; the extrinsic file records it, so the resolver
+        can tell when the intrinsics change afterwards (extrinsic_stale)."""
         super().__init__()
         self.dataset_path = dataset_path
         self.pattern_size = pattern_size
         self.samples = samples
         self.lwir_intrinsic = lwir_intrinsic
         self.visible_intrinsic = visible_intrinsic
+        self.intrinsic_ref = dict(intrinsic_ref)
         self.signals = _ExtrinsicTaskSignals()
         self._cancel_event = Event()
 
@@ -373,6 +377,9 @@ class _CalibrationExtrinsicTask(QRunnable):
                 "CALIB",
             )
 
+            # One stamp for the files of this solve. updated_at (the resolver's solved_at) is its
+            # time: local with UTC offset (provenance.now_iso).
+            solve_stamp = stamp(ORIGIN_SWEEP_STEREO)
             # Clean calibration payload (exportable)
             calibration_payload = {
                 "# source": f"Stereo calibration computed for {self.dataset_path.name}",
@@ -386,7 +393,9 @@ class _CalibrationExtrinsicTask(QRunnable):
                 "samples": len(active),
                 "rejected_pairs": len(rejected_bases),
                 "reprojection_error": reproj_rms,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": solve_stamp["at"],
+                "provenance": solve_stamp,
+                "intrinsic_ref": self.intrinsic_ref,
             }
             reason = unreliable_reason(
                 reproj_rms, ceiling_px=config.extrinsic_reject_ceiling_px, kept=len(active), unit="pairs"
@@ -408,7 +417,7 @@ class _CalibrationExtrinsicTask(QRunnable):
                 "per_pair_errors": per_pair_errors,
                 "reprojection_error": reproj_rms,
                 "rejected_pairs": len(rejected_bases),
-                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": solve_stamp["at"],
             }
             save_yaml(errors_path, errors_data, sort_keys=False)
 
@@ -448,9 +457,6 @@ class CalibrationExtrinsicSolver(QObject):
         self._active_task: Optional[_CalibrationExtrinsicTask] = None
 
     def solve(self, samples: Iterable[CalibrationExtrinsicSample]) -> bool:
-        if cv2 is None or np is None:
-            self.extrinsicFailed.emit("OpenCV is required for stereo calibration")
-            return False
         dataset_path = self.session.dataset_path
         if not dataset_path:
             self.extrinsicFailed.emit("Dataset path unavailable")
@@ -458,8 +464,18 @@ class CalibrationExtrinsicSolver(QObject):
         if self._active_task is not None:
             self.extrinsicFailed.emit("Stereo calibration is already running")
             return False
-        lwir_intrinsic = self.session.state.cache_data["_matrices"].get("lwir")
-        visible_intrinsic = self.session.state.cache_data["_matrices"].get("visible")
+        # A dataset's calibration comes as a whole from one source: an extrinsic solved on
+        # intrinsics it does not own would leave it with half its own calibration.
+        resolution = self.session.loaded_calibration.resolution
+        if resolution.source not in (CalibrationSource.OWN, CalibrationSource.NONE):
+            where = calibration_source_text(resolution.source.value, resolution.source_dataset,
+                                            source_dir=resolution.source_dir)
+            self.extrinsicFailed.emit(
+                f"{dataset_path.name} uses intrinsics {where}; compute its intrinsic calibration first"
+            )
+            return False
+        lwir_intrinsic = self.session.calibration_matrices("lwir")
+        visible_intrinsic = self.session.calibration_matrices("visible")
         if not (lwir_intrinsic and visible_intrinsic):
             self.extrinsicFailed.emit("Compute individual camera matrices before running extrinsic calibration")
             return False
@@ -467,12 +483,15 @@ class CalibrationExtrinsicSolver(QObject):
         if len(sample_list) < 3:
             self.extrinsicFailed.emit("Need at least 3 paired calibration samples for extrinsic solve")
             return False
+        # The intrinsics are the dataset's own (checked above), so the file sits next to the
+        # extrinsic one and its name is the path relative to it.
         task = _CalibrationExtrinsicTask(
             dataset_path,
             self.pattern_size,
             sample_list,
             lwir_intrinsic,
             visible_intrinsic,
+            intrinsic_ref=resolution.intrinsic.record(),
         )
         task.signals.completed.connect(self._handle_task_completed)
         task.signals.failed.connect(self._handle_task_failed)

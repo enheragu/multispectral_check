@@ -176,7 +176,7 @@ class TestCollectionNavigation:
 
         # Count images in each child manually
         manual_count = 0
-        for child_dir in collection._child_dirs.values():
+        for child_dir in collection.child_dirs.values():
             loader = DatasetLoader(str(child_dir))
             if loader.load_dataset():
                 manual_count += len(loader.image_bases)

@@ -9,9 +9,6 @@ WHY SEPARATE FROM cache_data?
     - Git-friendly diffs (one file per image, not monolithic)
     - Scalability (datasets can have thousands of labeled images)
 
-    Therefore, LabelStorage has its OWN cache dict as source of truth,
-    following the same dirty-tracking pattern as the main cache system.
-
 Storage structure:
     workspace/
     ├── labels_config.yaml          # Workspace-wide label schema config
@@ -22,347 +19,207 @@ Storage structure:
             └── lwir/
                 └── {base}.yaml     # Labels for LWIR images
 
-Config resolution:
-    1. ``{workspace}/labels_config.yaml``  (single source per workspace)
-    2. ``config/labels_multispectral_dataset.yaml``  (repo default)
+Config resolution: label_types.resolve_labels_config.
 
 Source of Truth:
-    _cache: Dict[(channel, base) -> ImageLabels] is the in-memory truth.
-    Disk files are loaded on-demand and saved when dirty.
+    The label files on disk, which hold only boxes a person validated (reviewed or
+    manual; detector output waits in labels/suggestions/, see suggestion_store). Every
+    change of an image is written at once, with the file header (app version, schema
+    version, time), and the read cache is checked against the file's stamp (inode,
+    mtime, size), so a file rewritten by another program is read again.
+
+    A label file that exists but cannot be read raises LabelFileError on every access,
+    so a later change never overwrites it with what little the app could make of it.
 """
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
-from common.log_utils import log_debug, log_info, log_warning
-from common.yaml_utils import load_yaml, save_yaml
+from common.log_utils import log_debug, log_error
+from common.provenance import now_iso
+from common.yaml_utils import YamlReadError, file_stamp, load_yaml, save_yaml, yaml_bases
+from config import APP_VERSION, get_config
 
-from backend.services.labels.label_types import (
-    Annotation,
-    AnnotationSource,
-    ImageLabels,
-)
+from backend.services.labels.label_summary_derivation import invalidate_labels_summary_cache
+from backend.services.labels.label_types import Annotation, ImageLabels
 
-# -------------------------------------------------------------------------
-# Workspace-level config
-# -------------------------------------------------------------------------
-WORKSPACE_CONFIG_FILENAME = "labels_config.yaml"
+if TYPE_CHECKING:
+    from backend.dataset_loader import DatasetLoader
+
+# Cache stamp of labels whose write failed: never equal to a file stamp, so the next
+# load reads the file again (the disk version wins).
+_UNSAVED = ("unsaved",)
 
 
-def find_labels_config(start_dir: Path, max_levels: int = 5) -> Optional[Path]:
-    """Walk up from *start_dir* looking for ``labels_config.yaml``.
+class LabelFileError(Exception):
+    """A label file exists but cannot be read; it is never overwritten."""
 
-    Returns the first match found, or ``None`` if none within *max_levels*
-    parent directories.  This is the primary mechanism for
-    ``_load_class_name_map`` to locate the workspace config without
-    requiring an explicit path.
+    def __init__(self, path: Path, cause: Exception) -> None:
+        super().__init__(f"Cannot read label file {path}: {cause}")
+        self.path = Path(path)
+        self.cause = cause
+
+
+def read_label_file(path: Path) -> Optional[ImageLabels]:
+    """Parse a label file; None when it is absent or empty.
+
+    The one rule for what makes a label file unreadable, shared by LabelStorage and the
+    label summary derivation.
+
+    A file holding a box with an unknown source (``auto`` included: suggestions are
+    never label files) cannot be read.
+
+    Raises:
+        LabelFileError: the file exists but cannot be read or parsed.
     """
-    current = start_dir.resolve()
-    for _ in range(max_levels):
-        candidate = current / WORKSPACE_CONFIG_FILENAME
-        if candidate.exists():
-            return candidate
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-    return None
+    try:
+        data = load_yaml(path, strict=True)
+        return ImageLabels.from_dict(data) if data else None
+    except FileNotFoundError:
+        return None
+    except (YamlReadError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise LabelFileError(path, exc.cause if isinstance(exc, YamlReadError) else exc) from exc
 
 
 class LabelStorage:
-    """Manages label persistence for a single dataset.
-
-    Source of Truth: _cache dict (not disk files).
-    Pattern: Same dirty-tracking as main cache system.
+    """Reads and writes the label files of a single dataset, addressed by annotation id.
 
     Thread Safety: NOT thread-safe. Use from main thread only.
     """
 
-    LABELS_DIR = "labels"
+    def __init__(
+        self,
+        dataset_path: Path,
+        *,
+        loader: Optional["DatasetLoader"] = None,
+        schema_version: Optional[Callable[[], Optional[str]]] = None,
+    ) -> None:
+        """Initialize storage for a dataset.
 
-    def __init__(self, dataset_path: Path) -> None:
-        """Initialize storage for a dataset."""
-        self.dataset_path = dataset_path
-        self._labels_dir = dataset_path / self.LABELS_DIR
-
-        # SOURCE OF TRUTH: in-memory cache
-        self._cache: Dict[Tuple[str, str], ImageLabels] = {}
-        self._dirty: Set[Tuple[str, str]] = set()
+        Args:
+            dataset_path: Dataset root (holds ``labels/``).
+            loader: Loader of the dataset, used to record the image each label file
+                belongs to (``image_file``). Without it, ``image_file`` is not written.
+            schema_version: Gives the ``schema_version`` of the label schema in use
+                when a file is written (the header); without it, none is written.
+        """
+        self.dataset_path = Path(dataset_path)
+        self._loader = loader
+        self._schema_version = schema_version
+        self._labels_dir = self.dataset_path / get_config().labels_dir
+        # (channel, base) -> (file stamp when read or written, labels)
+        self._cache: Dict[Tuple[str, str], Tuple[Any, ImageLabels]] = {}
 
     # =========================================================================
-    # Label I/O
+    # Reading
     # =========================================================================
 
-    def _label_path(self, channel: str, base: str) -> Path:
-        """Get path to label file for a specific image."""
+    def label_path(self, channel: str, base: str) -> Path:
+        """Path of the label file of an image (``labels/<channel>/<base>.yaml``)."""
         return self._labels_dir / channel / f"{base}.yaml"
 
-    def load_labels(self, channel: str, base: str) -> ImageLabels:
-        """Load labels for an image.
+    def bases(self, channel: str) -> List[str]:
+        """Sorted bases of every label file of *channel* (hidden files skipped), whether or
+        not the image is still active: trashing an image leaves its label files in place."""
+        return yaml_bases(self._labels_dir / channel)
 
-        Returns existing labels or creates empty ImageLabels if none exist.
+    def load(self, channel: str, base: str) -> ImageLabels:
+        """Labels of an image (empty when it has no file).
 
-        Args:
-            channel: "visible" or "lwir"
-            base: Image base name (without extension)
+        Read again whenever the file changed since the last read or write.
 
-        Returns:
-            ImageLabels object (may be empty)
+        Raises:
+            LabelFileError: the file exists but cannot be read (logged; never cached).
         """
-        cache_key = (channel, base)
-
-        # Check memory cache first
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
-        # Try to load from disk
-        path = self._label_path(channel, base)
-        if path.exists():
-            try:
-                data = load_yaml(path)
-                if data:
-                    labels = ImageLabels.from_dict(data)
-                    self._cache[cache_key] = labels
-                    return labels
-            except Exception as e:
-                log_warning(f"Failed to load labels from {path}: {e}", "LABELS")
-
-        # Create empty labels
-        labels = ImageLabels(
-            image_file=f"{channel}_{base}.png",
-            channel=channel,
-        )
-        self._cache[cache_key] = labels
+        key = (channel, base)
+        path = self.label_path(channel, base)
+        stamp = file_stamp(path)
+        cached = self._cache.get(key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        try:
+            labels = read_label_file(path)
+        except LabelFileError as error:
+            log_error(str(error), "LABELS")
+            raise
+        if labels is None:
+            labels = ImageLabels(image_file="", channel=channel)
+        self._cache[key] = (stamp, labels)
         return labels
 
-    def save_labels(self, channel: str, base: str, labels: Optional[ImageLabels] = None) -> bool:
-        """Save labels for an image.
-
-        AUTO annotations are **never** persisted.  Only REVIEWED and
-        MANUAL annotations are written to disk.  If no persistent
-        annotations remain the file is deleted.
-
-        Args:
-            channel: "visible" or "lwir"
-            base: Image base name
-            labels: Optional ImageLabels to save (uses cache if None)
-
-        Returns:
-            True if save successful
-        """
-        cache_key = (channel, base)
-        path = self._label_path(channel, base)
-
-        # Get labels from cache if not provided
-        if labels is None:
-            labels = self._cache.get(cache_key)
-            if labels is None:
-                return True  # Nothing to save
-
-        # Build a persistent-only snapshot (exclude AUTO)
-        persistent = [a for a in labels.annotations if a.source != AnnotationSource.AUTO]
-
-        # Delete file if no persistent annotations remain
-        if not persistent:
-            if path.exists():
-                try:
-                    path.unlink()
-                    log_debug(f"Deleted labels file (no persistent annotations): {path}", "LABELS")
-                except Exception as e:
-                    log_warning(f"Failed to delete {path}: {e}", "LABELS")
-                    return False
-            # Keep the in-memory cache intact (AUTO labels stay alive)
-            self._dirty.discard(cache_key)
-            return True
-
-        # Save persistent annotations to disk
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            # Build dict with only persistent annotations
-            data = labels.to_dict()
-            data["annotations"] = [a.to_dict() for a in persistent]
-            if not save_yaml(path, data):
-                log_warning(f"Failed to serialize labels to {path}", "LABELS")
-                return False
-            self._dirty.discard(cache_key)
-            log_debug(f"Saved {len(persistent)} labels to {path} "
-                      f"({len(labels.annotations) - len(persistent)} AUTO skipped)", "LABELS")
-            return True
-        except Exception as e:
-            log_warning(f"Failed to save labels to {path}: {e}", "LABELS")
-            return False
-
-    def save_all_dirty(self) -> int:
-        """Save all dirty labels.
-
-        Returns number of files saved.
-        """
-        saved = 0
-        for channel, base in list(self._dirty):
-            if self.save_labels(channel, base):
-                saved += 1
-        return saved
-
     # =========================================================================
-    # Dirty Tracking
+    # Changes (each one is written at once)
     # =========================================================================
 
-    def mark_dirty(self, channel: str, base: str) -> None:
-        """Mark labels as dirty (needs saving)."""
-        self._dirty.add((channel, base))
-
-    def is_dirty(self, channel: str, base: str) -> bool:
-        """Check if labels are dirty."""
-        return (channel, base) in self._dirty
-
-    def has_dirty(self) -> bool:
-        """Check if any labels are dirty."""
-        return len(self._dirty) > 0
-
-    def get_dirty_count(self) -> int:
-        """Get number of dirty label files."""
-        return len(self._dirty)
-
-    # =========================================================================
-    # Annotation Operations
-    # =========================================================================
-
-    def add_annotation(
-        self,
-        channel: str,
-        base: str,
-        annotation: Annotation,
-    ) -> int:
-        """Add an annotation to an image.
-
-        Args:
-            channel: "visible" or "lwir"
-            base: Image base name
-            annotation: Annotation to add
-
-        Returns:
-            Assigned annotation ID
-        """
-        labels = self.load_labels(channel, base)
-        ann_id = labels.add_annotation(annotation)
-        self.mark_dirty(channel, base)
+    def add(self, channel: str, base: str, ann: Annotation) -> int:
+        """Add an annotation, write it and return its id."""
+        labels = self.load(channel, base)
+        ann_id = labels.add_annotation(ann)
+        self.write(channel, base, labels)
         return ann_id
 
-    def remove_annotation(
-        self,
-        channel: str,
-        base: str,
-        annotation_id: int,
-    ) -> bool:
-        """Remove an annotation from an image.
-
-        Returns True if annotation was found and removed.
-        """
-        labels = self.load_labels(channel, base)
-        if labels.remove_annotation(annotation_id):
-            self.mark_dirty(channel, base)
-            return True
-        return False
-
-    def update_annotation(
-        self,
-        channel: str,
-        base: str,
-        annotation_id: int,
-        **updates: Any,
-    ) -> bool:
-        """Update annotation attributes.
-
-        Args:
-            channel: "visible" or "lwir"
-            base: Image base name
-            annotation_id: ID of annotation to update
-            **updates: Attribute updates (class_id, bbox, attributes)
-
-        Returns:
-            True if annotation was found and updated
-        """
-        labels = self.load_labels(channel, base)
-        ann = labels.get_annotation(annotation_id)
+    def remove(self, channel: str, base: str, ann_id: int) -> Optional[Annotation]:
+        """Remove an annotation by id; return it, or None when no annotation has the id."""
+        labels = self.load(channel, base)
+        ann = labels.get_annotation(ann_id)
         if ann is None:
-            return False
+            return None
+        labels.remove_annotation(ann_id)
+        self.write(channel, base, labels)
+        return ann
 
-        if "class_id" in updates:
-            ann.class_id = updates["class_id"]
-        if "bbox" in updates:
-            ann.bbox = tuple(updates["bbox"])
-        if "attributes" in updates:
-            ann.attributes.update(updates["attributes"])
+    def clear(self, channel: str, base: str) -> int:
+        """Remove every annotation of an image; return how many."""
+        labels = self.load(channel, base)
+        count = len(labels.annotations)
+        labels.annotations.clear()
+        if count:
+            self.write(channel, base, labels)
+        return count
 
-        self.mark_dirty(channel, base)
-        return True
+    def write(self, channel: str, base: str, labels: ImageLabels) -> None:
+        """Write *labels* to the image's label file, header included.
 
-    def clear_labels(self, channel: str, base: str) -> None:
-        """Remove all labels for an image."""
-        cache_key = (channel, base)
-        path = self._label_path(channel, base)
+        The header gets this app version, the schema version in use and the time.
+        The file is deleted when no annotation remains. The dataset's label summary
+        cache is invalidated after every write.
 
-        # Remove from cache
-        self._cache.pop(cache_key, None)
-        self._dirty.discard(cache_key)
-
-        # Delete file
-        if path.exists():
-            try:
+        Raises:
+            OSError: the file could not be written or deleted (the disk version is
+                read again on the next load).
+        """
+        key = (channel, base)
+        path = self.label_path(channel, base)
+        labels.channel = channel
+        labels.image_file = self._image_file(channel, base)
+        try:
+            if labels.annotations:
+                labels.app_version = APP_VERSION
+                labels.schema_version = self._schema_version() if self._schema_version else None
+                labels.last_updated = now_iso()
+                data = labels.to_dict()
+                if not labels.image_file:
+                    del data["image_file"]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if not save_yaml(path, data):
+                    raise OSError(f"Cannot write label file {path}")
+                log_debug(f"Saved {len(labels.annotations)} labels to {path}", "LABELS")
+            elif path.exists():
                 path.unlink()
-            except Exception as e:
-                log_warning(f"Failed to delete {path}: {e}", "LABELS")
+                log_debug(f"Deleted labels file (no annotations left): {path}", "LABELS")
+        except OSError:
+            self._cache[key] = (_UNSAVED, labels)
+            raise
+        self._cache[key] = (file_stamp(path), labels)
+        invalidate_labels_summary_cache(self.dataset_path)
 
-    # =========================================================================
-    # Queries
-    # =========================================================================
+    def _image_file(self, channel: str, base: str) -> str:
+        """Image of the label file, relative to the dataset root; "" when the loader cannot tell."""
+        if self._loader is None:
+            return ""
+        path = self._loader.get_image_path(base, channel)
+        if path is None:
+            return ""
+        return path.relative_to(self._loader.root_dir).as_posix()
 
-    def get_labeled_bases(self, channel: str) -> List[str]:
-        """Get list of bases that have labels for a channel."""
-        channel_dir = self._labels_dir / channel
-        if not channel_dir.exists():
-            return []
-
-        bases = []
-        for path in channel_dir.rglob("*.yaml"):
-            # For collections, labels live in subdirs (e.g. child_key/base.yaml)
-            rel = path.relative_to(channel_dir)
-            bases.append(str(rel.with_suffix("")))
-        return sorted(bases)
-
-    def get_annotation_count(self, channel: str, base: str) -> int:
-        """Get number of annotations for an image."""
-        labels = self.load_labels(channel, base)
-        return len(labels.annotations)
-
-    def get_total_annotation_count(self) -> Dict[str, int]:
-        """Get total annotation counts by channel."""
-        counts: Dict[str, int] = {"visible": 0, "lwir": 0}
-        for channel in ("visible", "lwir"):
-            for base in self.get_labeled_bases(channel):
-                counts[channel] += self.get_annotation_count(channel, base)
-        return counts
-
-    def has_labels(self, channel: str, base: str) -> bool:
-        """Check if an image has any labels."""
-        cache_key = (channel, base)
-        if cache_key in self._cache:
-            return not self._cache[cache_key].is_empty()
-        return self._label_path(channel, base).exists()
-
-    # =========================================================================
-    # Cache Management
-    # =========================================================================
-
-    def clear_cache(self) -> None:
-        """Clear in-memory cache (does not affect disk)."""
-        # Save dirty entries first
-        self.save_all_dirty()
-        self._cache.clear()
-
-    def invalidate(self, channel: str, base: str) -> None:
-        """Invalidate cache entry (forces reload on next access)."""
-        cache_key = (channel, base)
-        self._cache.pop(cache_key, None)
-        self._dirty.discard(cache_key)

@@ -7,7 +7,6 @@ duplication.
 Principle: Summary is DERIVED, not independent. It's a cache for fast workspace
 scanning, not a source of truth.
 """
-import time
 from typing import Any, Dict
 
 from backend.services.stats_manager import empty_stats_dict
@@ -30,8 +29,7 @@ def derive_summary_from_entry(entry: DatasetCache) -> Dict[str, Any]:
     The returned dict has this structure (simplified - no redundant totals):
         dataset_info:
             note: str
-            last_updated: float
-            last_updated_str: str
+            last_updated: str (ISO 8601)
         stats:
             img: {total, removed}
             tagged: {user: {reason: count}, auto: {reason: count}}
@@ -217,21 +215,7 @@ def update_summary_sweep_flags(summary: Dict[str, Any], sweep_flags: Dict[str, b
     summary["stats"]["sweep"]["patterns"] = bool(sweep_flags.get("patterns", False))
 
 
-def update_summary_note(summary: Dict[str, Any], note: str) -> None:
-    """Update note in summary dict (helper for incremental updates).
-
-    Args:
-        summary: Summary dict to update (modified in place)
-        note: Note text from image_labels.yaml
-    """
-    if "dataset_info" not in summary:
-        summary["dataset_info"] = {}
-    summary["dataset_info"]["note"] = note
-    summary["dataset_info"]["last_updated"] = time.time()
-
-
 __all__ = [
     "derive_summary_from_entry",
     "update_summary_sweep_flags",
-    "update_summary_note",
 ]

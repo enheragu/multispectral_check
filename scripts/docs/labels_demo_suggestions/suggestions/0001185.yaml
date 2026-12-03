@@ -1,0 +1,11 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 2
+  suggestions:
+  - id: 1
+    class_id: '1'
+    bbox: [0.7251777052879333, 0.45316028594970703, 0.1628532111644745, 0.6564072966575623]
+    score: 0.4774532914161682
+    phrase: person
+    status: covered
+    covers: {label_id: 1, iou: 0.9143}

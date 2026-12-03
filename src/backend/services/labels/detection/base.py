@@ -12,12 +12,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
 if TYPE_CHECKING:
-    from backend.services.labels.label_types import Annotation
+    from backend.services.labels.label_types import Suggestion
 
 
 # =============================================================================
@@ -35,13 +35,15 @@ class DetectionResult:
         class_name: Detected class name from model
         bbox: Bounding box as (x_center, y_center, width, height) normalized [0,1]
         confidence: Detection confidence score [0,1]
-        attributes: Optional additional attributes from detection
+        attributes: Schema attribute values inferred by the detector
+        phrase: Text the model matched (prompt phrase or model class name)
     """
     class_id: int
     class_name: str
     bbox: Tuple[float, float, float, float]
     confidence: float
     attributes: Dict[str, Any] = field(default_factory=dict)
+    phrase: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dict for serialization."""
@@ -51,6 +53,7 @@ class DetectionResult:
             "bbox": list(self.bbox),
             "confidence": self.confidence,
             "attributes": dict(self.attributes) if self.attributes else {},
+            "phrase": self.phrase,
         }
 
 
@@ -58,13 +61,26 @@ class DetectionResult:
 class ModelInfo:
     """Metadata about a detection model for provenance tracking.
 
-    Stored with auto-detected annotations to know which model produced them.
+    Recorded by every autolabel run (SuggestionRun.model), so the suggestions and
+    the labels accepted from them name the model that produced them.
+
+    Attributes:
+        key: Factory key the detector was created from (``"gdino-base"``)
+        model_id: Model identifier (HuggingFace id or weights path)
+        revision: Exact weights snapshot (HF commit hash, or the first 12 hex
+            of the weights file sha256); None until the model is loaded
+        runtime: Inference library and version (``"transformers 5.3.0"``);
+            None until the model is loaded
     """
     name: str
     version: str
     source: str
     confidence_threshold: float
     extra: Dict[str, Any] = field(default_factory=dict)
+    key: Optional[str] = None
+    model_id: Optional[str] = None
+    revision: Optional[str] = None
+    runtime: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dict for serialization."""
@@ -73,6 +89,10 @@ class ModelInfo:
             "version": self.version,
             "source": self.source,
             "confidence_threshold": self.confidence_threshold,
+            "key": self.key,
+            "model_id": self.model_id,
+            "revision": self.revision,
+            "runtime": self.runtime,
         }
         if self.extra:
             result["extra"] = dict(self.extra)
@@ -177,7 +197,7 @@ class ClassMapper:
                 class ID is known to correspond to a specific schema
                 attribute value (e.g. COCO "bird" → animal with
                 ``type=bird``), this dict propagates that information
-                into the converted Annotation.
+                into the converted Suggestion.
         """
         self._model_to_schema = model_to_schema or {}
         self._schema_to_model = schema_to_model or {}
@@ -189,17 +209,15 @@ class ClassMapper:
         elif self._schema_to_model and not self._model_to_schema:
             self._model_to_schema = {v: k for k, v in self._schema_to_model.items()}
 
+    @classmethod
+    def identity(cls, class_ids: Iterable[int]) -> "ClassMapper":
+        """Pass-through mapper (model id == schema id) for a detector that already
+        returns schema ids: Grounding DINO prompted from the schema, or an ensemble."""
+        return cls(model_to_schema={cid: cid for cid in class_ids})
+
     def to_schema(self, model_class_id: int) -> Optional[int]:
         """Convert model class ID to schema class ID."""
         return self._model_to_schema.get(model_class_id)
-
-    def to_model(self, schema_class_id: int) -> Optional[int]:
-        """Convert schema class ID to model class ID."""
-        return self._schema_to_model.get(schema_class_id)
-
-    def has_mapping(self, model_class_id: int) -> bool:
-        """Check if model class ID has a schema mapping."""
-        return model_class_id in self._model_to_schema
 
     @property
     def mapped_model_classes(self) -> List[int]:
@@ -309,20 +327,32 @@ def get_default_coco_mapper() -> ClassMapper:
 # Conversion Helpers
 # =============================================================================
 
-def detection_to_annotation(
+# Per-box bookkeeping the ensemble adds to DetectionResult.attributes; it is not
+# a schema attribute, so it never reaches the suggestion.
+_ENSEMBLE_BOOKKEEPING_ATTRS = ("source_models", "multi_model")
+
+
+def detection_to_suggestion(
     detection: DetectionResult,
     class_mapper: Optional[ClassMapper] = None,
-) -> Optional["Annotation"]:
-    """Convert a DetectionResult to an Annotation with source=AUTO.
+    *,
+    suggestion_id: int,
+) -> Optional["Suggestion"]:
+    """Convert a DetectionResult to a PENDING Suggestion, the one detection conversion.
+
+    The score and matched phrase go to their own fields; ``attributes`` gets only
+    the schema attributes the detector or the mapper inferred. The model identity
+    is not per box: the autolabel run records it (SuggestionRun.model).
 
     Args:
         detection: Detection result from a model
         class_mapper: Optional mapper to convert model class ID to schema ID
+        suggestion_id: Id the suggestion gets within its image channel
 
     Returns:
-        Annotation with source=AUTO, or None if class mapping fails
+        The suggestion, or None if class mapping fails
     """
-    from backend.services.labels.label_types import Annotation, AnnotationSource
+    from backend.services.labels.label_types import Suggestion, SuggestionStatus
 
     class_id = detection.class_id
     if class_mapper is not None:
@@ -331,11 +361,10 @@ def detection_to_annotation(
             return None
         class_id = mapped_id
 
-    # Merge detection attributes (raw_label, inferred attrs like type,
-    # class, service…) and always include confidence.
-    attrs: Dict[str, Any] = {"confidence": detection.confidence}
-    if detection.attributes:
-        attrs.update(detection.attributes)
+    # Attributes the detector inferred (type, class, service…)
+    attrs: Dict[str, Any] = {
+        k: v for k, v in detection.attributes.items() if k not in _ENSEMBLE_BOOKKEEPING_ATTRS
+    }
 
     # Apply mapper-level inferred attributes (e.g. COCO bird → type=bird).
     # Lower priority: don't override attrs already set by the detector.
@@ -345,26 +374,12 @@ def detection_to_annotation(
             if k not in attrs:
                 attrs[k] = v
 
-    return Annotation(
+    return Suggestion(
+        suggestion_id=suggestion_id,
         class_id=class_id,
-        bbox=detection.bbox,
-        source=AnnotationSource.AUTO,
-        confidence=detection.confidence,
+        bbox=tuple(detection.bbox),
+        score=detection.confidence,
+        phrase=detection.phrase,
         attributes=attrs,
+        status=SuggestionStatus.PENDING,
     )
-
-
-def detections_to_annotations(
-    detections: List[DetectionResult],
-    class_mapper: Optional[ClassMapper] = None,
-) -> List["Annotation"]:
-    """Convert multiple DetectionResults to Annotations with source=AUTO.
-
-    Skips detections that can't be mapped to schema classes.
-    """
-    annotations = []
-    for det in detections:
-        ann = detection_to_annotation(det, class_mapper)
-        if ann is not None:
-            annotations.append(ann)
-    return annotations

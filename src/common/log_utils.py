@@ -6,6 +6,8 @@ import re
 import sys
 from datetime import datetime
 
+from tqdm import tqdm
+
 # Optional session-log file sink. When set (by the app at startup via
 # set_log_file), every line that passes LOG_LEVEL is also written here, ANSI-stripped,
 # regardless of any shell redirection, so a crash bundle can ship the session log.
@@ -27,13 +29,6 @@ def get_log_file_path():
     """Path of the active session-log file, or None."""
     return getattr(_LOG_FILE, "name", None) if _LOG_FILE is not None else None
 
-# Check if tqdm is available
-try:
-    from tqdm import tqdm
-    TQDM_AVAILABLE = True
-except ImportError:
-    TQDM_AVAILABLE = False
-
 # ANSI color codes
 COLOR_RESET = "\033[0m"
 COLOR_RED = "\033[91m"
@@ -46,15 +41,24 @@ LOG_LEVEL_INFO = 1
 LOG_LEVEL_WARNING = 2
 LOG_LEVEL_ERROR = 3
 
-# Environment variable for log level (default INFO)
-_LOG_LEVEL = LOG_LEVEL_INFO
-_env_level = os.environ.get("LOG_LEVEL", "INFO").upper()
-if _env_level == "DEBUG":
-    _LOG_LEVEL = LOG_LEVEL_DEBUG
-elif _env_level == "WARNING":
-    _LOG_LEVEL = LOG_LEVEL_WARNING
-elif _env_level == "ERROR":
-    _LOG_LEVEL = LOG_LEVEL_ERROR
+_LOG_LEVELS = {
+    "DEBUG": LOG_LEVEL_DEBUG,
+    "INFO": LOG_LEVEL_INFO,
+    "WARNING": LOG_LEVEL_WARNING,
+    "ERROR": LOG_LEVEL_ERROR,
+}
+
+# Environment variable for log level (default INFO; unknown values keep INFO)
+_LOG_LEVEL = _LOG_LEVELS.get(os.environ.get("LOG_LEVEL", "INFO").upper(), LOG_LEVEL_INFO)
+
+
+def set_log_level(name: str) -> None:
+    """Set the active log level by name (DEBUG, INFO, WARNING or ERROR, any case)."""
+    global _LOG_LEVEL
+    key = name.upper()
+    if key not in _LOG_LEVELS:
+        raise ValueError(f"Unknown log level {name!r}; expected one of {sorted(_LOG_LEVELS)}")
+    _LOG_LEVEL = _LOG_LEVELS[key]
 
 # Debug flags from environment
 DEBUG_WORKSPACE = os.environ.get("DEBUG_WORKSPACE", "").lower() in {"1", "true", "on"}
@@ -87,14 +91,11 @@ def _format_message(message: str, prefix: str = "", level: str = "", color: str 
 
 
 def _write(message: str, file=None) -> None:
-    """Write a message using tqdm.write if available, otherwise print."""
+    """Write a message through tqdm.write so it does not break active progress bars."""
     if file is None:
         file = sys.stdout
 
-    if TQDM_AVAILABLE:
-        tqdm.write(message, file=file)
-    else:
-        print(message, file=file, flush=True)
+    tqdm.write(message, file=file)
 
     if _LOG_FILE is not None:
         try:

@@ -1,31 +1,45 @@
 """Attribute propagation between consecutive frames.
 
-Propagates annotation attributes (role, age, state, etc.) from a source frame
-to a target frame by matching annotations spatially.
+Propagates class attributes (role, age, state, etc.) between an image and its
+previous and next images in the browsing order, in both directions, by
+matching annotations spatially.
 
 Matching strategy (two-step):
-  1. Direct IoU — if the bbox of a source annotation overlaps the target
+  1. Direct IoU — if the bbox of a donor annotation overlaps the target
      annotation enough (>= _IOU_THRESHOLD) and they share the same class,
      the attributes are considered transferable.
   2. Sparse Lucas-Kanade optical flow — when IoU is too low to be conclusive,
-     a 3×3 grid of points inside the source bbox is tracked to the target frame
+     a 3×3 grid of points inside the donor bbox is tracked to the target frame
      to estimate the displacement. The predicted new bbox position is then
      compared with the target annotation via IoU.
 
-Only attributes that are *absent* in the target are filled in; existing values
-are never overwritten. Model metadata keys ("model", "model_version") are never
-propagated.
+Rules (a person's value is never changed):
+  - Donors are reviewed or manual annotations, and only the values a person
+    confirmed count (keys not in the donor's ``suggested_attrs``).
+  - Only the class-specific attributes of the schema propagate; universal ones
+    (occlusion, truncation) are frame-specific.
+  - Only keys absent from the target are filled; they are added to the
+    target's ``suggested_attrs`` so the editor can highlight them.
+  - When the target's confirmed value contradicts the donor's, the donor value
+    is recorded in the target's ``attr_conflicts`` instead, once: a key that
+    already holds a conflict (still open, or reviewed by a person) is left as it
+    is, so frames that keep disagreeing are not rewritten on every navigation.
+    A reviewed conflict is dropped only when the person changes that value.
+  - Pending detector suggestions are not labels (LabelService.annotations never
+    lists them), so they are neither donors nor targets.
+  - Neighbours from another dataset of a collection are skipped.
 """
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 
 from common.log_utils import log_debug, log_info
 
-from .label_service import LabelService, _bbox_iou
+from .bbox_transform import bbox_iou, bbox_to_xyxy
+from .label_service import LabelService
 from .label_types import Annotation
 
 # ── Tuneable constants ────────────────────────────────────────────────────────
@@ -34,37 +48,30 @@ _IOU_THRESHOLD = 0.25        # direct IoU match
 _LK_IOU_THRESHOLD = 0.20     # IoU match after LK-flow prediction
 _LK_MAX_LEVEL = 3            # pyramid levels; level N handles ~winSize*2^N px displacement
 
-# Keys never propagated: auto-detector metadata, our propagation marker,
-# and per-frame geometric properties that don't transfer between images.
-_SKIP_ATTR_KEYS: frozenset[str] = frozenset({
-    "model", "model_version", "_propagated_attrs",
-    "truncation", "occlusion",  # frame-specific: same person may not be occluded/truncated next frame
-})
-
 # Minimum number of successfully tracked LK points to trust the result
 _LK_MIN_TRACKED = 3
 
 
+class PropagationResult(NamedTuple):
+    """Annotations changed by one propagation, per image base."""
+    filled: Dict[str, int]     # annotations that received suggested values
+    conflicts: Dict[str, int]  # annotations with a newly flagged contradiction
+
+
+# Per target image: (fills, conflicts) keyed by annotation id, as fill_attributes takes them
+_Plan = Tuple[Dict[int, Dict[str, Any]], Dict[int, Dict[str, Dict[str, Any]]]]
+
+
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
-def _has_meaningful_attrs(ann: Annotation) -> bool:
-    """True if *ann* carries at least one user-set attribute value."""
-    return any(
-        v is not None and k not in _SKIP_ATTR_KEYS
-        for k, v in ann.attributes.items()
-    )
-
-
-def _attrs_to_propagate(source: Annotation, target: Annotation) -> Dict[str, Any]:
-    """Return source attributes that are absent (None or missing) in target."""
-    present_in_target = {
-        k for k, v in target.attributes.items()
-        if v is not None and k not in _SKIP_ATTR_KEYS
-    }
+def _confirmed_class_attrs(service: LabelService, ann: Annotation) -> Dict[str, Any]:
+    """Class-specific schema attributes of *ann* whose value a person set or confirmed."""
+    cls_def = service.config.classes.get(ann.class_id) if service.config else None
+    if cls_def is None:
+        return {}
     return {
-        k: v
-        for k, v in source.attributes.items()
-        if k not in _SKIP_ATTR_KEYS and k not in present_in_target and v is not None
+        key: ann.attributes[key] for key in cls_def.attributes
+        if ann.attributes.get(key) is not None and key not in ann.suggested_attrs
     }
 
 
@@ -74,13 +81,9 @@ def _sample_bbox_points(
     img_h: int,
 ) -> np.ndarray:
     """Return a 3×3 grid of pixel coordinates inside *bbox* (normalized cx,cy,w,h)."""
-    cx, cy, w, h = bbox
-    x0 = (cx - w / 2) * img_w
-    x1 = (cx + w / 2) * img_w
-    y0 = (cy - h / 2) * img_h
-    y1 = (cy + h / 2) * img_h
-    xs = np.linspace(x0, x1, 3)
-    ys = np.linspace(y0, y1, 3)
+    x0, y0, x1, y1 = bbox_to_xyxy(bbox)
+    xs = np.linspace(x0 * img_w, x1 * img_w, 3)
+    ys = np.linspace(y0 * img_h, y1 * img_h, 3)
     pts = np.array(
         [[x, y] for y in ys for x in xs], dtype=np.float32
     ).reshape(-1, 1, 2)
@@ -97,11 +100,6 @@ def _predict_bbox_via_lk(
     Returns the predicted bbox in normalised (cx, cy, w, h) coords, or None if
     tracking fails (too few good points).
     """
-    try:
-        import cv2
-    except ImportError:
-        return None
-
     h, w = source_gray.shape[:2]
     pts = _sample_bbox_points(source_bbox, w, h)
 
@@ -131,133 +129,128 @@ def _predict_bbox_via_lk(
     return (cx + dx, cy + dy, bw, bh)
 
 
-def _load_gray(path: Path) -> Optional[np.ndarray]:
-    try:
-        import cv2
-        img = cv2.imread(str(path))
-        if img is None:
-            return None
-        return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    except Exception:
-        return None
-
-
-# ── Public API ────────────────────────────────────────────────────────────────
-
-def propagate_attributes(
-    source_base: str,
+def _plan_pair(
+    service: LabelService,
+    donor_base: str,
     target_base: str,
     channel: str,
-    label_service: LabelService,
-    get_image_path: Callable[[str, str], Optional[Path]],
-) -> int:
-    """Copy attributes from *source_base* annotations to matching *target_base* annotations.
+    plan: _Plan,
+) -> None:
+    """Add to *plan* what the annotations of *donor_base* give those of *target_base*.
 
-    For each annotation in the target frame that is missing attributes, the
-    function looks for the best-matching annotation in the source frame with the
-    same class and filled attributes. Matching uses IoU first; if IoU is
-    insufficient, sparse optical flow is used to predict the displacement.
-
-    Attributes are never overwritten — only absent values are filled in.
-
-    Args:
-        source_base: Image base name of the frame that supplies attributes.
-        target_base: Image base name of the frame that receives attributes.
-        channel: "visible" or "lwir".
-        label_service: The active LabelService instance.
-        get_image_path: Callable(base, channel) → Path | None for image loading.
-
-    Returns:
-        Number of target annotations that had attributes propagated to them.
+    A key already planned for a target annotation (by an earlier donor frame) is
+    left as planned.
     """
-    source_anns: List[Annotation] = label_service.get_annotations(source_base, channel)
-    target_anns: List[Annotation] = label_service.get_annotations(target_base, channel)
-
-    if not source_anns or not target_anns:
-        return 0
-
-    # Only use source annotations that actually have user-set attributes
-    donors = [a for a in source_anns if _has_meaningful_attrs(a)]
+    donors = [
+        (ann, values) for ann in service.annotations(donor_base, channel)
+        if (values := _confirmed_class_attrs(service, ann))
+    ]
     if not donors:
-        return 0
-
-    updated = 0
-    source_gray: Optional[np.ndarray] = None
+        return
+    fills, conflicts = plan
+    donor_gray: Optional[np.ndarray] = None
     target_gray: Optional[np.ndarray] = None
-    lk_attempted = False  # load images lazily, at most once per call
+    lk_attempted = False  # read the images lazily, at most once per pair
 
-    for target_ann in target_anns:
-        if target_ann.annotation_id is None:
-            continue
-
-        candidates = [d for d in donors if d.class_id == target_ann.class_id]
+    for target_ann in service.annotations(target_base, channel):
+        candidates = [(ann, values) for ann, values in donors if ann.class_id == target_ann.class_id]
         if not candidates:
             continue
 
         # ── Step 1: direct IoU match ──────────────────────────────────────
-        best_iou = 0.0
-        best_source: Optional[Annotation] = None
-        for src in candidates:
-            iou = _bbox_iou(src.bbox, target_ann.bbox)
-            if iou > best_iou:
-                best_iou = iou
-                best_source = src
-
-        if best_iou >= _IOU_THRESHOLD and best_source is not None:
-            new_attrs = _attrs_to_propagate(best_source, target_ann)
-        else:
+        best_iou, best = max(
+            ((bbox_iou(ann.bbox, target_ann.bbox), (ann, values)) for ann, values in candidates),
+            key=lambda item: item[0],
+        )
+        if best_iou < _IOU_THRESHOLD:
             # ── Step 2: sparse optical flow ───────────────────────────────
-            new_attrs = {}
+            best = None
             if not lk_attempted:
                 lk_attempted = True
-                src_path = get_image_path(source_base, channel)
-                tgt_path = get_image_path(target_base, channel)
-                if src_path and tgt_path:
-                    source_gray = _load_gray(src_path)
-                    target_gray = _load_gray(tgt_path)
-
-            if source_gray is not None and target_gray is not None:
+                donor_gray = service.read_image(donor_base, channel, gray=True)
+                target_gray = service.read_image(target_base, channel, gray=True)
+            if donor_gray is not None and target_gray is not None:
                 best_lk_iou = 0.0
-                best_lk_source: Optional[Annotation] = None
-                for src in candidates:
-                    predicted = _predict_bbox_via_lk(src.bbox, source_gray, target_gray)
+                for ann, values in candidates:
+                    predicted = _predict_bbox_via_lk(ann.bbox, donor_gray, target_gray)
                     if predicted is None:
                         continue
-                    iou = _bbox_iou(predicted, target_ann.bbox)
+                    iou = bbox_iou(predicted, target_ann.bbox)
                     if iou > best_lk_iou:
-                        best_lk_iou = iou
-                        best_lk_source = src
-
-                if best_lk_iou >= _LK_IOU_THRESHOLD and best_lk_source is not None:
-                    new_attrs = _attrs_to_propagate(best_lk_source, target_ann)
+                        best_lk_iou, best = iou, (ann, values)
+                if best_lk_iou < _LK_IOU_THRESHOLD:
+                    best = None
+                else:
                     log_debug(
-                        f"LK match ({best_lk_iou:.2f}) {source_base} → {target_base} "
+                        f"LK match ({best_lk_iou:.2f}) {donor_base} → {target_base} "
                         f"ann_id={target_ann.annotation_id}",
                         "PROPAGATOR",
                     )
+        if best is None:
+            continue
+
+        _, donor_values = best
+        target_confirmed = _confirmed_class_attrs(service, target_ann)
+        ann_fills = fills.setdefault(target_ann.annotation_id, {})
+        ann_conflicts = conflicts.setdefault(target_ann.annotation_id, {})
+        for key, value in donor_values.items():
+            if target_ann.attributes.get(key) is None:
+                ann_fills.setdefault(key, value)
+            elif (key in target_confirmed and target_confirmed[key] != value
+                  and key not in target_ann.attr_conflicts):
+                ann_conflicts.setdefault(key, {"value": value, "from": donor_base})
 
 
-        if new_attrs:
-            # Record which keys were propagated so the editor can highlight them
-            existing_propagated = set(target_ann.attributes.get("_propagated_attrs") or [])
-            new_attrs["_propagated_attrs"] = sorted(existing_propagated | set(new_attrs.keys()))
-            ok = label_service.update_annotation(
-                target_base, channel, target_ann.annotation_id,
-                new_attributes=new_attrs,
-            )
-            if ok:
-                updated += 1
-                log_debug(
-                    f"Propagated {list(new_attrs.keys())} from {source_base} to "
-                    f"{target_base} ann_id={target_ann.annotation_id}",
-                    "PROPAGATOR",
-                )
+# ── Public API ────────────────────────────────────────────────────────────────
 
-    if updated:
+def propagate_to_neighbours(
+    service: LabelService,
+    base: str,
+    channel: str,
+    ordered_bases: Sequence[str],
+) -> PropagationResult:
+    """Exchange class attributes between *base* and its previous and next images.
+
+    The neighbours are the images before and after *base* in *ordered_bases*
+    (the browsing order) that belong to the same dataset; in a collection, a
+    neighbour from another child dataset is skipped. Attributes go from each
+    neighbour to *base* and from *base* to each neighbour, following the rules
+    of this module. Each changed image is written once (LabelService.fill_attributes).
+
+    Returns:
+        Per image base, how many annotations were filled and how many got a
+        contradiction flagged (images without changes are left out).
+    """
+    result = PropagationResult({}, {})
+    if base not in ordered_bases:
+        return result
+    idx = ordered_bases.index(base)
+    dataset = service.dataset_key(base)
+    neighbours = [
+        ordered_bases[i] for i in (idx - 1, idx + 1)
+        if 0 <= i < len(ordered_bases) and service.dataset_key(ordered_bases[i]) == dataset
+    ]
+    if not neighbours:
+        return result
+
+    plans: Dict[str, _Plan] = {}
+    for neighbour in neighbours:
+        _plan_pair(service, neighbour, base, channel, plans.setdefault(base, ({}, {})))
+        _plan_pair(service, base, neighbour, channel, plans.setdefault(neighbour, ({}, {})))
+
+    for target_base, (fills, conflicts) in plans.items():
+        fills = {ann_id: keys for ann_id, keys in fills.items() if keys}
+        conflicts = {ann_id: keys for ann_id, keys in conflicts.items() if keys}
+        if not fills and not conflicts:
+            continue
+        service.fill_attributes(target_base, channel, fills, conflicts)
+        if fills:
+            result.filled[target_base] = len(fills)
+        if conflicts:
+            result.conflicts[target_base] = len(conflicts)
         log_info(
-            f"Attribute propagation: {source_base} → {target_base} "
-            f"({channel}): {updated} annotation(s) updated",
+            f"Attribute propagation into {target_base} ({channel}): "
+            f"{len(fills)} annotation(s) filled, {len(conflicts)} contradiction(s) flagged",
             "PROPAGATOR",
         )
-
-    return updated
+    return result

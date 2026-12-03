@@ -1,20 +1,5 @@
-"""Calibration services: detection, solving, and stereo extrinsics for LWIR/visible pairs.
+"""Calibration services: chessboard detection, candidate entries, intrinsic and stereo solvers.
 
-Exports the background workers and the queue helper that the viewer uses to keep calibration data fresh.
+The package imports nothing itself, so a headless module (calibration_entries) loads without
+the Qt-based services; import each service from its own module.
 """
-
-from .calibration_controller import CalibrationController
-from .calibration_debugger import CalibrationDebugger
-from .calibration_extrinsic_solver import CalibrationExtrinsicSample, CalibrationExtrinsicSolver
-from .calibration_queue import DeferredCalibrationQueue
-from .calibration_solver import CalibrationSample, CalibrationSolver
-
-__all__ = [
-    "CalibrationController",
-    "CalibrationDebugger",
-    "CalibrationExtrinsicSample",
-    "CalibrationExtrinsicSolver",
-    "CalibrationSample",
-    "CalibrationSolver",
-    "DeferredCalibrationQueue",
-]

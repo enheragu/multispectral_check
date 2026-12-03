@@ -2,8 +2,19 @@
 
 Walks selected datasets, applies the image and label pipelines, and
 writes the result to a target directory mirroring the workspace layout.
-A ``.export_info.yaml`` with full provenance (parameters, calibration,
-homography, parallax) is written at the root of the export.
+A ``.export_info.yaml`` with full provenance (who exported when, with which app
+version: ``generated``; parameters, calibration, homography, parallax, and the label
+schema each dataset's labels follow) is written at the root of the export. The exported
+label files keep each label's provenance (label_pipeline.export_label_dict).
+
+Each dataset's calibration is the one calibration_resolver gives it (own,
+collection or workspace default, never mixed). ``.export_info.yaml`` records
+it per dataset (``CalibrationResolution.record()``) and keeps the content of
+every calibration applied once, in a top-level ``calibrations`` map keyed by
+``<intrinsic sha256>+<extrinsic sha256>`` (``none`` for a missing file).
+A calibration is applied only when the export uses it (a requested transform needs it, or it
+projects the labels between the channels); only then must the images be the size it was
+solved for. Otherwise the dataset is exported without it, as with a broken one.
 
 The orchestrator is GUI-agnostic: progress is reported via a callback
 and cancellation is checked via another callback, so it can be driven
@@ -13,29 +24,37 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-try:
-    import cv2
-    import numpy as np
-except ImportError:
-    cv2 = None  # type: ignore
-    np = None  # type: ignore
+import cv2
 
+from backend.dataset_layout import CHANNEL_DIR_NAMES
 from backend.dataset_loader import DatasetLoader
+from backend.services.calibration.calibration_resolver import (
+    CalibrationReadError,
+    CalibrationResolution,
+    CalibrationSource,
+    LoadedCalibration,
+    effective_square_size_mm,
+    load_calibration,
+    resolve_calibration,
+)
 from backend.services.export.image_pipeline import (
-    CalibrationBundle,
+    ExportImageError,
     TransformParams,
+    calibration_size_mismatch,
     compute_export_homography,
+    maps_between_channels,
     transform_aligned_pair,
     transform_image_single,
 )
-from backend.services.export.label_pipeline import build_exported_labels
-from backend.services.labels.label_storage import LabelStorage
-from backend.services.workspace_config import get_workspace_config_service
+from backend.services.export.label_pipeline import build_exported_labels, export_label_dict
+from backend.services.labels.label_storage import LabelFileError, LabelStorage
+from backend.services.labels.label_types import LABEL_SOURCES, LabelConfig, resolve_labels_config
 from backend.utils.stereo_alignment import compute_auto_parallax
-from common.log_utils import log_debug, log_info, log_warning
-from common.yaml_utils import get_metadata_fields, load_yaml, save_yaml
+from common.log_utils import log_debug, log_error, log_info, log_warning
+from common.provenance import ORIGIN_GUI, stamp
+from common.yaml_utils import YamlReadError, load_yaml, save_yaml
 from config import get_config
 
 ProgressCB = Callable[[str, int, int], None]   # message, current, total
@@ -55,8 +74,12 @@ class ExportRequest:
     workspace_path: Path
     output_dir: Path                           # root for the export
     datasets: List[DatasetExportPlan]
-    channels: Tuple[str, ...]                  # subset of ("lwir", "visible")
+    channels: Tuple[str, ...]                  # subset of CHANNEL_DIR_NAMES
     params: TransformParams = field(default_factory=TransformParams)
+    # Where the export was launched (common.provenance ORIGIN_*), for the generated stamp
+    # of .export_info.yaml. The default is the GUI's export dialog: any other caller (a
+    # CLI or script) must pass its own origin, e.g. ORIGIN_CLI.
+    origin: str = ORIGIN_GUI
 
 
 @dataclass
@@ -68,11 +91,25 @@ class DatasetReport:
     labels_total: int = 0
     skipped_no_calibration: bool = False
     skipped_marked_for_deletion: int = 0
+    # Label files that could not be read: their image is exported without labels
+    label_errors: int = 0
+    # Images (one per channel) not exported because a requested transform could not be
+    # applied to them (calibration lacking, size not the calibrated one, undistortion failed)
+    image_errors: int = 0
     error: Optional[str] = None
-    # Parallax actually applied to this dataset (auto-computed from its own calibration);
+    # Parallax actually applied to this dataset (auto-computed from its calibration);
     # None when parallax correction was off or could not be computed.
     parallax_h_px: Optional[float] = None
     parallax_v_px: Optional[float] = None
+    # The calibration this dataset resolves to (CalibrationResolution.record()); None when
+    # it could not be resolved.
+    calibration: Optional[Dict[str, Any]] = None
+    # Why that calibration was not applied although the dataset was exported (broken, or
+    # nothing in the export uses it); None when it was applied, or there was none to apply.
+    calibration_not_applied: Optional[str] = None
+    # The label schema the dataset's labels follow (_label_schema_record); None when none
+    # applies. One that cannot be read stops the dataset's export (``error``).
+    label_schema: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -85,6 +122,59 @@ class ExportResult:
     cancelled: bool = False
 
 
+def resolve_export_calibration(dataset_path: Path, workspace_path: Path) -> CalibrationResolution:
+    """The calibration ``dataset_path`` exports with (resolve_calibration within the workspace).
+
+    A dataset the resolver cannot place inside the workspace (for instance one reached through
+    a symlink that points outside it) gives a broken resolution carrying the reason, so the
+    export dialog shows it and the export treats it like any other broken calibration.
+    """
+    try:
+        return resolve_calibration(dataset_path, workspace_path)
+    except ValueError as exc:
+        return CalibrationResolution(Path(dataset_path), CalibrationSource.NONE,
+                                     problem=f"cannot resolve its calibration: {exc}")
+
+
+# Why a calibration that loads is left out of a dataset's export (see _applies_calibration).
+CALIBRATION_UNUSED = "no requested transform needs it and it cannot project labels between the channels"
+
+
+def _transforms_need_calibration(params: TransformParams, channels: Sequence[str]) -> bool:
+    """Whether a requested transform needs a calibration: undistortion, or FOV alignment (both channels)."""
+    return params.undistort or (len(channels) == 2 and params.align_fov)
+
+
+def _applies_calibration(calib: LoadedCalibration, params: TransformParams, channels: Sequence[str]) -> bool:
+    """Whether the export uses ``calib``: a requested transform needs it, or it projects the
+    labels between the channels (label_pipeline, through the alignment homography)."""
+    return _transforms_need_calibration(params, channels) or maps_between_channels(calib)
+
+
+def calibration_shortfall(
+    resolution: CalibrationResolution,
+    params: TransformParams,
+    channels: Sequence[str],
+) -> Optional[str]:
+    """Why the requested transforms cannot run with this calibration, or None when they can.
+
+    Undistortion needs the intrinsic calibration, and FOV alignment (both channels) the
+    intrinsic and the extrinsic. A broken resolution gives ``calibration: <problem>``; a
+    calibration that is just missing gives a short reason. When no requested transform needs
+    a calibration, the result is None whatever the resolution is.
+    """
+    if not _transforms_need_calibration(params, channels):
+        return None
+    aligned = len(channels) == 2 and params.align_fov
+    if resolution.broken:
+        return f"calibration: {resolution.problem}"
+    if resolution.intrinsic is None:
+        return "no intrinsic calibration (needed for " + ("FOV alignment)" if aligned else "undistortion)")
+    if aligned and resolution.extrinsic is None:
+        return "no extrinsic calibration (needed for FOV alignment)"
+    return None
+
+
 def run_export(
     request: ExportRequest,
     *,
@@ -92,24 +182,18 @@ def run_export(
     cancelled: Optional[CancelCB] = None,
 ) -> ExportResult:
     """Execute an export request. Synchronous; suitable for a worker thread."""
-    if cv2 is None or np is None:
-        raise RuntimeError("OpenCV/NumPy not available — cannot run export")
-
     output_root = _prepare_output_root(request.output_dir, request.workspace_path)
     result = ExportResult(output_root=output_root)
 
     total_datasets = len(request.datasets)
-    total_image_units = _count_total_image_units(request)
+    sources = [_open_dataset(plan.dataset_path) for plan in request.datasets]
+    total_image_units = _count_total_image_units(sources, request.channels)
 
     images_done = 0
-    requires_alignment = (
-        len(request.channels) == 2 and request.params.align_fov
-    )
+    # Content of every calibration applied, keyed by _calibration_key (export_info provenance).
+    calibrations: Dict[str, Dict[str, Any]] = {}
 
-    # Track the calibration actually used (for export_info provenance).
-    used_calibrations: List[Tuple[Path, CalibrationBundle, Optional[Any]]] = []
-
-    for ds_idx, plan in enumerate(request.datasets):
+    for ds_idx, (plan, source) in enumerate(zip(request.datasets, sources)):
         if cancelled and cancelled():
             result.cancelled = True
             break
@@ -125,31 +209,63 @@ def run_export(
             )
 
         try:
-            calib = _load_calibration_for(plan.dataset_path)
-            if requires_alignment and calib is None:
-                report.skipped_no_calibration = True
-                log_warning(
-                    f"Skipping {plan.relative_path}: alignment requested but no calibration",
-                    "EXPORT",
-                )
+            resolution = resolve_export_calibration(plan.dataset_path, request.workspace_path)
+            report.calibration = resolution.record()
+            if source.error is not None:
+                report.error = source.error
                 continue
+            report.label_schema = _label_schema_record(plan.dataset_path)
+            shortfall = calibration_shortfall(resolution, request.params, request.channels)
+            if shortfall is not None:
+                if resolution.broken:
+                    report.error = shortfall
+                else:
+                    report.skipped_no_calibration = True
+                log_warning(f"Skipping {plan.relative_path}: {shortfall}", "EXPORT")
+                continue
+            loader = source.loader
+            report.skipped_marked_for_deletion = source.marked
 
-            # Per-dataset parallax: auto-compute from this dataset's own
-            # calibration so the export is correct even when the dataset
-            # was never opened in the GUI.
-            ds_params = _resolve_per_dataset_params(request.params, calib)
+            # The calibration is applied only when the export uses it (_applies_calibration), and
+            # then the images must be the size it was solved for. Otherwise the dataset is
+            # exported without it; a broken one reaches here only when no requested transform
+            # needs it.
+            calib: Optional[LoadedCalibration] = None
+            square_size: Tuple[Optional[float], Optional[str]] = (None, None)
+            not_applied: Optional[str] = resolution.problem if resolution.broken else None
+            if not resolution.broken and (resolution.intrinsic is not None or resolution.extrinsic is not None):
+                try:
+                    loaded = load_calibration(resolution)
+                except CalibrationReadError as exc:
+                    report.error = f"calibration: {exc}"
+                    continue
+                if _applies_calibration(loaded, request.params, request.channels):
+                    mismatch = _first_size_mismatch(loader, source.bases, loaded)
+                    if mismatch is not None:
+                        report.error = f"calibration: {mismatch}"
+                        log_warning(f"Skipping {plan.relative_path}: {mismatch}", "EXPORT")
+                        continue
+                    try:
+                        square_size = effective_square_size_mm(loaded)
+                    except CalibrationReadError as exc:
+                        report.error = f"calibration: {exc}"
+                        continue
+                    calib = loaded
+                else:
+                    not_applied = CALIBRATION_UNUSED
+            report.calibration_not_applied = not_applied
+            if not_applied is not None:
+                log_warning(f"{plan.relative_path}: exported without calibration: {not_applied}", "EXPORT")
+
+            # Per-dataset parallax: auto-compute from this dataset's calibration so the
+            # export is correct even when the dataset was never opened in the GUI.
+            ds_params = _resolve_per_dataset_params(request.params, calib, square_size[0])
             if ds_params.parallax and ds_params is not request.params:
                 report.parallax_h_px = float(ds_params.parallax_h)
                 report.parallax_v_px = float(ds_params.parallax_v)
 
-            loader = DatasetLoader(str(plan.dataset_path))
-            if not loader.load_dataset():
-                report.error = "no images found"
-                continue
-
-            marked_for_deletion = _load_marked_bases(plan.dataset_path)
             target_dir = output_root / plan.relative_path
-            label_storage = LabelStorage(plan.dataset_path)
+            label_storage = LabelStorage(plan.dataset_path, loader=loader)
 
             # Pre-compute homography for the export_info provenance.
             export_homography = None
@@ -164,16 +280,15 @@ def run_export(
                 )
 
             if calib is not None:
-                used_calibrations.append((plan.dataset_path, calib, export_homography))
+                calibrations.setdefault(
+                    _calibration_key(resolution),
+                    _calibration_entry(calib, export_homography, square_size),
+                )
 
-            for base in loader.image_bases:
+            for base in source.bases:
                 if cancelled and cancelled():
                     result.cancelled = True
                     break
-
-                if base in marked_for_deletion:
-                    report.skipped_marked_for_deletion += 1
-                    continue
 
                 stats = _process_base(
                     base=base,
@@ -188,6 +303,8 @@ def run_export(
                 report.images_lwir += stats.images_lwir
                 report.images_visible += stats.images_visible
                 report.labels_total += stats.labels
+                report.label_errors += len(stats.unreadable_label_files)
+                report.image_errors += stats.image_errors
 
                 images_done += stats.images_lwir + stats.images_visible
                 if progress and (images_done % 5 == 0 or images_done == total_image_units):
@@ -209,7 +326,7 @@ def run_export(
         output_root,
         request,
         result,
-        used_calibrations,
+        calibrations,
     )
 
     if progress:
@@ -222,6 +339,22 @@ def run_export(
     return result
 
 
+def _label_schema_record(dataset_path: Path) -> Optional[Dict[str, Any]]:
+    """Record of the label schema the dataset's labels follow, as provenance records it for
+    autolabel runs (LabelConfig.record()); None when no schema applies.
+
+    The schema is the one resolve_labels_config finds from the dataset folder (its
+    ``labels_config.yaml``, else the repository default), not a labels YAML chosen in the
+    GUI.
+
+    Raises:
+        ValueError: the schema cannot be read (LabelConfig.from_yaml's message): the
+            dataset's labels cannot be exported against it, so the dataset is not exported.
+    """
+    path = resolve_labels_config(dataset_path)
+    return None if path is None else LabelConfig.from_yaml(path).record()
+
+
 # ── per-base processing ──────────────────────────────────────────────────
 
 
@@ -230,6 +363,8 @@ class _PerBaseStats:
     images_lwir: int = 0
     images_visible: int = 0
     labels: int = 0
+    image_errors: int = 0
+    unreadable_label_files: Set[Path] = field(default_factory=set)
 
 
 def _process_base(
@@ -240,7 +375,7 @@ def _process_base(
     target_dir: Path,
     request: ExportRequest,
     params: TransformParams,
-    calib: Optional[CalibrationBundle],
+    calib: Optional[LoadedCalibration],
     aligned_export: bool = False,
 ) -> _PerBaseStats:
     """Export one image-pair base across the requested channels.
@@ -249,6 +384,10 @@ def _process_base(
     runs the pair-wise affine crop+resize pipeline so both outputs share
     the same scene area at the same size. Otherwise each requested
     channel is processed independently (undistort only).
+
+    An image the requested transforms cannot be applied to (ExportImageError)
+    is not written and counts in ``image_errors``; with alignment, or when an
+    image is not the calibrated size, that is the whole pair.
     """
     stats = _PerBaseStats()
     both_channels = len(request.channels) == 2
@@ -256,9 +395,9 @@ def _process_base(
     # Always read both channels' images if available — we need both
     # native sizes to project labels even when only one channel is being
     # exported.
-    images: Dict[str, Optional[Any]] = {"lwir": None, "visible": None}
-    native_sizes: Dict[str, Optional[Tuple[int, int]]] = {"lwir": None, "visible": None}
-    for channel in ("lwir", "visible"):
+    images: Dict[str, Optional[Any]] = {channel: None for channel in CHANNEL_DIR_NAMES}
+    native_sizes: Dict[str, Optional[Tuple[int, int]]] = {channel: None for channel in CHANNEL_DIR_NAMES}
+    for channel in CHANNEL_DIR_NAMES:
         path = loader.get_image_path(base, channel)
         if path is None:
             continue
@@ -273,31 +412,56 @@ def _process_base(
     write_lwir = "lwir" in request.channels
     write_vis = "visible" in request.channels
 
+    def _pair_failed(exc: ExportImageError) -> _PerBaseStats:
+        log_error(f"{target_dir / base}: pair not exported: {exc}", "EXPORT")
+        stats.image_errors += sum(1 for channel in request.channels if images[channel] is not None)
+        return stats
+
+    # The calibration applies only to images of the size it was solved for. Every image read is
+    # checked, the channel not requested too: it is read to project its labels onto the
+    # exported channel through the same calibration, so a wrong size there fails the pair.
+    if calib is not None:
+        try:
+            _check_native_sizes(native_sizes, calib)
+        except ExportImageError as exc:
+            return _pair_failed(exc)
+
     # ── Aligned pair path ───────────────────────────────────────────────
     if aligned_export and calib is not None:
-        aligned = transform_aligned_pair(
-            images.get("lwir"),
-            images.get("visible"),
-            calib=calib,
-            params=params,
-            keep_lwir=write_lwir,
-            keep_vis=write_vis,
-        )
+        try:
+            aligned = transform_aligned_pair(
+                images.get("lwir"),
+                images.get("visible"),
+                calib=calib,
+                params=params,
+                keep_lwir=write_lwir,
+                keep_vis=write_vis,
+            )
+        except ExportImageError as exc:
+            return _pair_failed(exc)
         if aligned is None:
             log_warning(f"[{base}] aligned-pair transform produced no output", "EXPORT")
             return stats
 
+        written: Dict[str, str] = {}
         if write_lwir and aligned.lwir_image is not None:
-            _write_image(target_dir, loader, base, "lwir", aligned.lwir_image)
-            stats.images_lwir += 1
+            image_file = _write_image(target_dir, loader, base, "lwir", aligned.lwir_image)
+            if image_file is not None:
+                written["lwir"] = image_file
+                stats.images_lwir += 1
         if write_vis and aligned.vis_image is not None:
-            _write_image(target_dir, loader, base, "visible", aligned.vis_image)
-            stats.images_visible += 1
+            image_file = _write_image(target_dir, loader, base, "visible", aligned.vis_image)
+            if image_file is not None:
+                written["visible"] = image_file
+                stats.images_visible += 1
 
         # Labels: each exported channel uses its own affine crop; the
         # other channel's labels are projected via H to this channel's
-        # native frame, then the same affine crop is applied.
+        # native frame, then the same affine crop is applied. A channel
+        # whose image was not written gets no labels.
         for channel in request.channels:
+            if channel not in written:
+                continue
             own_crop = (
                 aligned.lwir_crop_in_native
                 if channel == "lwir"
@@ -308,11 +472,12 @@ def _process_base(
                 if channel == "lwir"
                 else aligned.lwir_crop_in_native
             )
-            stats.labels += _write_labels(
+            _write_labels(
+                stats,
                 target_dir=target_dir,
-                loader=loader,
                 base=base,
                 channel=channel,
+                image_file=written[channel],
                 params=params,
                 calib=calib,
                 output_size=aligned.output_size,
@@ -329,23 +494,31 @@ def _process_base(
         img = images.get(channel)
         if img is None:
             continue
-        single = transform_image_single(
-            img,
-            channel=channel,
-            calib=calib,
-            params=params,
-        )
-        _write_image(target_dir, loader, base, channel, single.image)
+        try:
+            single = transform_image_single(
+                img,
+                channel=channel,
+                calib=calib,
+                params=params,
+            )
+        except ExportImageError as exc:
+            log_error(f"{target_dir / channel / base}: not exported: {exc}", "EXPORT")
+            stats.image_errors += 1
+            continue
+        image_file = _write_image(target_dir, loader, base, channel, single.image)
+        if image_file is None:
+            continue
         if channel == "lwir":
             stats.images_lwir += 1
         else:
             stats.images_visible += 1
 
-        stats.labels += _write_labels(
+        _write_labels(
+            stats,
             target_dir=target_dir,
-            loader=loader,
             base=base,
             channel=channel,
+            image_file=image_file,
             params=params,
             calib=calib,
             output_size=single.output_size,
@@ -365,37 +538,52 @@ def _write_image(
     base: str,
     channel: str,
     image: Any,
-) -> None:
-    out_path = target_dir / channel / f"{base}{_extension_for(loader, base, channel)}"
+) -> Optional[str]:
+    """Write one exported image; return its path relative to *target_dir*, None on failure."""
+    relative = Path(channel) / f"{base}{_extension_for(loader, base, channel)}"
+    out_path = target_dir / relative
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(out_path), image):
         log_warning(f"cv2.imwrite failed: {out_path}", "EXPORT")
+        return None
+    return relative.as_posix()
 
 
 def _write_labels(
+    stats: _PerBaseStats,
     *,
     target_dir: Path,
-    loader: DatasetLoader,
     base: str,
     channel: str,
+    image_file: str,
     params: TransformParams,
-    calib: Optional[CalibrationBundle],
+    calib: Optional[LoadedCalibration],
     output_size: Tuple[int, int],
     native_sizes: Dict[str, Optional[Tuple[int, int]]],
     label_storage: LabelStorage,
     both_channels: bool,
     own_crop: Optional[Tuple[int, int, int, int]],
     other_crop: Optional[Tuple[int, int, int, int]],
-) -> int:
+) -> None:
     """Build and save the union label YAML for one exported channel.
-    Returns the number of annotations written."""
-    own = label_storage.load_labels(channel, base)
+
+    *image_file* is the exported image, relative to *target_dir* (as written).
+    Adds the number of annotations written to ``stats.labels``. When a label file
+    of the image cannot be read, the image keeps no labels, the file is recorded
+    in ``stats.unreadable_label_files`` and the export goes on.
+    """
     other_channel = "visible" if channel == "lwir" else "lwir"
-    other = label_storage.load_labels(other_channel, base)
+    try:
+        own = label_storage.load(channel, base)
+        other = label_storage.load(other_channel, base)
+    except LabelFileError as exc:
+        log_error(f"Labels of {channel}/{base} not exported: {exc}", "EXPORT")
+        stats.unreadable_label_files.add(exc.path)
+        return
 
     labels_obj = build_exported_labels(
         target_channel=channel,
-        target_image_file=f"{channel}_{base}{_extension_for(loader, base, channel)}",
+        target_image_file=image_file,
         target_image_size=output_size,
         own_native_size=native_sizes[channel],
         other_native_size=native_sizes[other_channel],
@@ -408,11 +596,11 @@ def _write_labels(
         other_crop_in_native=other_crop,
     )
     if not labels_obj.annotations:
-        return 0
-    label_path = target_dir / "labels" / channel / f"{base}.yaml"
+        return
+    label_path = target_dir / get_config().labels_dir / channel / f"{base}.yaml"
     label_path.parent.mkdir(parents=True, exist_ok=True)
-    save_yaml(label_path, labels_obj.to_dict(), sort_keys=False)
-    return len(labels_obj.annotations)
+    save_yaml(label_path, export_label_dict(labels_obj), sort_keys=False)
+    stats.labels += len(labels_obj.annotations)
 
 
 def _extension_for(loader: DatasetLoader, base: str, channel: str) -> str:
@@ -423,96 +611,128 @@ def _extension_for(loader: DatasetLoader, base: str, channel: str) -> str:
 # ── calibration / marks / output prep ────────────────────────────────────
 
 
+def _check_native_sizes(
+    native_sizes: Dict[str, Optional[Tuple[int, int]]],
+    calib: LoadedCalibration,
+) -> None:
+    """Raise ExportImageError when an image read is not the size its channel was calibrated for."""
+    for channel, size in native_sizes.items():
+        if size is None:
+            continue
+        mismatch = calibration_size_mismatch(calib, channel, size)
+        if mismatch is not None:
+            raise ExportImageError(mismatch)
+
+
+def _first_size_mismatch(
+    loader: DatasetLoader,
+    bases: Sequence[str],
+    calib: LoadedCalibration,
+) -> Optional[str]:
+    """Why the dataset's images cannot take the calibration, judged on its first pair, or None.
+
+    A dataset whose images are not the calibrated size is an error as a whole, before any
+    image is written; a later pair of another size fails on its own (_process_base).
+    """
+    if not bases:
+        return None
+    sizes = {channel: loader.image_size(bases[0], channel) for channel in calib.image_size}
+    try:
+        _check_native_sizes(sizes, calib)
+    except ExportImageError as exc:
+        return str(exc)
+    return None
+
+
 def _resolve_per_dataset_params(
     base_params: TransformParams,
-    calib: Optional[CalibrationBundle],
+    calib: Optional[LoadedCalibration],
+    square_size_mm: Optional[float],
 ) -> TransformParams:
     """Return a per-dataset copy of ``base_params`` with parallax filled in.
 
     The dialog only carries the user's intent (parallax checkbox on/off);
     the actual pixel shift depends on each dataset's calibration. This
     auto-computes it from K_vis and T at the configured default depth,
-    so the export is correct without the user having to open the dataset.
+    with the calibration's effective square size, so the export is correct
+    without the user having to open the dataset.
     """
-    if not base_params.parallax or calib is None:
+    if not base_params.parallax or calib is None or not square_size_mm:
         return base_params
-
-    cfg = get_config()
-    square_size = calib.square_size_mm or cfg.chessboard_square_size_mm
-    depth_m = cfg.default_parallax_depth_m
-
-    translation = calib.extrinsic.get("translation") or calib.extrinsic.get("T")
-    if translation is None or not square_size:
+    visible = calib.matrices.get("visible")
+    if visible is None or calib.extrinsic is None:
         return base_params
 
     h, v = compute_auto_parallax(
-        target_matrix=calib.vis_matrix,
-        translation=translation,
-        square_size_mm=square_size,
-        depth_m=depth_m,
+        target_matrix=visible,
+        translation=calib.extrinsic["translation"],
+        square_size_mm=square_size_mm,
+        depth_m=get_config().default_parallax_depth_m,
     )
     return replace(base_params, parallax_h=round(h, 1), parallax_v=round(v, 1))
 
 
-def _load_calibration_for(dataset_path: Path) -> Optional[CalibrationBundle]:
-    """Resolve calibration: dataset's own files first, then workspace default."""
-    cfg = get_config()
-    intrinsic_path = dataset_path / cfg.calibration_intrinsic_filename
-    extrinsic_path = dataset_path / cfg.calibration_extrinsic_filename
+def _calibration_key(resolution: CalibrationResolution) -> str:
+    """Key of a calibration in export_info's ``calibrations`` map: its files' sha256."""
+    return "+".join(ref.sha256 if ref is not None else "none"
+                    for ref in (resolution.intrinsic, resolution.extrinsic))
 
-    ws = get_workspace_config_service()
-    default = ws.get_default_calibration()
-    if not intrinsic_path.exists():
-        if default and default.intrinsic_path and default.intrinsic_path.exists():
-            intrinsic_path = default.intrinsic_path
-    if not extrinsic_path.exists():
-        if default and default.extrinsic_path and default.extrinsic_path.exists():
-            extrinsic_path = default.extrinsic_path
 
-    if not intrinsic_path.exists() or not extrinsic_path.exists():
-        return None
-
-    try:
-        intrinsic_data = load_yaml(intrinsic_path)
-        extrinsic_data = load_yaml(extrinsic_path)
-    except Exception as e:
-        log_warning(f"Failed to load calibration for {dataset_path}: {e}", "EXPORT")
-        return None
-
-    channels = intrinsic_data.get("channels", {})
-    lwir_mat = channels.get("lwir")
-    vis_mat = channels.get("visible")
-    if not isinstance(lwir_mat, dict) or not isinstance(vis_mat, dict):
-        return None
-
-    sq = intrinsic_data.get("square_size") or intrinsic_data.get("square_length")
-    if isinstance(sq, dict):
-        sq = sq.get("value")
-    if sq is None:
-        cfg_calib = ws.config.calibration
-        sq = cfg_calib.square_size_mm
-
-    return CalibrationBundle(
-        lwir_matrix=lwir_mat,
-        vis_matrix=vis_mat,
-        extrinsic=extrinsic_data,
-        square_size_mm=float(sq) if sq else None,
+def _calibration_entry(
+    calib: LoadedCalibration,
+    homography: Optional[Any],
+    square_size: Tuple[Optional[float], Optional[str]],
+) -> Dict[str, Any]:
+    """The content of an applied calibration, as export_info's ``calibrations`` map keeps it."""
+    entry: Dict[str, Any] = {
+        channel: _serialize_matrix(matrix) for channel, matrix in sorted(calib.matrices.items())
+    }
+    entry["extrinsic"] = _serialize_extrinsic(calib.extrinsic) if calib.extrinsic is not None else None
+    entry["square_size_mm"] = square_size[0]
+    entry["square_size_origin"] = square_size[1]
+    entry["homography_export"] = (
+        [[float(homography[i, j]) for j in range(3)] for i in range(3)]
+        if homography is not None else None
     )
+    return entry
 
 
-def _load_marked_bases(dataset_path: Path) -> set:
-    """Return set of bases marked for deletion in .image_labels.yaml."""
+def _load_marked_bases(dataset_path: Path) -> Set[str]:
+    """Return the set of bases marked for deletion in .image_labels.yaml.
+
+    Raises YamlReadError when the file exists but cannot be read, or its marks are not a mapping.
+    """
     path = dataset_path / get_config().dataset_cache_filename
-    if not path.exists():
-        return set()
     try:
-        data = load_yaml(path)
-    except Exception:
+        data = load_yaml(path, strict=True)
+    except FileNotFoundError:
         return set()
-    marks = data.get("marks", {})
+    marks = data.get("marks") or {}
     if not isinstance(marks, dict):
-        return set()
+        raise YamlReadError(path, ValueError(f"marks is a {type(marks).__name__}, not a mapping"))
     return set(str(k) for k in marks.keys())
+
+
+@dataclass
+class _DatasetSource:
+    """A dataset to export, read once: its loader, the bases to export, or why it cannot be."""
+    loader: Optional[DatasetLoader]
+    bases: List[str] = field(default_factory=list)  # image bases not marked for deletion
+    marked: int = 0                                  # bases left out as marked for deletion
+    error: Optional[str] = None
+
+
+def _open_dataset(dataset_path: Path) -> _DatasetSource:
+    """Load a dataset's image list and its marks (strictly: a corrupt cache file is an error)."""
+    loader = DatasetLoader(str(dataset_path))
+    if not loader.load_dataset():
+        return _DatasetSource(loader=None, error="no images found")
+    try:
+        marked = _load_marked_bases(dataset_path)
+    except YamlReadError as exc:
+        return _DatasetSource(loader=None, error=str(exc))
+    bases = [base for base in loader.image_bases if base not in marked]
+    return _DatasetSource(loader=loader, bases=bases, marked=len(loader.image_bases) - len(bases))
 
 
 def _prepare_output_root(output_dir: Path, workspace_path: Path) -> Path:
@@ -523,16 +743,9 @@ def _prepare_output_root(output_dir: Path, workspace_path: Path) -> Path:
     return target
 
 
-def _count_total_image_units(request: ExportRequest) -> int:
+def _count_total_image_units(sources: Sequence[_DatasetSource], channels: Sequence[str]) -> int:
     """Approximate total image-write units for progress (for the bar denominator)."""
-    total = 0
-    for plan in request.datasets:
-        loader = DatasetLoader(str(plan.dataset_path))
-        if loader.load_dataset():
-            marked = _load_marked_bases(plan.dataset_path)
-            n = sum(1 for b in loader.image_bases if b not in marked)
-            total += n * len(request.channels)
-    return max(total, 1)
+    return max(sum(len(source.bases) for source in sources) * len(channels), 1)
 
 
 # ── export_info.yaml ─────────────────────────────────────────────────────
@@ -542,12 +755,18 @@ def _write_export_info(
     output_root: Path,
     request: ExportRequest,
     result: ExportResult,
-    used_calibrations: List[Tuple[Path, CalibrationBundle, Optional[Any]]],
+    calibrations: Dict[str, Dict[str, Any]],
 ) -> None:
-    """Write provenance + per-dataset stats + calibration to ``.export_info.yaml``."""
+    """Write provenance + per-dataset stats + calibration to ``.export_info.yaml``.
+
+    ``generated`` is the export's provenance stamp (common.provenance.stamp). Each dataset
+    entry carries its ``calibration`` record and its ``label_schema``; ``calibrations``
+    maps the key of each calibration applied (_calibration_key) to its content
+    (_calibration_entry).
+    """
     info: Dict[str, Any] = {
-        "version": 1,
-        **get_metadata_fields(),
+        "version": 2,
+        "generated": stamp(request.origin),
         "tool": "multispectral_check",
         "source_workspace": str(request.workspace_path),
         "parameters": {
@@ -559,7 +778,7 @@ def _write_export_info(
             },
             "resolution_mode": request.params.resolution_mode,
             # The applied parallax is per dataset (see each entry under "datasets").
-            "label_sources": ["manual", "reviewed"],
+            "label_sources": list(LABEL_SOURCES),
         },
         "totals": {
             "datasets": len(result.datasets),
@@ -574,30 +793,20 @@ def _write_export_info(
                 "labels_total": r.labels_total,
                 "skipped_no_calibration": r.skipped_no_calibration,
                 "skipped_marked_for_deletion": r.skipped_marked_for_deletion,
+                "label_errors": r.label_errors,
+                "image_errors": r.image_errors,
                 "parallax_h_px": r.parallax_h_px,
                 "parallax_v_px": r.parallax_v_px,
                 "error": r.error,
+                "calibration": r.calibration,
+                "calibration_not_applied": r.calibration_not_applied,
+                "label_schema": r.label_schema,
             }
             for r in result.datasets
         ],
+        "calibrations": calibrations,
         "cancelled": bool(result.cancelled),
     }
-
-    if used_calibrations:
-        # Use the first dataset's calibration as the representative one.
-        # (In practice a workspace default is shared across all of them.)
-        ds_path, calib, H = used_calibrations[0]
-        info["calibration"] = {
-            "from_dataset": str(ds_path.name),
-            "square_size_mm": calib.square_size_mm,
-            "lwir": _serialize_matrix(calib.lwir_matrix),
-            "visible": _serialize_matrix(calib.vis_matrix),
-            "extrinsic": _serialize_extrinsic(calib.extrinsic),
-        }
-        if H is not None:
-            info["calibration"]["homography_export"] = [
-                [float(H[i, j]) for j in range(3)] for i in range(3)
-            ]
 
     save_yaml(output_root / ".export_info.yaml", info, sort_keys=False)
     log_debug(f"Wrote export_info to {output_root}/.export_info.yaml", "EXPORT")
@@ -618,14 +827,7 @@ def _serialize_matrix(matrix: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _serialize_extrinsic(ext: Dict[str, Any]) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    R = ext.get("rotation") or ext.get("R")
-    T = ext.get("translation") or ext.get("T")
-    if R is not None:
-        out["rotation"] = R
-    if T is not None:
-        out["translation"] = T
-    return out
+    return {"rotation": ext["rotation"], "translation": ext["translation"]}
 
 
 __all__ = [
@@ -633,5 +835,7 @@ __all__ = [
     "ExportRequest",
     "ExportResult",
     "DatasetReport",
+    "calibration_shortfall",
+    "resolve_export_calibration",
     "run_export",
 ]

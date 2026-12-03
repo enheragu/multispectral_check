@@ -1,27 +1,19 @@
 """Queues and tracks duplicate signature scans across a dataset.
 
-Coordinates controller scheduling, progress reporting, and cancellation while emitting signals
-for ready signature pairs and handling failures gracefully.
+The sweep tracking (pending/failed images, progress, cancellation, end of the sweep) is
+PairSweepManager's; this manager relays the signatures, skips the images whose signatures are
+already known, and also scans single images on demand (the current image).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Optional, Set
+from typing import Dict, Optional
 
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal
-from backend.services.scans.timed_scan_runner import TimedScanRunner
+from PyQt6.QtCore import pyqtSignal
 
-from common.cancel_controller import CancelController
-from backend.services.progress_tracker import ProgressTracker
-from backend.services.signatures.signature_controller import SignatureController
-from backend.services.dataset_session import DatasetSession
-
-try:
-    from tqdm import tqdm
-    _TQDM_AVAILABLE = True
-except ImportError:
-    _TQDM_AVAILABLE = False
+from backend.services.pair_sweep_manager import PairSweepManager
+from common.provenance import stamp, sweep_origin
 
 
 @dataclass
@@ -31,95 +23,53 @@ class PrimeResult:
     total: int = 0
 
 
-class SignatureScanManager(QObject):
+class SignatureScanManager(PairSweepManager):
     signatureReady = pyqtSignal(int, str, object, object)
     signatureFailed = pyqtSignal(str, str)
-    sweepCompleted = pyqtSignal()  # Emitted when full sweep finishes
+    # A sweep ends with exactly one of these: sweepCompleted when every queued image got its
+    # signatures, sweepFailed (with a summary) when an image failed, the sweep was cancelled
+    # or a bug stopped it.
+    sweepCompleted = pyqtSignal()
 
-    def __init__(
-        self,
-        *,
-        parent: Optional[QObject],
-        session: DatasetSession,
-        controller: SignatureController,
-        progress_tracker: ProgressTracker,
-        cancel_controller: CancelController,
-        task_id: str,
-        max_inflight: int,
-        timer_interval_ms: int,
-        cancel_state_callback: Optional[Callable[[], None]] = None,
-        tqdm_position: Optional[int] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.session = session
-        self.state = session.state
-        self.controller = controller
-        self.progress_tracker = progress_tracker
-        self.cancel_controller = cancel_controller
-        self.task_id = task_id
-        self.max_inflight = max_inflight
-        self.timer_interval_ms = timer_interval_ms
-        self._cancel_state_callback = cancel_state_callback
-        self._tqdm_position = tqdm_position
+    sweep_name = "Duplicate"
+    progress_label = "Scanning duplicates"
+    terminal_label = "Duplicates"
 
-        self._pending: Set[str] = set()
-        self._completed: Set[str] = set()
-
-        self._queue_runner = TimedScanRunner(
-            parent=self,
-            max_inflight=max_inflight,
-            timer_interval_ms=timer_interval_ms,
-            schedule_fn=self._schedule_index,
-            on_progress=self._update_progress,
-        )
+    def __init__(self, **kwargs) -> None:
+        """Arguments as PairSweepManager (the controller is a SignatureController)."""
+        super().__init__(**kwargs)
+        # Whether the running sweep was primed with force=True (every image rescanned)
         self._force = False
-        self._scan_target = 0
-        self._progress_started = False
-        self._activity_total = 0
-        self._activity_done = 0
-        self._tqdm_bar = None
-
-        self.controller.signatureReady.connect(self._handle_ready)
-        self.controller.signatureFailed.connect(self._handle_failed)
-        self.controller.activityChanged.connect(self._handle_activity_changed)
+        # Provenance of the running sweep's duplicate marks: one stamp per run (prime)
+        self._stamp: Optional[Dict[str, str]] = None
 
     # Public API -------------------------------------------------
+    @property
+    def forced_sweep_running(self) -> bool:
+        """True while a sweep primed with force=True (the user's "Run duplicate sweep") runs;
+        the automatic sweep started when a dataset opens is not forced."""
+        return self._force and self._progress_started
+
     def reset_epoch(self) -> None:
         self.controller.reset()
-        self._reset_tracking()
-
-    def reset_progress(self) -> None:
         self._pending.clear()
         self._completed.clear()
-        self._queue_runner.reset()
-        self._force = False
-        self._scan_target = 0
-        self._progress_started = False
-        self._activity_total = 0
-        self._activity_done = 0
-        if self._tqdm_bar is not None:
-            self._tqdm_bar.close()
-            self._tqdm_bar = None
-        self.progress_tracker.finish(self.task_id)
-        self.cancel_controller.unregister(self.task_id)
-        if self._cancel_state_callback:
-            self._cancel_state_callback()
 
-    def cancel_all(self) -> None:
-        self.controller.cancel_all()
-        self.reset_progress()
+    def reset_progress(self) -> None:
+        """Stop the running sweep, if any, and clear its progress.
+
+        A sweep stopped here did not complete: it reports sweepFailed, never sweepCompleted.
+        """
+        self._stop_sweep("cancelled")
 
     def prime(self, *, force: bool = False) -> PrimeResult:
-        # Check if we have images (works for both datasets and collections)
-        if not self.session.has_images():
-            return PrimeResult(status="no-dataset")
+        status = self._no_images_status()
+        if status is not None:
+            return PrimeResult(status=status)
         total_pairs = self.session.total_pairs()
-        if total_pairs <= 0:
-            return PrimeResult(status="no-images")
         if force:
             self.reset_epoch()
             self.reset_progress()
-        if force:
             targets = list(range(total_pairs))
         else:
             # Get image bases from session (works for both datasets and collections)
@@ -127,136 +77,58 @@ class SignatureScanManager(QObject):
             targets = [
                 idx
                 for idx, base in enumerate(all_bases)
-                if base and not self._has_cached_signatures(base)
+                if base and not self._has_result(base)
             ]
-        self._scan_target = len(targets)
-        self._progress_started = False
+        if targets:
+            self._force = force
+            self._stamp = stamp(sweep_origin("duplicates"))
+        self._start_sweep(targets)
         if not targets:
-            self._update_progress()
             return PrimeResult(status="cached", queued=0, total=total_pairs)
-        self._queue_runner.start(targets)
-        self._force = force
-        self._update_progress()
         return PrimeResult(status="queued", queued=len(targets), total=total_pairs)
 
+    def mark_stamp(self) -> Dict[str, str]:
+        """Provenance for the duplicate marks of a signature that just arrived.
+
+        The running sweep's stamp (made by prime, kept until the sweep ends), else a fresh one:
+        an image scanned on its own (schedule_index outside a sweep) is a run by itself.
+        """
+        return self._stamp if self._stamp is not None else stamp(sweep_origin("duplicates"))
+
     def schedule_index(self, index: int, *, force: bool = False) -> Optional[str]:
-        """Public entry to schedule a single index (used by viewer on demand)."""
-        self._force = force
-        return self._schedule_index(index)
+        """Public entry to schedule a single index (used by viewer on demand).
 
+        *force* applies to this index only; it does not change the running sweep's force.
+        """
+        return self._schedule(index, force=force)
+
+    # PairSweepManager hooks -------------------------------------
     def _schedule_index(self, index: int) -> Optional[str]:
-        base = self.session.get_base(index)
-        if base is None:
-            return None
-        loader = self.session.get_loader_for_base(base)
-        if not loader:
-            return None
-        if not self._force:
-            if base in self._pending or base in self._completed:
-                return None
-            if self._has_cached_signatures(base):
-                self._completed.add(base)
-                return None
-        if self.controller.schedule_for_scan(index, base, loader):
-            self._pending.add(base)
-            return base
-        return None
+        """Runner callback: schedule the next index of the sweep with the sweep's force."""
+        return self._schedule(index, force=self._force)
 
-    # Internal helpers ------------------------------------------
-    def _finalize_job(self, base: Optional[str], *, success: bool) -> None:
-        if not base:
-            return
-        # Inform runner to free pending slot and advance queue
-        self._queue_runner.mark_completed(base)
-        self._pending.discard(base)
-        if success:
-            self._completed.add(base)
-        else:
-            self._completed.discard(base)
-        if self._activity_total > 0:
-            self._activity_done = min(self._activity_total, self._activity_done + 1)
-        self._update_progress()
-        if self._queue_runner.queued_count:
-            self._queue_runner._timer.start(self.timer_interval_ms)
-
-    def _has_cached_signatures(self, base: Optional[str]) -> bool:
-        if not base:
-            return False
+    def _has_result(self, base: str) -> bool:
         bucket = self.state.signatures.get(base)
         if not bucket:
             return False
         return bucket.get("lwir") is not None and bucket.get("visible") is not None
 
-    def _reset_tracking(self) -> None:
-        self._pending.clear()
-        self._completed.clear()
+    def _reset_sweep(self) -> None:
+        super()._reset_sweep()
+        self._force = False
+        self._stamp = None
 
-    def _update_progress(self) -> None:
-        pending = len(self._pending) + self._queue_runner.queued_count
-        total = self._scan_target or self._queue_runner.total
-        if pending <= 0 or total <= 0:
-            was_running = self._progress_started
-            if self._progress_started:
-                self.progress_tracker.finish(self.task_id)
-                self.cancel_controller.unregister(self.task_id)
-                if self._tqdm_bar is not None:
-                    self._tqdm_bar.close()
-                    self._tqdm_bar = None
-            self._progress_started = False
-            self._scan_target = 0
-            self._activity_total = 0
-            self._activity_done = 0
-            # Emit signal when sweep completes successfully
-            if was_running and pending == 0 and total > 0:
-                self.sweepCompleted.emit()
-            return
-        done = max(0, min(total - pending, total))
-        if not self._progress_started:
-            # Create tqdm bar for dataset-level duplicate scan
-            dataset_name = self.session.dataset_path.name if self.session.dataset_path else "dataset"
-            if _TQDM_AVAILABLE:
-                self._tqdm_bar = tqdm(
-                    total=total,
-                    desc=f"Duplicates {dataset_name}",
-                    unit="img",
-                    leave=False,
-                    dynamic_ncols=True,
-                    position=self._tqdm_position,
-                )
-            self.progress_tracker.start(
-                self.task_id,
-                "Scanning duplicates",
-                total,
-            )
-            self.cancel_controller.register(
-                self.task_id,
-                self.cancel_all,
-            )
-            self._progress_started = True
-        else:
-            # Update tqdm bar
-            if self._tqdm_bar is not None:
-                increment = done - self._tqdm_bar.n
-                if increment > 0:
-                    self._tqdm_bar.update(increment)
-            self.progress_tracker.update(
-                self.task_id,
-                done,
-                total,
-            )
-        self._activity_total = total
-        self._activity_done = done
-        if self._cancel_state_callback:
-            self._cancel_state_callback()
+    def _result_ready(self, index: int, base: str, lwir: object, visible: object) -> None:
+        self.signatureReady.emit(index, base, lwir, visible)
 
-    # Signal handlers -------------------------------------------
-    def _handle_ready(self, index: int, base: str, lwir_sig, vis_sig) -> None:
-        self._finalize_job(base, success=True)
-        self.signatureReady.emit(index, base, lwir_sig, vis_sig)
-
-    def _handle_failed(self, base: str, message: str) -> None:
-        self._finalize_job(base, success=False)
+    def _result_failed(self, base: str, message: str) -> None:
         self.signatureFailed.emit(base, message)
 
-    def _handle_activity_changed(self, pending: int) -> None:  # noqa: ARG002
-        self._update_progress()
+    def _sweep_ended(self, incomplete: Optional[str]) -> None:
+        """sweepCompleted only when every queued image succeeded, else sweepFailed."""
+        self._force = False
+        self._stamp = None
+        if incomplete is None:
+            self.sweepCompleted.emit()
+        else:
+            self.sweepFailed.emit(incomplete)

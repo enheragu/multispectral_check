@@ -8,7 +8,8 @@ crop fractions to the LWIR's native image. The two cropped images are
 then resized to a common output size depending on ``resolution_mode``.
 
 Three independent toggles, all default ON:
-- undistort:  cv2.undistort with K, D
+- undistort:  cv2.undistort with K, D (an image that cannot be undistorted raises
+  ExportImageError: it is never exported distorted)
 - align_fov:  do the FOV crop / resize described above
 - parallax:   adds the depth-based pixel shift to the homography
 
@@ -25,15 +26,13 @@ projection so they stay coherent with what the user sees in the GUI.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Optional, Tuple
 
-try:
-    import cv2
-    import numpy as np
-except ImportError:
-    cv2 = None  # type: ignore
-    np = None  # type: ignore
+import cv2
+import numpy as np
 
+from backend.dataset_layout import CHANNEL_DIR_NAMES
+from backend.services.calibration.calibration_resolver import LoadedCalibration
 from backend.utils.stereo_alignment import compute_alignment_homography
 from common.log_utils import log_debug, log_warning
 
@@ -53,13 +52,9 @@ class TransformParams:
     parallax_v: float = 0.0
 
 
-@dataclass
-class CalibrationBundle:
-    """Loaded calibration for a single dataset, or None if missing."""
-    lwir_matrix: Dict[str, Any]      # {camera_matrix, distortion, image_size}
-    vis_matrix: Dict[str, Any]
-    extrinsic: Dict[str, Any]        # {rotation, translation}
-    square_size_mm: Optional[float] = None
+class ExportImageError(Exception):
+    """One image cannot be exported as requested: the calibration lacks what a requested
+    transform needs, its size is not the calibrated one, or its undistortion failed."""
 
 
 @dataclass
@@ -83,8 +78,14 @@ class TransformResult:
     output_size: Tuple[int, int]
 
 
+def maps_between_channels(calib: LoadedCalibration) -> bool:
+    """Whether the calibration relates the two channels' pixels: it has both channels'
+    intrinsics and the extrinsic, as the alignment homography needs."""
+    return "lwir" in calib.matrices and "visible" in calib.matrices and calib.extrinsic is not None
+
+
 def compute_export_homography(
-    calib: CalibrationBundle,
+    calib: LoadedCalibration,
     params: TransformParams,
     *,
     source_is_lwir: bool,
@@ -92,57 +93,58 @@ def compute_export_homography(
     """Build the homography to use for the export, with parallax baked in.
 
     Returns the matrix that maps SOURCE pixel coords to TARGET pixel coords
-    (LWIR→Visible if source_is_lwir, otherwise Visible→LWIR).
+    (LWIR→Visible if source_is_lwir, otherwise Visible→LWIR), or None when the
+    calibration lacks either channel's intrinsics or the extrinsic.
     """
-    h = params.parallax_h if params.parallax else 0.0
-    v = params.parallax_v if params.parallax else 0.0
-
-    if source_is_lwir:
-        return compute_alignment_homography(
-            source_matrix=calib.lwir_matrix,
-            target_matrix=calib.vis_matrix,
-            rotation=calib.extrinsic.get("rotation") or calib.extrinsic.get("R"),
-            translation=calib.extrinsic.get("translation") or calib.extrinsic.get("T"),
-            image_size=_image_size(calib.lwir_matrix),
-            source_is_lwir=True,
-            parallax_h=h,
-            parallax_v=v,
-        )
+    if not maps_between_channels(calib):
+        return None
+    lwir = calib.matrices["lwir"]
+    visible = calib.matrices["visible"]
+    source, target = (lwir, visible) if source_is_lwir else (visible, lwir)
     return compute_alignment_homography(
-        source_matrix=calib.vis_matrix,
-        target_matrix=calib.lwir_matrix,
-        rotation=calib.extrinsic.get("rotation") or calib.extrinsic.get("R"),
-        translation=calib.extrinsic.get("translation") or calib.extrinsic.get("T"),
-        image_size=_image_size(calib.vis_matrix),
-        source_is_lwir=False,
-        parallax_h=h,
-        parallax_v=v,
+        source_matrix=source,
+        target_matrix=target,
+        rotation=calib.extrinsic["rotation"],
+        translation=calib.extrinsic["translation"],
+        image_size=calib.image_size["lwir" if source_is_lwir else "visible"],
+        source_is_lwir=source_is_lwir,
+        parallax_h=params.parallax_h if params.parallax else 0.0,
+        parallax_v=params.parallax_v if params.parallax else 0.0,
     )
+
+
+def calibration_size_mismatch(
+    calib: LoadedCalibration,
+    channel: str,
+    native_size: Tuple[int, int],
+) -> Optional[str]:
+    """Why an image of ``native_size`` (w, h) cannot take the calibration of ``channel``, or None.
+
+    The calibration applies only to images of the size it was solved for; a channel the
+    calibration does not cover gives None.
+    """
+    calibrated = calib.image_size.get(channel)
+    if calibrated is None or tuple(native_size) == tuple(calibrated):
+        return None
+    return (f"{channel} images are {native_size[0]}x{native_size[1]} but the calibration "
+            f"was solved for {calibrated[0]}x{calibrated[1]}")
 
 
 def transform_image_single(
     image: "np.ndarray",
     *,
     channel: str,
-    calib: Optional[CalibrationBundle],
+    calib: Optional[LoadedCalibration],
     params: TransformParams,
 ) -> TransformResult:
     """Transform a single channel without inter-channel alignment.
 
     Used when only one channel is being exported (no FOV alignment to
     do). Applies undistort if requested and crops the magenta sentinel
-    border so no residual undistort halo remains.
+    border so no residual undistort halo remains. Raises ExportImageError
+    when the requested undistortion cannot be applied.
     """
-    if cv2 is None or np is None:
-        h, w = image.shape[:2]
-        return TransformResult(image=image, output_size=(w, h))
-
-    if calib is not None:
-        out, _rect = _maybe_undistort_and_crop(image, channel, calib, params)
-        if out is None:
-            out = image
-    else:
-        out = image
+    out, _rect = _maybe_undistort_and_crop(image, channel, calib, params)
     return TransformResult(image=out, output_size=(out.shape[1], out.shape[0]))
 
 
@@ -150,7 +152,7 @@ def transform_aligned_pair(
     lwir_image: Optional["np.ndarray"],
     vis_image: Optional["np.ndarray"],
     *,
-    calib: CalibrationBundle,
+    calib: LoadedCalibration,
     params: TransformParams,
     keep_lwir: bool = True,
     keep_vis: bool = True,
@@ -177,15 +179,15 @@ def transform_aligned_pair(
     may be ``None`` if that channel was unreadable; the corresponding
     output channel will be ``None`` too.
 
-    Returns ``None`` if there's no valid overlap or calibration is bad.
+    Returns ``None`` if there's no valid overlap. Raises ExportImageError when
+    the calibration lacks a channel's intrinsics or the extrinsic, or an
+    undistortion fails.
     """
-    if cv2 is None or np is None:
-        return None
-
-    lwir_size_calib = _image_size(calib.lwir_matrix)
-    vis_size_calib = _image_size(calib.vis_matrix)
-    if lwir_size_calib is None or vis_size_calib is None:
-        return None
+    missing = [f"{channel} intrinsics" for channel in CHANNEL_DIR_NAMES if channel not in calib.matrices]
+    if calib.extrinsic is None:
+        missing.append("extrinsic")
+    if missing:
+        raise ExportImageError(f"FOV alignment needs the {' and '.join(missing)}, which the calibration lacks")
 
     # ── 1) Undistort each channel and crop to the valid area ───────────
     # Both ops in one shot: ``_maybe_undistort_and_crop`` returns the
@@ -210,7 +212,7 @@ def transform_aligned_pair(
     # pixel coords — which is what H is calibrated for.
     H = compute_export_homography(calib, params, source_is_lwir=True)
     if H is None:
-        return None
+        raise ExportImageError("the alignment homography cannot be computed from the calibration")
 
     lwir_corners_native = np.array(
         [
@@ -329,7 +331,7 @@ def transform_aligned_pair(
 def _maybe_undistort_and_crop(
     image: Optional["np.ndarray"],
     channel: str,
-    calib: CalibrationBundle,
+    calib: Optional[LoadedCalibration],
     params: TransformParams,
 ) -> Tuple[Optional["np.ndarray"], Tuple[int, int, int, int]]:
     """Undistort + crop to the valid (in-frame) area.
@@ -348,15 +350,21 @@ def _maybe_undistort_and_crop(
     native pixel grid** (= same coords H is calibrated for; same coords
     where labels live). When ``params.undistort`` is False this is just
     the full image rect.
+
+    Raises ExportImageError when undistortion is requested but the
+    calibration has no intrinsics for ``channel``, or OpenCV fails on it:
+    the image is never returned distorted.
     """
     if image is None:
         return None, (0, 0, 0, 0)
     h, w = image.shape[:2]
     if not params.undistort:
         return image, (0, 0, w, h)
-    K, D = _read_intrinsic(calib.lwir_matrix if channel == "lwir" else calib.vis_matrix)
-    if K is None or D is None:
-        return image, (0, 0, w, h)
+    matrix = calib.matrices.get(channel) if calib is not None else None
+    if matrix is None:
+        raise ExportImageError(f"undistortion requested but the calibration has no {channel} intrinsics")
+    K = np.asarray(matrix["camera_matrix"], dtype=np.float64)
+    D = np.asarray(matrix["distortion"], dtype=np.float64).ravel()
     try:
         map1, map2 = cv2.initUndistortRectifyMap(
             K, D, None, K, (w, h), cv2.CV_32FC1
@@ -376,15 +384,14 @@ def _maybe_undistort_and_crop(
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=0,
         )
-        cropped, rect = _crop_to_valid_rect(undistorted, valid_mask)
-        log_debug(
-            f"[export] undistorted {channel} {w}x{h} -> valid rect={rect}",
-            "EXPORT",
-        )
-        return cropped, rect
-    except Exception as e:
-        log_warning(f"undistort failed on {channel}: {e}", "EXPORT")
-        return image, (0, 0, w, h)
+    except cv2.error as exc:
+        raise ExportImageError(f"undistortion of {channel} failed: {exc}") from exc
+    cropped, rect = _crop_to_valid_rect(undistorted, valid_mask)
+    log_debug(
+        f"[export] undistorted {channel} {w}x{h} -> valid rect={rect}",
+        "EXPORT",
+    )
+    return cropped, rect
 
 
 def _crop_to_valid_rect(
@@ -444,48 +451,16 @@ def _resize_if_needed(
     return cv2.resize(patch, (tw, th), interpolation=interp)
 
 
-def _read_intrinsic(matrix: Dict[str, Any]) -> Tuple[Optional[Any], Optional[Any]]:
-    """Return (K, D) numpy arrays from a calibration matrix dict, or (None, None)."""
-    if np is None:
-        return None, None
-    K_data = matrix.get("camera_matrix") or matrix.get("data")
-    if isinstance(K_data, dict):
-        K_data = K_data.get("data")
-    if not K_data:
-        return None, None
-    try:
-        K = np.array(K_data, dtype=np.float64).reshape(3, 3)
-    except Exception:
-        return None, None
-
-    D_data = matrix.get("distortion")
-    if isinstance(D_data, dict):
-        D_data = D_data.get("data")
-    if D_data is None:
-        D = np.zeros(5, dtype=np.float64)
-    else:
-        try:
-            D = np.array(D_data, dtype=np.float64).flatten()
-        except Exception:
-            D = np.zeros(5, dtype=np.float64)
-    return K, D
-
-
-def _image_size(matrix: Dict[str, Any]) -> Optional[Tuple[int, int]]:
-    raw = matrix.get("image_size")
-    if isinstance(raw, list) and len(raw) >= 2:
-        return (int(raw[0]), int(raw[1]))
-    return None
-
-
 __all__ = [
     "RESOLUTION_UPSAMPLE",
     "RESOLUTION_DOWNSAMPLE",
     "TransformParams",
-    "CalibrationBundle",
+    "ExportImageError",
     "AlignedPair",
     "TransformResult",
+    "calibration_size_mismatch",
     "compute_export_homography",
+    "maps_between_channels",
     "transform_image_single",
     "transform_aligned_pair",
 ]

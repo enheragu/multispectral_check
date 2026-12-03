@@ -9,18 +9,17 @@ from typing import Dict, Iterable, Optional, Tuple
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 
-from backend.dataset_loader import DatasetLoader
 from backend.services.base_queue_controller import BaseQueueController
-from backend.utils.calibration import analyze_pair_from_paths
+from backend.services.image_source import ImageSource
+from backend.utils.calibration import analyze_base
 from common.log_utils import log_debug, log_info, log_warning, log_error, log_perf
-
 
 
 class CalibrationTaskSignals(QObject):
     completed = pyqtSignal(int, str, dict, dict)
     channel_errors = pyqtSignal(int, str, dict)  # epoch, base, {channel: message}
     failed = pyqtSignal(int, str, str)
-    finished = pyqtSignal(str)
+    finished = pyqtSignal(object)  # the task
 
     def __init__(self) -> None:
         super().__init__()
@@ -31,16 +30,14 @@ class CalibrationTask(QRunnable):
         self,
         epoch: int,
         base: str,
-        loader: Optional[DatasetLoader],
+        source: ImageSource,
         pattern_size: Tuple[int, int],
-        local_base: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.epoch = epoch
-        self.base = base  # Full base (may be namespaced for collections)
-        self.loader = loader
+        self.base = base  # Full base (namespaced for collections)
+        self.source = source  # Resolves and reads the base's images (analyze_base)
         self.pattern_size = pattern_size
-        self.local_base = local_base or base  # Local base for file access
         self.signals = CalibrationTaskSignals()
         self._cancel_event = Event()
 
@@ -55,21 +52,13 @@ class CalibrationTask(QRunnable):
         start = time.perf_counter()
         try:
             self._ensure_not_cancelled()
-            if not self.loader:
-                raise RuntimeError(f"No loader available for {self.base}")
-            # Use local_base for file access (handles namespaced bases in collections)
-            lwir_path = self.loader.get_image_path(self.local_base, "lwir")
-            vis_path = self.loader.get_image_path(self.local_base, "visible")
-            if lwir_path is None or vis_path is None:
-                raise FileNotFoundError(f"Missing image path(s) for {self.base}")
-            self._ensure_not_cancelled()
-            # Per-channel exceptions are caught and logged inside analyze_pair_from_paths, so a
-            # failing channel no longer discards the other channel's result.
-            results, corners, errors = analyze_pair_from_paths(
-                self.base,  # Use full base for result tracking
-                lwir_path,
-                vis_path,
-                self.pattern_size,
+            # Raises FileNotFoundError when a channel is missing. Per-channel exceptions are
+            # caught and logged inside analyze_pair_images, so a failing channel no longer
+            # discards the other channel's result. cancel() stops the detection between its
+            # stages (DetectionCancelled), so cancel_all and the viewer's close do not wait for
+            # a whole detection.
+            results, corners, errors = analyze_base(
+                self.source, self.base, self.pattern_size, cancel=self._cancel_event
             )
             self._ensure_not_cancelled()
             try:
@@ -82,12 +71,13 @@ class CalibrationTask(QRunnable):
                 # Signals object may be deleted if GUI closed
                 pass
         except Exception as exc:  # noqa: BLE001
-            if not self._cancel_event.is_set():
-                log_warning(
-                    f"Calibration detection task failed for {self.base}: {type(exc).__name__}: {exc}\n"
-                    f"{traceback.format_exc().rstrip()}",
-                    "CALIB",
-                )
+            if self._cancel_event.is_set():
+                return  # cancelled: neither a result nor a failure; `finished` (below) still runs
+            log_warning(
+                f"Calibration detection task failed for {self.base}: {type(exc).__name__}: {exc}\n"
+                f"{traceback.format_exc().rstrip()}",
+                "CALIB",
+            )
             try:
                 self.signals.failed.emit(self.epoch, self.base, str(exc))
             except RuntimeError:
@@ -96,7 +86,7 @@ class CalibrationTask(QRunnable):
         finally:
             log_perf(f"detect base={self.base} in {time.perf_counter()-start:.3f}s")
             try:
-                self.signals.finished.emit(self.base)
+                self.signals.finished.emit(self)
             except RuntimeError:
                 # Signals object may be deleted if GUI closed
                 pass
@@ -127,30 +117,14 @@ class CalibrationController(BaseQueueController[str, CalibrationTask]):
     # BaseQueueController abstract method implementations
     # --------------------------------------------------------------
 
-    def _get_loader_for_base(self, base: str) -> Optional[DatasetLoader]:
-        """Get the appropriate loader for a base (handles collections with namespaced bases)."""
-        # Direct dataset
-        if self.session.loader:
-            return self.session.loader
-        # Collection - need to find child loader for namespaced base
-        if self.session.collection:
-            return self.session.collection.get_loader_for_base(base)
-        return None
-
     def _create_task(self, base: str) -> CalibrationTask:
-        """Create calibration task for the given base."""
-        loader = self._get_loader_for_base(base)
-        # For collections, we need to use the local base name (without namespace)
-        local_base = base
-        if self.session.collection and "/" in base:
-            local_base = base.split("/", 1)[1]
-        task = CalibrationTask(
-            self._epoch,
-            base,  # Keep full base for tracking
-            loader,
-            self.pattern_size,
-            local_base=local_base,  # Pass local base for file access
-        )
+        """Create calibration task for the given base.
+
+        The task captures the current source (DatasetSession.image_source). A dataset
+        switch bumps the epoch, so results of tasks created for the previous source are
+        discarded.
+        """
+        task = CalibrationTask(self._epoch, base, self.session.image_source, self.pattern_size)
         task.signals.completed.connect(self._handle_task_completed)
         task.signals.channel_errors.connect(self._handle_task_channel_errors)
         task.signals.failed.connect(self._handle_task_failed)
@@ -161,8 +135,7 @@ class CalibrationController(BaseQueueController[str, CalibrationTask]):
         """Check if base can be scheduled."""
         if not base:
             return False
-        # Check we have either loader or collection
-        if not self.session.loader and not self.session.collection:
+        if self.session.image_source is None:
             return False
         if not force and (base in self._running or self._is_queued(base)):
             return False
@@ -225,5 +198,5 @@ class CalibrationController(BaseQueueController[str, CalibrationTask]):
             return
         self.calibrationFailed.emit(base, message)
 
-    def _handle_task_finished(self, base: str) -> None:
-        self._mark_task_finished(base)
+    def _handle_task_finished(self, task: CalibrationTask) -> None:
+        self._mark_task_finished(task.base, task)

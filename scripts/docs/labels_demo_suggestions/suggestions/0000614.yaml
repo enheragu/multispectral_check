@@ -1,0 +1,10 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 2
+  suggestions:
+  - id: 1
+    class_id: '1'
+    bbox: [0.8008006811141968, 0.48806232213974, 0.011780585162341595, 0.03394443169236183]
+    score: 0.2684343457221985
+    phrase: person
+    status: pending

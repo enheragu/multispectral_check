@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import QGridLayout, QLabel, QVBoxLayout, QWidget
 
 from frontend.widgets import style
 
+from backend.dataset_layout import CHANNEL_DIR_NAMES
 from backend.services.viewer_state import ViewerState
 from common.reasons import (
     REASON_BLURRY,
@@ -138,7 +139,7 @@ class StatsPanel(QWidget):
                 continue
             # Presence in dict = marked (no explicit 'marked' check needed)
             results = data.get("results", {})
-            positives = sum(1 for ch in ("lwir", "visible") if results.get(ch) is True)
+            positives = sum(1 for ch in CHANNEL_DIR_NAMES if results.get(ch) is True)
             is_auto = data.get("auto", False)
             corners_data = data.get("corners") or {}
             has_interp = bool(data.get("has_interp")) or (
@@ -225,11 +226,10 @@ class StatsPanel(QWidget):
                 "STATS",
             )
         # Extract RMS from matrices for calibration result display
-        matrices = state.cache_data.get("_matrices") or {}
-        extrinsic = state.cache_data.get("_extrinsic") or {}
+        extrinsic = (session.calibration_extrinsic if session else None) or {}
         # Safe extraction: matrices[channel] may be None or dict
-        lwir_mat = matrices.get("lwir")
-        vis_mat = matrices.get("visible")
+        lwir_mat = session.calibration_matrices("lwir") if session else None
+        vis_mat = session.calibration_matrices("visible") if session else None
         calibration_rms = {
             "lwir": lwir_mat.get("reprojection_error") if isinstance(lwir_mat, dict) else None,
             "visible": vis_mat.get("reprojection_error") if isinstance(vis_mat, dict) else None,

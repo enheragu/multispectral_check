@@ -1,0 +1,30 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 5
+  suggestions:
+  - id: 1
+    class_id: '2'
+    bbox: [0.8954048156738281, 0.4800674319267273, 0.09808211028575897, 0.05182294920086861]
+    score: 0.5653940439224243
+    phrase: car
+    status: pending
+  - id: 2
+    class_id: '4'
+    bbox: [0.6001622080802917, 0.5278334021568298, 0.11747613549232483, 0.05572819337248802]
+    score: 0.4398934543132782
+    phrase: bicycle
+    attributes: {propulsion: bicycle}
+    status: pending
+  - id: 3
+    class_id: '11'
+    bbox: [0.507129967212677, 0.44268685579299927, 0.016966577619314194, 0.024203689768910408]
+    score: 0.35109296441078186
+    phrase: traffic sign
+    status: pending
+  - id: 4
+    class_id: '1'
+    bbox: [0.5390771627426147, 0.5356460809707642, 0.10410518199205399, 0.043654318898916245]
+    score: 0.4109823703765869
+    phrase: person
+    status: covered
+    covers: {label_id: 1, iou: 0.7489}

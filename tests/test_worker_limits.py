@@ -1,5 +1,10 @@
 """Tests for WorkerLimits.calculate (pure CPU-based worker budget)."""
-from backend.services.thread_pool_manager import WorkerLimits
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from backend.services.worker_limits import WorkerLimits
 
 
 def test_calculate_is_cpu_based_and_sane():
@@ -17,3 +22,16 @@ def test_dead_fields_removed():
     assert not hasattr(lim, "workspace_sweep")
     assert not hasattr(lim, "enhancement")
     assert not hasattr(lim, "total_potential_workers")
+
+
+def test_headless_modules_import_without_qt():
+    """The CLIs size their pools with WorkerLimits and load corner files without PyQt6."""
+    code = (
+        "import sys\n"
+        "import backend.services.calibration_corners_io, backend.services.worker_limits, backend.dataset_layout\n"
+        "print(sorted(name for name in sys.modules if name.startswith('PyQt6')))\n"
+    )
+    src = Path(__file__).resolve().parents[1] / "src"
+    env = dict(os.environ, PYTHONPATH=str(src))
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
+    assert result.stdout.strip().splitlines()[-1] == "[]"

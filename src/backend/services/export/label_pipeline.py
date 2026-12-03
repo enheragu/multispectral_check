@@ -6,8 +6,9 @@ shared cropped output (no projective warp), so labels stay coherent
 with the cropped/resized images produced by ``transform_aligned_pair``.
 
 Behavior:
-- Only ``manual`` and ``reviewed`` annotations are exported (auto-pending
-  are dropped).
+- Every annotation of the label files is exported: they hold only boxes a person
+  validated (detector suggestions live in ``labels/suggestions/`` and are never
+  exported).
 - Output is the **union** of both channels' annotations expressed in
   the exported channel's frame:
     * Annotations native to this channel pass through (subject to the
@@ -19,33 +20,31 @@ Behavior:
 - When both channels are exported aligned, both YAMLs end up carrying
   identical normalized coordinates because the cropped+resized frames
   share the same scene area at the same output size.
+
+Exported label file (export_label_dict), the project's label format without the
+app's internal bookkeeping:
+- ``image_file``, ``channel`` and ``annotations``; no ``next_id`` (the next id the
+  app would assign) and no file header (``app_version``, ``schema_version``,
+  ``last_updated``: the export's own stamp is in ``.export_info.yaml``).
+- Each annotation keeps ``class_id``, ``bbox``, ``source``, ``attributes``, ``id``
+  and ``provenance`` (who created and modified it, and the suggestion it came from),
+  so exported labels stay traceable. ``suggested_attrs`` and ``attr_conflicts`` (the
+  review state of machine-filled attributes) are dropped. A label projected from the
+  other channel has ``attributes.projected_from`` set to that channel.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+import dataclasses
+from typing import Any, Dict, Optional, Tuple
 
-try:
-    import cv2
-    import numpy as np
-except ImportError:
-    cv2 = None  # type: ignore
-    np = None  # type: ignore
-
+from backend.services.calibration.calibration_resolver import LoadedCalibration
 from backend.services.export.image_pipeline import (
-    CalibrationBundle,
     TransformParams,
     compute_export_homography,
 )
 from backend.services.labels.bbox_transform import project_bbox_with_homography
-from backend.services.labels.label_types import (
-    Annotation,
-    AnnotationSource,
-    ImageLabels,
-)
-from common.log_utils import log_debug, log_warning
-
-
-PERSISTENT_SOURCES = (AnnotationSource.MANUAL, AnnotationSource.REVIEWED)
+from backend.services.labels.label_types import Annotation, ImageLabels
+from common.log_utils import log_debug
 
 
 def build_exported_labels(
@@ -57,7 +56,7 @@ def build_exported_labels(
     other_native_size: Optional[Tuple[int, int]],
     own_labels: Optional[ImageLabels],
     other_labels: Optional[ImageLabels],
-    calib: Optional[CalibrationBundle],
+    calib: Optional[LoadedCalibration],
     params: TransformParams,
     both_channels_selected: bool,
     own_crop_in_native: Optional[Tuple[int, int, int, int]] = None,
@@ -74,7 +73,7 @@ def build_exported_labels(
         other_native_size: Other channel's native pixel size (matches
             normalized bboxes in ``other_labels``).
         own_labels / other_labels: Source label sets.
-        calib: Calibration bundle (or None — no projection then).
+        calib: Calibration applied (or None — no projection then).
         params: Transform parameters.
         both_channels_selected: Whether the export includes both channels.
         own_crop_in_native: For aligned exports, the (x, y, w, h) crop
@@ -98,8 +97,6 @@ def build_exported_labels(
         own_w, own_h = own_native_size
         crop = own_crop_in_native if aligned_export else (0, 0, own_w, own_h)
         for ann in own_labels.annotations:
-            if ann.source not in PERSISTENT_SOURCES:
-                continue
             new_bbox = _apply_affine_crop(ann.bbox, own_native_size, crop)
             if new_bbox is None:
                 continue
@@ -120,8 +117,6 @@ def build_exported_labels(
                 own_w, own_h = own_native_size
                 this_crop = own_crop_in_native if own_crop_in_native is not None else (0, 0, own_w, own_h)
                 for ann in other_labels.annotations:
-                    if ann.source not in PERSISTENT_SOURCES:
-                        continue
                     projected_norm = project_bbox_with_homography(
                         ann.bbox, H, other_native_size, own_native_size
                     )
@@ -144,8 +139,6 @@ def build_exported_labels(
             H = _homography(calib, params, source_channel=other_channel)
             if H is not None and own_native_size is not None:
                 for ann in other_labels.annotations:
-                    if ann.source not in PERSISTENT_SOURCES:
-                        continue
                     projected_norm = project_bbox_with_homography(
                         ann.bbox, H, other_native_size, own_native_size
                     )
@@ -159,7 +152,7 @@ def build_exported_labels(
 
 
 def _homography(
-    calib: CalibrationBundle,
+    calib: LoadedCalibration,
     params: TransformParams,
     *,
     source_channel: str,
@@ -218,26 +211,35 @@ def _clone_annotation(
     *,
     projected_from: Optional[str] = None,
 ) -> Annotation:
-    """Return a copy of ``ann`` with the given bbox.
+    """Return the exported copy of ``ann`` with the given bbox.
 
-    When the annotation was projected from another channel, an
-    ``projected_from`` attribute is added so external consumers can
-    distinguish native vs projected labels.
+    Keeps the attributes and the provenance, drops the review bookkeeping of
+    machine-filled attributes (``suggested_attrs``, ``attr_conflicts``) and the id
+    (the exported file numbers its own). When the annotation was projected from
+    another channel, a ``projected_from`` attribute is added so external consumers
+    can distinguish native vs projected labels.
     """
-    new_attrs = dict(ann.attributes) if ann.attributes else {}
+    attributes = dict(ann.attributes)
     if projected_from is not None:
-        new_attrs["projected_from"] = projected_from
-    return Annotation(
-        class_id=ann.class_id,
-        bbox=tuple(new_bbox),  # type: ignore[arg-type]
-        source=ann.source,
-        attributes=new_attrs,
+        attributes["projected_from"] = projected_from
+    return dataclasses.replace(
+        ann,
+        bbox=tuple(new_bbox),
+        attributes=attributes,
         annotation_id=None,
-        confidence=ann.confidence,
+        suggested_attrs=[],
+        attr_conflicts={},
     )
 
 
+def export_label_dict(labels: ImageLabels) -> Dict[str, Any]:
+    """YAML content of an exported label file (the keys the module docstring lists)."""
+    data = labels.to_dict()
+    del data["next_id"]
+    return data
+
+
 __all__ = [
-    "PERSISTENT_SOURCES",
     "build_exported_labels",
+    "export_label_dict",
 ]

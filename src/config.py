@@ -10,11 +10,15 @@ from typing import Tuple
 
 
 APP_NAME = "Multispectral Dataset Viewer"
-APP_VERSION = "0.11.2"
+APP_VERSION = "0.12.0"
 APP_DESCRIPTION = "GUI for multispectral dataset review, calibration, and labelling."
 SUPPORT_EMAIL = "e.heredia@umh.es"
 REPO_URL = "https://github.com/enheragu/multispectral_check"
 ISSUES_URL = f"{REPO_URL}/issues"
+
+# Workspace-root files (module level so ui_messages can name them in help text)
+LABELS_CONFIG_FILENAME = "labels_config.yaml"           # workspace copy of the label schema
+WORKSPACE_SETTINGS_FILENAME = ".workspace_config.yaml"  # workspace settings (calibration defaults)
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,35 @@ class AppConfig:
 
     # Dataset defaults
     default_dataset_dir: Path = Path("")
+
+    # Folder names inside a dataset (dataset_layout reserves them, so none is taken for a child dataset)
+    labels_dir: str = "labels"            # <dataset>/labels/<channel>/<local base>.yaml
+    suggestions_dir: str = "suggestions"  # <dataset>/labels/suggestions/<local base>.yaml
+    to_delete_dir: str = "to_delete"      # trash: <dataset>/to_delete/{lwir,visible,reasons,...}
+    # Per-dataset folder of chessboard corner files: <dataset>/calibration/<local base>.yaml
+    calibration_corners_dir: str = "calibration"
+
+    # Workspace-root files
+    labels_config_filename: str = LABELS_CONFIG_FILENAME
+    workspace_settings_filename: str = WORKSPACE_SETTINGS_FILENAME
+
+    # Labels
+    # Repo default label schema, used when no workspace copy or chosen schema exists
+    default_labels_schema_path: Path = (
+        Path(__file__).resolve().parent.parent / "config" / "labels_multispectral_dataset.yaml"
+    )
+    # Folders walked up from a dataset looking for the workspace labels_config.yaml
+    labels_config_search_levels: int = 5
+    # A box closer than this (normalised) to an image edge counts as truncated
+    label_edge_truncation_margin: float = 0.02
+    # Autolabel run registry: <dataset>/labels/<this>, outside suggestions/ so clearing
+    # the suggestions never removes the runs accepted labels cite
+    autolabel_runs_filename: str = "autolabel_runs.yaml"
+    # A suggestion overlapping a human label of its class by at least this IoU is COVERED
+    suggestion_cover_iou: float = 0.5
+    # A new detection overlapping a reviewed suggestion of its class by at least this IoU is that
+    # box again: REJECTED for an earlier rejection, COVERED for a box a person gave another class
+    suggestion_match_iou: float = 0.7
 
     # Pattern sweep
     patterns_dir: Path = Path(__file__).resolve().parent.parent / "config" / "patterns"
@@ -56,7 +89,6 @@ class AppConfig:
     # Cache settings
     cache_version: int = 1
     cache_max_datasets: int = 5
-    cache_large_size_mb: int = 10
 
     # Calibration detection
     calibration_detection_max_edge: int = 1600
@@ -102,6 +134,7 @@ class AppConfig:
     calibration_intrinsic_filename: str = "calibration_intrinsic.yaml"
     calibration_extrinsic_filename: str = "calibration_extrinsic.yaml"
     calibration_errors_filename: str = ".calibration_errors_cached.yaml"  # Hidden cache file
+    calibration_report_cache_filename: str = ".calibration_report_cache.yaml"  # Report plot data (quads, poses)
 
     # Intrinsic outlier rejection: iterative drop of views whose per-view reprojection
     # error is a robust (median + k*1.4826*MAD) outlier, refitting after each round.
@@ -159,9 +192,19 @@ class AppConfig:
 
     # Cache files
     dataset_cache_filename: str = ".image_labels.yaml"  # per-dataset marks, calibration, notes
+    # A dataset cache save that finds the file changed on disk by another program keeps it and
+    # writes its own version next to it as "<name><infix><time>" (cache_service.save_dataset_cache_file).
+    dataset_conflict_infix: str = ".conflict-"
+    dataset_conflict_time_format: str = "%Y%m%d-%H%M%S"
     summary_cache_filename: str = ".summary_cache.yaml"
     labels_summary_cache_filename: str = ".labels_summary_cache.yaml"
     stereo_alignment_filename: str = ".stereo_alignment.yaml"
+
+    # Per-dataset advisory lock (backend/services/dataset_lock.py): an empty file while
+    # free, the holder's pid/host/tool while a GUI or CLI writes the dataset.
+    dataset_lock_filename: str = ".dataset.lock"
+    # How often the viewer checks whether a dataset held by another process is free again.
+    dataset_lock_poll_interval_ms: int = 3000
 
 
 # Global singleton instance

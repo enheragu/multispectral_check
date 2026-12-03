@@ -1,4 +1,4 @@
-"""Tests for corner point transformations in stereo alignment."""
+"""Tests for corner point transformations into the stereo-aligned view (DisplayMapping)."""
 import sys
 from pathlib import Path
 
@@ -8,9 +8,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 import pytest
 import numpy as np
 
+from backend.services.labels.bbox_transform import DisplayMapping
+
 
 class TestAlignmentTransform:
-    """Test AlignmentTransform corner transformation methods."""
+    """Test corner transformation through an AlignmentTransform."""
 
     def test_lwir_transform_no_rectified(self):
         """Test LWIR corner transform without rectification."""
@@ -30,13 +32,7 @@ class TestAlignmentTransform:
         corners = np.array([[0.5, 0.5]], dtype=np.float32)
         original_size = (100, 100)
 
-        result = transform.transform_lwir_corners_complete(
-            corners,
-            original_size,
-            view_rectified=False,
-            camera_matrix=None,
-            distortion=None,
-        )
+        result = DisplayMapping("lwir", original_size, alignment=transform).points_to_display(corners)
 
         # Expected: (50 * 2 + 10, 50 * 2 + 20) = (110, 120)
         assert result.shape == (1, 2)
@@ -61,13 +57,7 @@ class TestAlignmentTransform:
         corners = np.array([[0.5, 0.5]], dtype=np.float32)
         original_size = (100, 100)
 
-        result = transform.transform_lwir_corners_complete(
-            corners,
-            original_size,
-            view_rectified=False,
-            camera_matrix=None,
-            distortion=None,
-        )
+        result = DisplayMapping("lwir", original_size, alignment=transform).points_to_display(corners)
 
         # Expected: (50 - 5, 50 - 10) = (45, 40)
         assert abs(result[0, 0] - 45) < 0.1, f"Expected x=45, got {result[0, 0]}"
@@ -91,13 +81,7 @@ class TestAlignmentTransform:
         corners = np.array([[0.2285, 0.0380]], dtype=np.float32)
         original_size = (640, 480)
 
-        result = transform.transform_lwir_corners_complete(
-            corners,
-            original_size,
-            view_rectified=False,  # No undistort for this test
-            camera_matrix=None,
-            distortion=None,
-        )
+        result = DisplayMapping("lwir", original_size, alignment=transform).points_to_display(corners)
 
         # Manual calculation:
         # pixel = (0.2285 * 640, 0.0380 * 480) = (146.24, 18.24)
@@ -127,13 +111,7 @@ class TestAlignmentTransform:
         corners = np.array([[0.25, 0.15]], dtype=np.float32)
         original_size = (1600, 1200)
 
-        result = transform.transform_vis_corners_complete(
-            corners,
-            original_size,
-            view_rectified=False,
-            camera_matrix=None,
-            distortion=None,
-        )
+        result = DisplayMapping("visible", original_size, alignment=transform).points_to_display(corners)
 
         # Expected: (400 + 50, 180 + 5) = (450, 185)
         expected_x = 0.25 * 1600 + 50
@@ -164,13 +142,7 @@ class TestAlignmentTransform:
         ], dtype=np.float32)
         original_size = (100, 100)
 
-        result = transform.transform_lwir_corners_complete(
-            corners,
-            original_size,
-            view_rectified=False,
-            camera_matrix=None,
-            distortion=None,
-        )
+        result = DisplayMapping("lwir", original_size, alignment=transform).points_to_display(corners)
 
         assert result.shape == (4, 2)
         # (0,0) -> (0,0)
@@ -216,12 +188,8 @@ class TestTransformConsistency:
         vis_corner = np.array([[0.5, 0.5]], dtype=np.float32)
         vis_size = (1600, 1200)
 
-        lwir_result = transform.transform_lwir_corners_complete(
-            lwir_corner, lwir_size, False, None, None
-        )
-        vis_result = transform.transform_vis_corners_complete(
-            vis_corner, vis_size, False, None, None
-        )
+        lwir_result = DisplayMapping("lwir", lwir_size, alignment=transform).points_to_display(lwir_corner)
+        vis_result = DisplayMapping("visible", vis_size, alignment=transform).points_to_display(vis_corner)
 
         # Both should map to (850, 700)
         assert abs(lwir_result[0, 0] - vis_result[0, 0]) < 1.0

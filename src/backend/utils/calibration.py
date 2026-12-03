@@ -6,34 +6,45 @@ import math
 import os
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from threading import Lock
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from threading import Event, Lock
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
+import cv2
+import numpy as np
 from PyQt6.QtGui import QImage, QPixmap
 
 from config import get_config
 from common.log_utils import log_debug, log_warning
 
-try:  # pragma: no cover - optional dependency
-    import cv2
-    import numpy as np
-except ImportError:  # pragma: no cover
-    cv2 = None  # type: ignore
-    np = None  # type: ignore
+if TYPE_CHECKING:
+    from backend.services.image_source import ImageSource
+
 
 
 CalibrationResult = Dict[str, Optional[bool]]
 CalibrationCorners = Dict[str, Optional[List[List[float]]]]
 CalibrationMeta = Optional[List[float]]
-CalibrationDebugPayload = Dict[str, Any]
-CalibrationDebugBundle = Dict[str, Optional[CalibrationDebugPayload]]
+# (found, normalized corners, meta) of one image's detection
+DetectionResult = Tuple[Optional[bool], Optional[List[List[float]]], CalibrationMeta]
 
 # Chessboard pattern detection thresholds and configuration
 _META_DIRECT_THRESH = 0.5
 _META_MIN_DIRECT_RATIO = 0.73
 
 EnhancerFunc = Callable[[Any, Optional["_ColorSpaceCache"]], Optional[Any]]
+
+
+class DetectionCancelled(Exception):
+    """Raised between the stages of a chessboard detection once its cancel event is set."""
+
+
+def _is_cancelled(cancel: Optional[Event]) -> bool:
+    return cancel is not None and cancel.is_set()
+
+
+def _check_cancel(cancel: Optional[Event]) -> None:
+    if _is_cancelled(cancel):
+        raise DetectionCancelled()
 
 
 def _default_enhancement_worker_cap() -> int:
@@ -104,18 +115,12 @@ class _ColorSpaceCache:
         return value
 
     def gray(self) -> Optional[Any]:
-        if cv2 is None:
-            return None
         return self._compute("_gray", lambda arr: cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY))
 
     def lab(self) -> Optional[Any]:
-        if cv2 is None:
-            return None
         return self._compute("_lab", lambda arr: cv2.cvtColor(arr, cv2.COLOR_RGB2LAB))
 
     def hsv(self) -> Optional[Any]:
-        if cv2 is None:
-            return None
         return self._compute("_hsv", lambda arr: cv2.cvtColor(arr, cv2.COLOR_RGB2HSV))
 
 
@@ -124,18 +129,17 @@ def _run_enhanced_detection(
     enhancer: EnhancerFunc,
     cache: _ColorSpaceCache,
     pattern_size: Tuple[int, int],
-    debug: bool,
-) -> Tuple[str, Tuple[Optional[bool], Optional[List[List[float]]], CalibrationMeta, Optional[CalibrationDebugPayload]]]:
+) -> Tuple[str, DetectionResult]:
     source = cache.rgb()
     try:
         enhanced = enhancer(source, cache)
     except TypeError:
         enhanced = enhancer(source, None)
     except Exception:  # noqa: BLE001
-        return label, (False, None, None, None)
+        return label, (False, None, None)
     if enhanced is None:
-        return label, (False, None, None, None)
-    return label, _run_chessboard_detection(enhanced, pattern_size, debug)
+        return label, (False, None, None)
+    return label, _run_chessboard_detection(enhanced, pattern_size)
 
 
 def _monotonic_increasing(values: List[float], tolerance: float) -> bool:
@@ -165,7 +169,7 @@ def _stddev(values: List[float]) -> float:
 
 
 def _pixmap_to_rgb_array(pixmap: Optional[QPixmap]) -> Optional[Any]:
-    if not cv2 or not np or not pixmap or pixmap.isNull():
+    if not pixmap or pixmap.isNull():
         return None
     image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGB888)
     width = image.width()
@@ -193,7 +197,7 @@ def _array_to_pixmap(array: Any) -> Optional[QPixmap]:
 
 
 def _downscale_for_detection(array: Any, max_edge: int) -> Any:
-    if cv2 is None or max_edge <= 0:
+    if max_edge <= 0:
         return array
     height, width = array.shape[:2]
     longest = max(height, width)
@@ -213,17 +217,30 @@ def _downscale_for_detection(array: Any, max_edge: int) -> Any:
 _SB_RNG_SEED = 20240611
 
 
+def _sb_input(gray: Any) -> Any:
+    """The image as a C-contiguous array, for the SB detectors.
+
+    The ROI stages pass crops (views into a larger image). For such a view cv2 describes a
+    buffer of rows x the parent's row stride from the crop's first pixel, which runs past the
+    end of the parent array; any code path that copies that whole buffer (OpenCV's OpenCL path
+    does, and wrote it back) reads and writes memory it does not own. A contiguous copy has no
+    such span. OpenCL is also off process-wide (common/opencv_runtime.py).
+    """
+    return np.ascontiguousarray(gray)
+
+
 def _find_chessboard_sb(gray: Any, pattern_size: Tuple[int, int], flags: int) -> Tuple[bool, Any]:
-    """findChessboardCornersSB with a fixed RNG seed (see _SB_RNG_SEED). Flags go by keyword:
-    the third positional argument of the OpenCV function is the output corners array."""
+    """findChessboardCornersSB with a fixed RNG seed (see _SB_RNG_SEED) on a contiguous image
+    (_sb_input). Flags go by keyword: the third positional argument of the OpenCV function is
+    the output corners array."""
     cv2.setRNGSeed(_SB_RNG_SEED)
-    return cv2.findChessboardCornersSB(gray, pattern_size, flags=flags)
+    return cv2.findChessboardCornersSB(_sb_input(gray), pattern_size, flags=flags)
 
 
 def _find_chessboard_sb_meta(gray: Any, pattern_size: Tuple[int, int], flags: int) -> Tuple[bool, Any, Any]:
-    """findChessboardCornersSBWithMeta with the same fixed RNG seed."""
+    """findChessboardCornersSBWithMeta with the same fixed RNG seed and contiguous input."""
     cv2.setRNGSeed(_SB_RNG_SEED)
-    return cv2.findChessboardCornersSBWithMeta(gray, pattern_size, flags=flags)
+    return cv2.findChessboardCornersSBWithMeta(_sb_input(gray), pattern_size, flags=flags)
 
 
 def _corners_px(corners: Any) -> Any:
@@ -284,13 +301,11 @@ def _has_bad_interpolation_structure(
     return False
 
 
-
 def _try_roi_based_sb(
     array: Any,
     pattern_size: Tuple[int, int],
-    fallback_debug: Optional[CalibrationDebugPayload],
     cache: Optional[_ColorSpaceCache] = None,
-) -> Tuple[Optional[bool], Optional[List[List[float]]], CalibrationMeta, Optional[CalibrationDebugPayload]]:
+) -> DetectionResult:
     """Use old findChessboardCorners to locate the board ROI, then re-run SB on the crop.
 
     SB can fail on high-resolution images with complex backgrounds (e.g., glass facades)
@@ -299,12 +314,10 @@ def _try_roi_based_sb(
     The classic algorithm is robust to backgrounds and can locate the board reliably.
     Once we have the ROI, SB succeeds and returns full subpixel accuracy with no interpolation.
     """
-    if cv2 is None:
-        return False, None, None, fallback_debug
     _cache = cache or _ColorSpaceCache(array)
     raw_gray = _cache.gray()
     if raw_gray is None:
-        return False, None, None, fallback_debug
+        return False, None, None
     # Apply CLAHE directly to gray (not via LAB) — consistent with what test enhancers use.
     try:
         gray = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(raw_gray)
@@ -315,7 +328,7 @@ def _try_roi_based_sb(
     old_flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
     ret_old, corners_old = cv2.findChessboardCorners(gray, pattern_size, flags=old_flags)
     if not ret_old or corners_old is None:
-        return False, None, None, fallback_debug
+        return False, None, None
 
     cols, rows = pattern_size
     pts = _corners_px(corners_old)
@@ -323,7 +336,7 @@ def _try_roi_based_sb(
     x2f, y2f = pts.max(axis=0)
     board_w, board_h = x2f - x1f, y2f - y1f
     if board_w < 1 or board_h < 1:
-        return False, None, None, fallback_debug
+        return False, None, None
 
     # Margin = 1.5× one estimated square side, floored at a small minimum.
     # Larger margins include background structure that confuses SB;
@@ -355,26 +368,23 @@ def _try_roi_based_sb(
         if ret_sb and corners_sb is not None:
             break
     if not ret_sb or corners_sb is None:
-        return False, None, None, fallback_debug
+        return False, None, None
 
     # Map corners back to full-image coordinates and normalize
     normalized = _normalize_corners(corners_sb, full_w, full_h, (rx1, ry1))
-    return True, normalized, None, fallback_debug
+    return True, normalized, None
 
 
 def _try_with_meta(
     array: Any,
     pattern_size: Tuple[int, int],
-    fallback_debug: Optional[CalibrationDebugPayload],
     cache: Optional[_ColorSpaceCache] = None,
-) -> Tuple[Optional[bool], Optional[List[List[float]]], CalibrationMeta, Optional[CalibrationDebugPayload]]:
+) -> DetectionResult:
     """Final fallback: allow OpenCV to interpolate missing corners via findChessboardCornersSBWithMeta.
 
     Called only after all findChessboardCornersSB attempts (base + all enhancers) have failed.
     WithMeta is slower on no-pattern images, so it is deliberately kept out of the hot path.
     """
-    if cv2 is None or not hasattr(cv2, "findChessboardCornersSBWithMeta"):
-        return False, None, None, fallback_debug
     flags = cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY
     cols, rows = pattern_size
     _cache = cache or _ColorSpaceCache(array)
@@ -451,13 +461,13 @@ def _try_with_meta(
                 # Remap and normalize to full-image coordinates
                 norm_sb = _normalize_corners(corners_sb, w, h, (rx1, ry1))
                 log_debug("stage=withmeta_refine result=found_direct", "DETECT")
-                return True, norm_sb, None, fallback_debug
+                return True, norm_sb, None
         normalized = _normalize_corners(all_pts, w, h)
         meta: List[float] = m.tolist()
         log_debug(f"stage=withmeta result=found_interp direct={n_direct}/{cols * rows}", "DETECT")
-        return True, normalized, meta, fallback_debug
+        return True, normalized, meta
     log_debug("stage=none result=not_found", "DETECT")
-    return False, None, None, fallback_debug
+    return False, None, None
 
 
 def _fast_pattern_present(array: Any, pattern_size: Tuple[int, int]) -> bool:
@@ -469,8 +479,6 @@ def _fast_pattern_present(array: Any, pattern_size: Tuple[int, int]) -> bool:
     Running both on 640px costs ~30ms total, much cheaper than the enhancer pipeline.
     Returns False only when both fail → image is treated as having no board.
     """
-    if cv2 is None:
-        return True
     gray = cv2.cvtColor(array, cv2.COLOR_RGB2GRAY)
     h, w = gray.shape[:2]
     max_edge = 640
@@ -499,73 +507,68 @@ def _fast_pattern_present(array: Any, pattern_size: Tuple[int, int]) -> bool:
 def _detect_chessboard_from_array(
     array: Any,
     pattern_size: Tuple[int, int],
-    debug: bool = False,
-) -> Tuple[Optional[bool], Optional[List[List[float]]], CalibrationMeta, Optional[CalibrationDebugPayload]]:
-    found, corners, _, debug_payload = _run_chessboard_detection(array, pattern_size, debug)
+    cancel: Optional[Event] = None,
+) -> DetectionResult:
+    """Run the detection stages on an RGB array until one finds the board.
+
+    Raises DetectionCancelled between stages once ``cancel`` is set, so a cancelled detection
+    stops after the stage it is in instead of running the whole pipeline.
+    """
+    _check_cancel(cancel)
+    found, corners, _ = _run_chessboard_detection(array, pattern_size)
     if found:
         log_debug("stage=base_sb result=found", "DETECT")
-        return found, corners, None, debug_payload
-    fallback_debug: Optional[CalibrationDebugPayload] = debug_payload
+        return found, corners, None
     cache = _ColorSpaceCache(array)
+    _check_cancel(cancel)
     # Fast reject: skip the expensive pipeline for images with no grid structure. If both levels
     # of the fast check fail, we still attempt a single cheap WithMeta call as a last resort — it
     # rescues boards too small or too tilted for the old algorithm at low resolution but visible to
     # SBWithMeta at full resolution (e.g., tilted boards far away).
     if not _fast_pattern_present(array, pattern_size):
         log_debug("stage=fast_precheck result=rejected", "DETECT")
-        return _try_with_meta(array, pattern_size, fallback_debug, cache)
+        _check_cancel(cancel)
+        return _try_with_meta(array, pattern_size, cache)
+    _check_cancel(cancel)
     # ROI-first: locate the board with the classic detector and run SB on the tight crop BEFORE the
     # global enhancer pipeline. On success this skips the whole 9-transform pass; and because the
     # global enhancers can wash out a locally-faint board, the localized path is tried first.
-    roi_found, roi_corners, roi_meta, roi_debug = _try_roi_based_sb(
-        array, pattern_size, fallback_debug, cache
-    )
+    roi_found, roi_corners, roi_meta = _try_roi_based_sb(array, pattern_size, cache)
     if roi_found:
         log_debug("stage=roi_sb result=found", "DETECT")
-        return roi_found, roi_corners, roi_meta, roi_debug
+        return roi_found, roi_corners, roi_meta
+    _check_cancel(cancel)
     if not _ENHANCEMENT_PIPELINE:
-        return _try_with_meta(array, pattern_size, fallback_debug, cache)
+        return _try_with_meta(array, pattern_size, cache)
     executor = _get_enhancement_executor()
     if executor is None:
-        return _try_with_meta(array, pattern_size, fallback_debug, cache)
+        return _try_with_meta(array, pattern_size, cache)
     futures = [
-        executor.submit(_run_enhanced_detection, name, enh, cache, pattern_size, debug)
+        executor.submit(_run_enhanced_detection, name, enh, cache, pattern_size)
         for name, enh in _ENHANCEMENT_PIPELINE
     ]
-    result: Optional[Tuple[bool, Any, CalibrationMeta, Any, str]] = None
     # The transforms run in parallel, but the result is read in pipeline order: the first
     # transform in the list that finds the board wins, whichever finishes first. This keeps the
     # corners identical from run to run (taking the first to finish made them depend on thread
-    # timing). Lower-priority transforms still pending are cancelled once a winner is known.
+    # timing). Lower-priority transforms still pending are cancelled once a winner is known, or
+    # once the detection is cancelled.
     for future in futures:
-        enh_label, enh_result = future.result()
-        enh_found, enh_corners, enh_meta, enh_debug = enh_result
-        if enh_found:
+        enh_label, (enh_found, enh_corners, enh_meta) = future.result()
+        if enh_found or _is_cancelled(cancel):
             for pending in futures:
                 pending.cancel()  # no effect on the ones already done or running
-            result = (enh_found, enh_corners, enh_meta, enh_debug, enh_label)
-            break
-        if debug and fallback_debug is None and enh_debug is not None:
-            fallback_debug = enh_debug
-    if result:
-        r_found, r_corners, r_meta, r_debug, r_label = result
-        log_debug(f"stage=enhancer:{r_label} result=found", "DETECT")
-        if debug and r_debug is not None and r_label != "base":
-            r_debug.setdefault("notes", []).append(f"Enhanced via {r_label}")
-        return r_found, r_corners, r_meta, r_debug
-    return _try_with_meta(array, pattern_size, fallback_debug, cache)
+        if enh_found:
+            log_debug(f"stage=enhancer:{enh_label} result=found", "DETECT")
+            return enh_found, enh_corners, enh_meta
+        _check_cancel(cancel)
+    return _try_with_meta(array, pattern_size, cache)
 
 
-def _run_chessboard_detection(
-    array: Any,
-    pattern_size: Tuple[int, int],
-    debug: bool = False,
-) -> Tuple[Optional[bool], Optional[List[List[float]]], CalibrationMeta, Optional[CalibrationDebugPayload]]:
+def _run_chessboard_detection(array: Any, pattern_size: Tuple[int, int]) -> DetectionResult:
     gray = cv2.cvtColor(array, cv2.COLOR_RGB2GRAY)
     height, width = gray.shape[:2]
     flags = cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY
     corners = None
-    meta: CalibrationMeta = None
 
     # findChessboardCornersSB fails fast on no-pattern images; use it as the primary path.
     # WithMeta is reserved for the final fallback phase (_try_with_meta) after all SB
@@ -583,82 +586,36 @@ def _run_chessboard_detection(
     normalized: Optional[List[List[float]]] = None
     if found and corners is not None:
         normalized = _normalize_corners(corners, width, height)
-    debug_payload: Optional[CalibrationDebugPayload] = None
-    if debug:
-        expected = pattern_size[0] * pattern_size[1]
-        overlay = cv2.cvtColor(array, cv2.COLOR_RGB2BGR)
-        text_color = (0, 180, 0) if found else (40, 40, 255)
-        if corners is not None:
-            cv2.drawChessboardCorners(overlay, pattern_size, corners, bool(found))
-        message = "detected" if found else "missing"
-        cv2.putText(
-            overlay,
-            f"{message} ({len(corners) if corners is not None else 0}/{expected})",
-            (16, 40),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1.0,
-            text_color,
-            2,
-            cv2.LINE_AA,
-        )
-        debug_rgb = cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB)
-        debug_payload = {
-            "detected": bool(found) if found is not None else None,
-            "corners_found": len(corners) if corners is not None else 0,
-            "expected_corners": expected,
-            "pixmap": _array_to_pixmap(debug_rgb),
-        }
     # meta is always None here: findChessboardCornersSB only returns full detections.
-    return bool(found), normalized, None, debug_payload
+    return bool(found), normalized, None
 
 
-def detect_chessboard(
-    pixmap: Optional[QPixmap],
+def detect_chessboard_in_image(
+    image: Optional[Any],
     pattern_size: Tuple[int, int],
-    debug: bool = False,
-) -> Tuple[Optional[bool], Optional[List[List[float]]], CalibrationMeta, Optional[CalibrationDebugPayload]]:
-    """Return detection result, normalized corners, optional meta, and optional debug payload."""
-    array = _pixmap_to_rgb_array(pixmap)
-    if array is None:
-        return None, None, None, None
-    return _detect_chessboard_from_array(array, pattern_size, debug)
-
-
-def _array_from_path(image_path: Optional[Path]) -> Optional[Any]:
-    if not cv2 or not np or not image_path:
-        return None
-    if not image_path.exists():
-        return None
-    data = cv2.imread(str(image_path))
-    if data is None:
-        return None
-    return cv2.cvtColor(data, cv2.COLOR_BGR2RGB)
-
-
-def detect_chessboard_from_path(
-    image_path: Optional[Path],
-    pattern_size: Tuple[int, int],
+    *,
+    cancel: Optional[Event] = None,
 ) -> Tuple[Optional[bool], Optional[List[List[float]]], CalibrationMeta, Optional[Tuple[int, int]]]:
-    """Detect chessboard corners loading the image directly from disk.
+    """Detect chessboard corners in a decoded BGR image (source.read_image), or None for no image.
 
     Returns:
         Tuple of (found, corners, meta, image_size) where image_size is (width, height)
-        and meta is None when all corners are directly detected.
+        and meta is None when all corners are directly detected. All four are None when there
+        is no image.
+    Raises DetectionCancelled once ``cancel`` is set (checked between the detection stages).
     """
-    array = _array_from_path(image_path)
-    if array is None:
+    if image is None:
         return None, None, None, None
+    array = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     h, w = array.shape[:2]
     image_size = (w, h)  # (width, height)
     config = get_config()
     array = _downscale_for_detection(array, config.calibration_detection_max_edge)
-    found, corners, meta, _ = _detect_chessboard_from_array(array, pattern_size, debug=False)
+    found, corners, meta = _detect_chessboard_from_array(array, pattern_size, cancel)
     return found, corners, meta, image_size
 
 
 def _apply_clahe(array: Any, cache: Optional[_ColorSpaceCache] = None) -> Optional[Any]:
-    if cv2 is None:
-        return None
     try:
         lab = cache.lab() if cache else cv2.cvtColor(array, cv2.COLOR_RGB2LAB)
         if lab is None:
@@ -673,8 +630,6 @@ def _apply_clahe(array: Any, cache: Optional[_ColorSpaceCache] = None) -> Option
 
 
 def _apply_bilateral(array: Any, cache: Optional[_ColorSpaceCache] = None) -> Optional[Any]:
-    if cv2 is None:
-        return None
     try:
         filtered = cv2.bilateralFilter(array, d=5, sigmaColor=75, sigmaSpace=75)
         return filtered
@@ -683,8 +638,6 @@ def _apply_bilateral(array: Any, cache: Optional[_ColorSpaceCache] = None) -> Op
 
 
 def _apply_unsharp_mask(array: Any, cache: Optional[_ColorSpaceCache] = None) -> Optional[Any]:
-    if cv2 is None or np is None:
-        return None
     try:
         blurred = cv2.GaussianBlur(array, (0, 0), sigmaX=1.2)
         sharpened = cv2.addWeighted(array, 1.6, blurred, -0.6, 0)
@@ -694,8 +647,6 @@ def _apply_unsharp_mask(array: Any, cache: Optional[_ColorSpaceCache] = None) ->
 
 
 def _apply_visible_boost(array: Any, cache: Optional[_ColorSpaceCache] = None) -> Optional[Any]:
-    if cv2 is None:
-        return None
     try:
         hsv = cache.hsv() if cache else cv2.cvtColor(array, cv2.COLOR_RGB2HSV)
         if hsv is None:
@@ -718,8 +669,6 @@ def _apply_local_norm(array: Any, cache: Optional[_ColorSpaceCache] = None) -> O
     compressed into a narrow band. The std floor (8) is a contrast limit that prevents noise
     blow-up in flat regions (which would otherwise create false saddle points for SB).
     """
-    if cv2 is None or np is None:
-        return None
     try:
         gray = cache.gray() if cache else cv2.cvtColor(array, cv2.COLOR_RGB2GRAY)
         if gray is None:
@@ -740,8 +689,6 @@ def _apply_illumination_flatten(array: Any, cache: Optional[_ColorSpaceCache] = 
     gradients, then a final CLAHE. Adaptive replacement for the global LAB min-max stretch, which a
     single bright pixel (sky, window, reflection) could dominate, leaving the board flat.
     """
-    if cv2 is None or np is None:
-        return None
     try:
         gray = cache.gray() if cache else cv2.cvtColor(array, cv2.COLOR_RGB2GRAY)
         if gray is None:
@@ -760,8 +707,6 @@ def _apply_adaptive_gamma(array: Any, cache: Optional[_ColorSpaceCache] = None) 
     frame's exposure (over/under-exposed boards) instead of a fixed gamma. Being monotonic, unlike
     histogram equalization it cannot compress the board's local contrast.
     """
-    if cv2 is None or np is None:
-        return None
     try:
         gray = cache.gray() if cache else cv2.cvtColor(array, cv2.COLOR_RGB2GRAY)
         if gray is None:
@@ -776,8 +721,6 @@ def _apply_adaptive_gamma(array: Any, cache: Optional[_ColorSpaceCache] = None) 
 
 
 def _apply_invert(array: Any, cache: Optional[_ColorSpaceCache] = None) -> Optional[Any]:
-    if cv2 is None:
-        return None
     try:
         return cv2.bitwise_not(array)
     except Exception:  # noqa: BLE001
@@ -785,8 +728,6 @@ def _apply_invert(array: Any, cache: Optional[_ColorSpaceCache] = None) -> Optio
 
 
 def _apply_adaptive_binary(array: Any, cache: Optional[_ColorSpaceCache] = None) -> Optional[Any]:
-    if cv2 is None:
-        return None
     try:
         gray = cache.gray() if cache else cv2.cvtColor(array, cv2.COLOR_RGB2GRAY)
         if gray is None:
@@ -900,11 +841,13 @@ def _detect_channel_safely(
     traceback is logged together with the OpenCV version, since the most likely cause of an
     unexpected error here is an OpenCV API change. The pair is detected again automatically only
     when neither channel has a result; otherwise a forced re-detection (the auto-search re-detect
-    option) retries it.
+    option) retries it. A cancelled detection (DetectionCancelled) is not an error: it propagates.
     Returns (detection_tuple, error_message_or_None).
     """
     try:
         return detect(*args, **kwargs), None
+    except DetectionCancelled:
+        raise
     except Exception as exc:  # noqa: BLE001 - isolate the failure to this channel
         message = f"{type(exc).__name__}: {exc}"
         cv_version = getattr(cv2, "__version__", "unavailable")
@@ -916,88 +859,27 @@ def _detect_channel_safely(
         return (None, None, None, None), message
 
 
-def analyze_pair(
+def analyze_pair_images(
     base: str,
-    lwir_pixmap: Optional[QPixmap],
-    vis_pixmap: Optional[QPixmap],
+    lwir_image: Optional[Any],
+    vis_image: Optional[Any],
     pattern_size: Tuple[int, int],
-    debug: bool = False,
-) -> Tuple[CalibrationResult, CalibrationCorners, str, CalibrationDebugBundle]:
-    """Return calibration detection results, status summary, and optional debug data."""
-    (lwir_result, lwir_corners, lwir_meta, lwir_debug), lwir_error = _detect_channel_safely(
-        detect_chessboard, lwir_pixmap, pattern_size, debug=debug, base=base, channel="lwir"
-    )
-    (vis_result, vis_corners, vis_meta, vis_debug), vis_error = _detect_channel_safely(
-        detect_chessboard, vis_pixmap, pattern_size, debug=debug, base=base, channel="visible"
-    )
-    status_parts: List[str] = []
-    expected = pattern_size[0] * pattern_size[1]
-    if cv2 is None or np is None:
-        status_parts.append("Install opencv-python to enable chessboard detection")
-    else:
-        specs = (
-            ("LWIR", lwir_result, lwir_corners, lwir_meta, lwir_error),
-            ("Visible", vis_result, vis_corners, vis_meta, vis_error),
-        )
-        for label, result, corner_list, meta, error in specs:
-            if error is not None:
-                status_parts.append(f"{label}: detection error ({error}), see log")
-                continue
-            if result is True:
-                entry = f"{label}: detected"
-                if meta is not None:
-                    n_interp = sum(1 for v in meta if v <= _META_DIRECT_THRESH)
-                    entry += f" ({n_interp}/{expected} interpolated)"
-            elif result is False:
-                entry = f"{label}: not found"
-            else:
-                continue
-            if debug:
-                count = len(corner_list or [])
-                entry += f" [{count}/{expected} corners]"
-            status_parts.append(entry)
-        if not status_parts:
-            status_parts.append("Chessboard detection skipped")
-    status_msg = f"Calibration tagged for {base} ({'; '.join(status_parts)})"
-
-    # Build corners dict with image sizes and meta for calibration solver
-    corners: CalibrationCorners = {"lwir": lwir_corners, "visible": vis_corners}
-    if lwir_meta is not None:
-        corners["lwir_meta"] = lwir_meta
-    if vis_meta is not None:
-        corners["visible_meta"] = vis_meta
-
-    # Add image sizes from pixmaps (needed for calibration solver)
-    image_sizes: Dict[str, Tuple[int, int]] = {}
-    if lwir_pixmap and not lwir_pixmap.isNull():
-        image_sizes["lwir"] = (lwir_pixmap.width(), lwir_pixmap.height())
-    if vis_pixmap and not vis_pixmap.isNull():
-        image_sizes["visible"] = (vis_pixmap.width(), vis_pixmap.height())
-    if image_sizes:
-        corners["image_size"] = image_sizes
-
-    debug_bundle: CalibrationDebugBundle = {"lwir": lwir_debug, "visible": vis_debug}
-    return {"lwir": lwir_result, "visible": vis_result}, corners, status_msg, debug_bundle
-
-
-def analyze_pair_from_paths(
-    base: str,
-    lwir_path: Optional[Path],
-    vis_path: Optional[Path],
-    pattern_size: Tuple[int, int],
+    *,
+    cancel: Optional[Event] = None,
 ) -> Tuple[CalibrationResult, CalibrationCorners, Dict[str, str]]:
-    """Detect chessboards directly from image files (no QPixmap dependency).
+    """Detect chessboards in the decoded images of a pair (no QPixmap dependency).
 
-    Returns (results, corners, errors). Each channel is detected independently: an exception in
-    one channel is logged, reported in `errors` ({channel: message}) and leaves that channel as
-    None, while the other channel's result is kept.
+    A channel whose image is None (missing or undecodable) is not evaluated. Returns
+    (results, corners, errors). Each channel is detected independently: an exception in one
+    channel is logged, reported in `errors` ({channel: message}) and leaves that channel as None,
+    while the other channel's result is kept. Raises DetectionCancelled once ``cancel`` is set.
     """
     errors: Dict[str, str] = {}
     (lwir_result, lwir_corners, lwir_meta, lwir_size), lwir_error = _detect_channel_safely(
-        detect_chessboard_from_path, lwir_path, pattern_size, base=base, channel="lwir"
+        detect_chessboard_in_image, lwir_image, pattern_size, cancel=cancel, base=base, channel="lwir"
     )
     (vis_result, vis_corners, vis_meta, vis_size), vis_error = _detect_channel_safely(
-        detect_chessboard_from_path, vis_path, pattern_size, base=base, channel="visible"
+        detect_chessboard_in_image, vis_image, pattern_size, cancel=cancel, base=base, channel="visible"
     )
     if lwir_error is not None:
         errors["lwir"] = lwir_error
@@ -1027,6 +909,28 @@ def analyze_pair_from_paths(
     )
 
 
+def analyze_base(
+    source: "ImageSource",
+    base: str,
+    pattern_size: Tuple[int, int],
+    *,
+    cancel: Optional[Event] = None,
+) -> Tuple[CalibrationResult, CalibrationCorners, Dict[str, str]]:
+    """Detect chessboards for one base of a dataset or a collection.
+
+    ``source`` resolves and reads the base's images (source.read_image): a DatasetLoader takes a
+    local base, a Collection a namespaced one (Collection.resolve). Raises FileNotFoundError when
+    either channel has no image; otherwise returns analyze_pair_images(...) for the pair. Setting
+    ``cancel`` stops the detection between its stages (DetectionCancelled).
+    """
+    if source.get_image_path(base, "lwir") is None or source.get_image_path(base, "visible") is None:
+        raise FileNotFoundError(f"Missing image path(s) for {base}")
+    return analyze_pair_images(
+        base, source.read_image(base, "lwir"), source.read_image(base, "visible"), pattern_size,
+        cancel=cancel,
+    )
+
+
 def undistort_pixmap(
     pixmap: Optional[QPixmap],
     camera_matrix: Optional[Any],
@@ -1044,8 +948,6 @@ def undistort_pixmap(
                      and unlikely to appear in real thermal/visible images.
     """
     if not pixmap or pixmap.isNull() or camera_matrix is None or distortion is None:
-        return pixmap
-    if cv2 is None or np is None:
         return pixmap
     array = _pixmap_to_rgb_array(pixmap)
     if array is None:
@@ -1072,50 +974,3 @@ def undistort_pixmap(
 
     result = _array_to_pixmap(corrected)
     return result or pixmap
-
-
-def undistort_points(
-    points: List[Tuple[float, float]],
-    camera_matrix: Optional[Any],
-    distortion: Optional[Any],
-    image_size: Tuple[int, int],
-) -> List[Tuple[float, float]]:
-    """Transform points from distorted (raw) to undistorted coordinates.
-
-    This function takes points detected in the raw (distorted) image and
-    transforms them to the coordinates they would have in the undistorted image.
-
-    Args:
-        points: List of (x, y) points in raw image coordinates
-        camera_matrix: 3x3 camera matrix
-        distortion: Distortion coefficients
-        image_size: (width, height) of the image
-
-    Returns:
-        List of (x, y) points in undistorted image coordinates
-    """
-    if cv2 is None or np is None:
-        return points
-    if camera_matrix is None or distortion is None:
-        return points
-    if not points:
-        return points
-
-    camera = np.array(camera_matrix, dtype=np.float32)
-    dist = np.array(distortion, dtype=np.float32).reshape(-1)
-
-    # Get new camera matrix (same as used in undistort_pixmap)
-    w, h = image_size
-    new_camera, _ = cv2.getOptimalNewCameraMatrix(camera, dist, (w, h), 1, (w, h))
-
-    # Convert points to the format expected by undistortPoints
-    # Shape: (N, 1, 2) for cv2.undistortPoints
-    pts = np.array(points, dtype=np.float32).reshape(-1, 1, 2)
-
-    # undistortPoints returns normalized coordinates
-    # We need to project back to pixel coordinates using new_camera
-    undistorted = cv2.undistortPoints(pts, camera, dist, P=new_camera)
-
-    # Convert back to list of tuples
-    result = [(float(p[0, 0]), float(p[0, 1])) for p in undistorted]
-    return result

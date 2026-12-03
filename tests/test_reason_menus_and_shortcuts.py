@@ -4,15 +4,16 @@
   "Pattern match" like the other reasons.
 - Ctrl+Shift+R, shown on the "Re-run calibration detection" context-menu entry, is
   registered and re-runs detection only on a calibration candidate, as the entry does.
-- "Run labelling on dataset…" goes through the bases of every child dataset when a
-  collection is open, and labels of a namespaced base land in that child dataset.
+- "Run labelling on dataset…" detects on every child dataset when a collection is open,
+  and labels of a namespaced base land in that child dataset.
 """
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
+import yaml
 
-cv2 = pytest.importorskip("cv2")
 pytest.importorskip("PyQt6")
 
 from PyQt6.QtCore import Qt
@@ -29,15 +30,6 @@ def _qapp():
         except Exception:  # noqa: BLE001 - no Qt platform available
             pytest.skip("No Qt platform available")
     return QApplication.instance()
-
-
-@pytest.fixture(autouse=True)
-def _isolated_global_cache(tmp_path, monkeypatch):
-    """session.load_collection() writes the global app cache: keep it in tmp."""
-    import backend.utils.cache as cache_mod
-    cache_dir = tmp_path / "global_cache"
-    monkeypatch.setattr(cache_mod, "CACHE_DIR", cache_dir)
-    monkeypatch.setattr(cache_mod, "CACHE_FILE", cache_dir / "cache.yaml")
 
 
 def _texts(menu):
@@ -61,6 +53,8 @@ class _MenuHost(QMainWindow):
     def __getattr__(self, name):
         if name.startswith("_handle_") or name == "clear_empty_datasets":
             return lambda *args, **kwargs: None
+        if name == "labelling_workflow":
+            return SimpleNamespace(handle_workspace_label_report=lambda: None)
         raise AttributeError(name)
 
     def _safe_standard_icon(self, _icon_type):
@@ -111,6 +105,7 @@ def test_rerun_detection_shortcut_is_registered():
 
 def test_rerun_detection_only_acts_on_calibration_candidates():
     from backend.services.viewer_state import ViewerState
+    from common.provenance import ORIGIN_MANUAL
     from frontend.services.marking_controller import MarkingController
 
     def noop(*_args, **_kwargs):
@@ -139,7 +134,7 @@ def test_rerun_detection_only_acts_on_calibration_candidates():
     controller.rerun_calibration_detection_current()
     assert scheduled == []  # not a candidate: the menu entry is not offered either
 
-    state.set_calibration_mark("b1", marked=True)
+    state.set_calibration_candidate("b1", True, origin=ORIGIN_MANUAL)
     controller.rerun_calibration_detection_current()
     assert scheduled == [("b1", True)]  # same call as the context-menu entry (force=True)
 
@@ -151,66 +146,94 @@ def _make_dataset(root, bases):
             cv2.imwrite(str(root / channel / f"{base}.png"), np.full((8, 8, 3), 128, np.uint8))
 
 
-def test_label_dataset_runs_on_every_child_of_a_collection(tmp_path):
-    _qapp()
-    from backend.services.dataset_session import DatasetSession
-    from frontend.image_viewer import ImageViewer
+def test_label_dataset_runs_on_every_child_of_a_collection(tmp_path, monkeypatch):
+    """The real viewer on a collection: the background run detects on every image of every
+    child dataset (read through the child's loader), stores the suggestions in that child,
+    redraws each image under the viewer's name and emits finished with the whole report."""
+    import viewer_harness as vh
+    from backend.services.labels.detection.base import (
+        ClassMapper, DetectionModel, DetectionResult, ModelInfo,
+    )
+    from backend.services.labels.suggestion_store import SuggestionStore
+    from config import get_config
+    from frontend.widgets.autolabel_dialog import AutolabelDialog
 
-    collection = tmp_path / "col"
+    class _FakeDetector(DetectionModel):
+        """One person per image; keeps each image it was given."""
+
+        def __init__(self):
+            self.images = []
+
+        def detect(self, image, confidence_threshold=None):
+            self.images.append(image)
+            return [DetectionResult(class_id=1, class_name="person", bbox=(0.5, 0.5, 0.2, 0.4), confidence=0.9)]
+
+        def get_model_info(self):
+            return ModelInfo(name="fake", version="0", source="test", confidence_threshold=0.3, key="fake")
+
+        @property
+        def supported_class_ids(self):
+            return [1]
+
+        @property
+        def class_names(self):
+            return {1: "person"}
+
+    vh.isolate_app_home(tmp_path, monkeypatch)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / get_config().labels_config_filename).write_text(yaml.safe_dump({
+        "schema_version": "2.0.0", "classes": [{"id": 1, "name": "person"}],
+    }), encoding="utf-8")
+    collection = ws / "col"
     _make_dataset(collection / "dsA", ["b1", "b2"])
     _make_dataset(collection / "dsB", ["c1"])
-    session = DatasetSession()
-    assert session.load_collection(collection)
-    assert session.loader is None  # the case that used to return silently
+    viewer = vh.open_viewer(monkeypatch, ws)
+    try:
+        viewer._load_collection(collection)
+        assert viewer.session.loader is None  # the case that used to return silently
+        workflow = viewer.labelling_workflow
+        workflow.label_input_mode = "visible"
+        detector = _FakeDetector()
+        viewer.label_service.set_detector(detector, ClassMapper(model_to_schema={1: 1}))
+        monkeypatch.setattr(AutolabelDialog, "ask", staticmethod(lambda *_args: ("all", False)))
+        redrawn = []
+        monkeypatch.setattr(workflow, "_invalidate_overlay_cache", lambda *base: redrawn.append(base))
+        reports = []
+        on_finished = workflow._on_batch_finished
+        monkeypatch.setattr(workflow, "_on_batch_finished",
+                            lambda runnable, report: (reports.append(report), on_finished(runnable, report)))
 
-    loaded = {}
-    saved = []
+        workflow.handle_label_dataset()
+        vh.wait_until(lambda: bool(reports))
 
-    class _FakeLabelService:
-        has_detector = True
-
-        def auto_detect_batch(self, bases, channel, image_loader, progress_callback=None):
-            for base in bases:
-                loaded[base] = image_loader(base, channel)
-            return {base: 1 for base in bases}
-
-        def save_all(self):
-            saved.append(True)
-
-    progress = SimpleNamespace(start=lambda *a: None, update=lambda *a: None, finish=lambda *a: None)
-    host = SimpleNamespace(
-        session=session,
-        label_service=_FakeLabelService(),
-        _ensure_label_service=lambda: True,
-        _handle_configure_label_model=lambda: None,
-        _label_channel=lambda: "visible",
-        progress_tracker=progress,
-        _safe_status_message=lambda *args, **kwargs: None,
-        invalidate_overlay_cache=lambda *args: None,
-        load_current=lambda: None,
-    )
-
-    ImageViewer._handle_label_dataset(host)
-
-    assert sorted(loaded) == ["dsA/b1", "dsA/b2", "dsB/c1"]
-    assert all(image is not None for image in loaded.values())  # read through each child loader
-    assert saved == [True]
+        [report] = reports
+        assert (report.processed, report.errors, report.cancelled, report.locked_out) == (3, [], False, {})
+        assert len(detector.images) == 3 and all(image is not None for image in detector.images)
+        assert SuggestionStore(collection / "dsA").bases() == ["b1", "b2"]
+        assert SuggestionStore(collection / "dsB").bases() == ["c1"]
+        assert not (collection / "labels").exists()
+        assert viewer.label_service.pending("dsB/c1", "visible")  # shown under the namespaced base
+        assert sorted(base for base in redrawn if base) == [("dsA/b1",), ("dsA/b2",), ("dsB/c1",)]
+        assert not workflow.busy
+    finally:
+        vh.close_viewer(viewer)
 
 
 def test_collection_labels_are_saved_in_the_child_dataset(tmp_path):
+    from backend.services.collection import Collection
     from backend.services.labels.label_service import LabelService
-    from backend.services.labels.label_types import Annotation, AnnotationSource
 
     collection = tmp_path / "col"
     _make_dataset(collection / "dsA", ["b1"])
     _make_dataset(collection / "dsB", ["c1"])
-    service = LabelService(dataset_path=collection)
-    service.set_collection_children({"dsA": collection / "dsA", "dsB": collection / "dsB"})
+    source = Collection(collection)
+    assert source.discover_children()
+    service = LabelService()
+    service.open(collection, source)
 
-    service.add_annotation(
-        "dsB/c1", "visible",
-        Annotation(class_id="person", bbox=(0.5, 0.5, 0.2, 0.3), source=AnnotationSource.MANUAL),
-    )
-    assert service.save("dsB/c1", "visible")
-    assert (collection / "dsB" / "labels" / "visible" / "c1.yaml").exists()
+    service.add_manual("dsB/c1", "visible", "person", (0.5, 0.5, 0.2, 0.3), {})
+    saved = collection / "dsB" / "labels" / "visible" / "c1.yaml"
+    assert saved.exists()
+    assert [a["class_id"] for a in yaml.safe_load(saved.read_text())["annotations"]] == ["person"]
     assert not (collection / "labels").exists()

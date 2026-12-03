@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("PyQt6")
-pytest.importorskip("cv2")
 
 import viewer_harness as vh
 from common.reasons import REASON_BLURRY, REASON_DUPLICATE, REASON_USER
@@ -193,10 +192,11 @@ def test_a_failing_sweep_still_ends_the_operation(workspace, open_viewer, monkey
     def _broken_scan(_path):
         raise OSError("disk unplugged")
 
-    monkeypatch.setattr(workspace_dialog, "scan_workspace", _broken_scan)
+    monkeypatch.setattr(workspace_dialog, "discover_workspace", _broken_scan)
     _start_restore_sweep(viewer)
     vh.wait_for_workers()
 
+    assert any("disk unplugged" in text for _title, text in viewer.test_messages)  # error shown
     assert not viewer.workspace_panel._sweep_workers  # the panel left the sweep state
     assert viewer.session.dataset_path == ds  # and the viewer reopened the dataset
 
@@ -246,3 +246,34 @@ def test_workspace_reset_reloads_the_open_dataset(workspace, open_viewer, monkey
     assert vh.saved_marks(ds) == {}
     assert viewer.session.get_all_bases() == ["b1", "b2", "b3"]  # trash restored by the reset
     assert viewer.state.cache_data["marks"] == {}
+
+
+def test_workspace_actions_skip_a_dataset_that_holds_child_datasets(workspace, open_viewer, monkeypatch):
+    """ws/col/parent is a dataset that also holds ws/col/parent/child, so it is a collection:
+    the by-reason actions and the reset act on its child (as the sweep and the table do),
+    never on the parent's own images."""
+    from backend.services.cache_service import load_dataset_cache_file
+    from config import get_config
+
+    parent = vh.make_dataset(workspace / "col" / "parent", ["p1", "p2"])
+    vh.prepare_dataset(parent, {"p1": REASON_BLURRY, "p2": REASON_DUPLICATE})
+    parent_cache = parent / get_config().dataset_cache_filename
+    parent_marks = dict(load_dataset_cache_file(parent_cache)[0]["marks"])
+    child = vh.make_dataset(parent / "child", ["c1", "c2"])
+    vh.prepare_dataset(child, {"c1": REASON_BLURRY, "c2": REASON_DUPLICATE})
+    solo = vh.make_dataset(workspace / "solo", ["s1"])
+    vh.prepare_dataset(solo, {"s1": REASON_BLURRY})
+    viewer = open_viewer()
+
+    viewer._run_workspace_untag_by_reason(REASON_BLURRY, "blurry")
+
+    assert vh.saved_marks(child) == {"c2": REASON_DUPLICATE}
+    assert vh.saved_marks(solo) == {}
+    assert load_dataset_cache_file(parent_cache)[0]["marks"] == parent_marks
+
+    vh.answer_text(monkeypatch, "RESET")
+    viewer._handle_workspace_reset_all()
+    vh.wait_for_workers()
+
+    assert vh.saved_marks(child) == {}
+    assert load_dataset_cache_file(parent_cache)[0]["marks"] == parent_marks

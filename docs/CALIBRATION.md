@@ -52,6 +52,8 @@ When both levels fail, the image goes straight to WithMeta (stage 5). This way, 
 
 The transforms run in parallel, but their results are read in the order of the list: the first transform in the list that finds the board wins, whichever finishes first. This keeps the corners identical from run to run. Once a winner is known, the transforms still pending are cancelled.
 
+A cancelled detection (a new dataset, the viewer closing) stops between stages, and between the enhancer results, instead of running the rest of the pipeline. Detection runs on the CPU only: OpenCV's OpenCL path is off for the whole app ([DESIGN_PHILOSOPHY §10](DESIGN_PHILOSOPHY.md#10-thread-safety--concurrency)), and the crops of stages 3 and 5 are copied to contiguous images before SB runs on them.
+
 **WithMeta + ROI refinement (stage 5)** uses `findChessboardCornersSBWithMeta`, which can interpolate missing corners from a partly detected grid. It tries three candidate images: CLAHE, bilateral filtering, and bilateral filtering followed by CLAHE on the gray image. A result is accepted only if it passes the direct-corner ratio and the structural check (both described below). The pipeline then retries SB on a tight crop around the board (a margin of about one square, at least 15 px) with stronger contrast preprocessing. This refinement often turns an interpolated result into a fully direct one (see *Corner-Block Patterns*). If it fails, the interpolated result is kept.
 
 ---
@@ -177,6 +179,80 @@ The MAD test is *relative*, so the absolute ceiling is what drops clearly bad vi
 ### Progress
 
 Each rejection round reports its progress. A full line goes to the terminal (`[calib lwir] iter 3/5 · 268 views · RMS 0.341px`, `[stereo] …`) and a short label to the GUI progress bar. The intrinsic channels report separately, as they solve in parallel. In the `[stereo]` line, RMS is the value that `stereoCalibrate` returns, not the saved per-pair error.
+
+---
+
+## Calibration Source
+
+Calibration is usually solved once for a whole collection, at its root, and its datasets use it. `calibration/calibration_resolver.py` is the only code that decides which calibration a dataset uses, and the only parser of the calibration files. The session (and with it the overlays, the undistorted and aligned views and the calibration report), the export, and `.stereo_alignment.yaml` all go through it, so they always agree.
+
+### Lookup order
+
+A dataset takes its calibration as a whole from **one** place, never mixed:
+
+1. **Own**: `calibration_intrinsic.yaml` and `calibration_extrinsic.yaml` in the dataset folder.
+2. **Collection**: the files of the nearest folder above the dataset that has any. Every folder above a dataset is a collection, so its datasets inherit what was solved at its root.
+3. **Workspace default**: the default set with *Workspace › Default Calibration › Set from current dataset…*, stored in `.workspace_config.yaml` with paths relative to the workspace root.
+
+The workspace root bounds the search: only folders strictly below it count, and calibration files at or above it are never used. A dataset in no known workspace (opened from the recent list, outside the open workspace and below no workspace settings file) has nothing to bound it, so every folder above it counts.
+
+The first place with **any** calibration file is the source. Both files come from that place, and a missing one stays missing: a collection with an intrinsic file but no extrinsic gives its datasets no stereo calibration, even if the workspace default has one. A broken source is never replaced by the next one either. It is shown as broken, with its problem, in the status bar, the export dialog and the calibration report, until it is fixed. A source is broken when:
+
+- a file cannot be read or parsed;
+- the intrinsic file has no valid `channels` (each with a 3×3 `camera_matrix`, its `distortion` coefficients, and its `image_size` as `[width, height]`), or gives `pattern_size` other than as `[columns, rows]` or `square_size` other than as `{value: <positive number>, unit: mm | cm | m}`;
+- the extrinsic file has no 3×3 `rotation` or no 3-element `translation`;
+- the workspace default points to missing files (for example, absolute paths written on another machine) or to files in two different folders, or the workspace settings file is malformed. The default must then be set again, or cleared, from the Workspace menu.
+
+### Solving with an inherited calibration
+
+Computing the intrinsic calibration of a dataset that inherits its calibration gives it its own intrinsic file; the dialog warns that it then has no stereo calibration until its extrinsic is computed too. Computing the extrinsic transform is refused while the intrinsics are inherited, since the dataset would end up with half its own calibration. The extrinsic solver records the intrinsic file it used, `intrinsic_ref: {file, solved_at, sha256}`. When the intrinsic file the dataset resolves to has another hash, the extrinsic is **stale** (`extrinsic_stale: true` in the calibration record below), and the calibration report says that the extrinsic must be computed again. It is unknown (`null`) without an extrinsic or an intrinsic, and for an extrinsic file written before `intrinsic_ref` existed.
+
+Both solves also stamp their file with `provenance` (`{at, by, app_version, origin}`, origin `sweep:intrinsic` or `sweep:stereo`), and `updated_at`, the solve time read as `solved_at`, is a local time with its UTC offset.
+
+### Where it shows
+
+- **Status bar**: a dataset that does not use its own calibration shows where it comes from, such as "Calibration: inherited from BremenCalibration (collection)", in red with the problem when it cannot be used.
+- **Calibration report**: for an inherited calibration, a header names the source and when its intrinsic and stereo parts were solved. The coverage and pose charts come from the chessboard images of the source dataset or collection, and the report never writes into another dataset. A broken calibration shows the problem and how to fix it.
+- **Export**: each dataset is exported with the calibration it resolves to. `.export_info.yaml` records it per dataset (`calibration`: source, source folder, and each file's name, solve time and SHA-256 hash) and keeps the content of every calibration applied once, in a `calibrations` map keyed by those hashes. Versions before 0.12.0 could combine a dataset's own intrinsics with the default extrinsic, and recorded only one snapshot.
+- **`.stereo_alignment.yaml`** records the calibration it was computed with. At a collection root it is written only when every dataset below uses that same calibration; otherwise an existing one is deleted, so external tools never read a stale file.
+
+### Calibration record
+
+The outputs derived from a calibration say which one they applied with the same `calibration` block: `.export_info.yaml` once per exported dataset, and `.stereo_alignment.yaml` once.
+
+```yaml
+calibration:
+  source: collection            # own | collection | workspace_default | none
+  source_dataset: BremenCalibration   # folder of the files, relative to the workspace root
+  intrinsic: {file: calibration_intrinsic.yaml, solved_at: '2026-06-30T11:02:41+02:00', sha256: 3f9a…}
+  extrinsic: {file: calibration_extrinsic.yaml, solved_at: '2026-06-30T11:20:05+02:00', sha256: 81c0…}
+  extrinsic_stale: false        # solved with other intrinsics (null: unknown)
+  problem: null                 # why the calibration cannot be used, when it is broken
+```
+
+A missing file is `null`, and so is a solve time the file does not give. `.export_info.yaml` adds `calibration_not_applied` next to a dataset exported without its calibration, and keeps the content of each calibration once in its `calibrations` map, keyed by these hashes. Both files also record who wrote them, when, and with which app version (`generated`). Versions before 0.12.0 wrote `last_updated`, `last_updated_str`, `app_version`, and `generated_by` at the top of `.stereo_alignment.yaml` instead, and no calibration record.
+
+### Imported calibration
+
+*Calibration › Import calibration data* applies a calibration from one YAML file to the open dataset, for the session only: nothing is written. The file holds every channel's intrinsics under `channels`, as in `calibration_intrinsic.yaml`, and the stereo transform under `extrinsic`, as in `calibration_extrinsic.yaml`. An import replaces the whole calibration, so a file that lacks a channel or the extrinsic is refused, with a message that explains the format. While an imported calibration is applied, `.stereo_alignment.yaml` is neither written nor deleted.
+
+---
+
+## Corner Files and Calibration Candidates
+
+The corner files (`calibration/<base>.yaml`, one per image) are the raw output of a detection, by the GUI or by `scripts/detect_chessboards_cli.py`. The calibration entries in `.image_labels.yaml` (candidate flag, per-channel results, outlier flags) are built on top of them, from the bottom up:
+
+- **On open**, the corner files of the dataset, or of every dataset of a collection, are matched with the entries. A corner file of an image without an entry becomes an **automatic** candidate whose results say which channels have corners. An entry without results gets them from the file. An entry that already has results is never touched, so what a person or the GUI decided wins over the file. A corner file of an image that is no longer in the dataset creates nothing, and a corner file that cannot be read leaves the entry as it is.
+- **Trash**: when a candidate's pair goes to the trash, its corners are kept with the archived entry in `.image_labels.yaml` and its corner file is deleted, also when the image was never displayed. **Restore** writes the corner file back and brings the entry back as it was (automatic or manual, outlier flags included).
+- **Reset dataset** keeps the corner files, so the images with corners come back as automatic candidates with their detection results.
+- **Outlier flags** belong to existing candidates: selecting outliers in the **Check calibration outliers** dialog never creates a candidate, and a rerun keeps the images excluded by hand.
+- **Provenance**: each corner file records the detection that wrote it (`provenance`, origin `sweep:chessboard` from the GUI, `cli` from the command line), and each entry records how it became a candidate, its last detection, and each outlier flag (`provenance.candidate`, `provenance.detection`, `provenance.outlier.<channel>`). An outlier flag stamped `manual` was set by a person and survives the reset before each solve; any other flag, or one without a stamp (written before provenance existed), is cleared then.
+
+### From the command line
+
+`scripts/detect_chessboards_cli.py` runs the detection of the auto search over the datasets under the dataset, collection, or workspace folders it is given ([GUI_FUNCTIONALITIES.md](GUI_FUNCTIONALITIES.md#command-line-tools) lists its options and exit codes). It writes only the corner files; the images with corners become automatic candidates with their results the next time the dataset, or a collection that holds it, is opened in the viewer (the reconciliation on open, above). The workspace table refreshes after the run, but it counts those candidates only once the dataset has been opened.
+
+The tool locks each dataset while it works on it. A dataset open in the viewer is skipped and reported, so there is no need to close it first; re-run with `--only <dataset>` once it is closed. Conversely, while the tool holds a dataset the viewer does not open it (or a collection that contains it) and offers to open it when it is free; workspace operations skip it. Its log goes to `logs/cli_detect_chessboards_cli_<time>.log`, and *Help › Report a problem…* and `scripts/make_report.sh` include the newest command-line log.
 
 ---
 

@@ -6,7 +6,6 @@ Routes user actions into background services and keeps UI state, progress, and d
 
 import os
 import time
-from datetime import datetime
 from pathlib import Path
 from statistics import median
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
@@ -22,23 +21,39 @@ from tqdm import tqdm
 
 from frontend.resources import icon_path
 
-# Backend services (no Qt dependencies)
-from backend.services import (CalibrationController, CalibrationDebugger,
-                              CalibrationExtrinsicSolver,
-                              CalibrationSolver, DeferredCalibrationQueue,
-                              OverlayPrefetcher,
-                              OverlayWorkflow, SignatureController,
-                              SignatureScanManager)
+# Backend services
+from backend.services.calibration.calibration_controller import CalibrationController
+from backend.services.calibration.calibration_debugger import CalibrationDebugger
+from backend.services.calibration.calibration_entries import (INTRINSIC_OUTLIER_CHANNELS,
+                                                              ORIGIN_SWEEP_INTRINSIC,
+                                                              ORIGIN_SWEEP_STEREO,
+                                                              OUTLIER_CHANNELS,
+                                                              STEREO_OUTLIER_CHANNELS,
+                                                              chessboard_search_targets)
+from backend.services.calibration.calibration_extrinsic_solver import CalibrationExtrinsicSolver
+from backend.services.calibration.calibration_queue import DeferredCalibrationQueue
+from backend.services.calibration.calibration_resolver import (CalibrationReadError,
+                                                               CalibrationSource,
+                                                               effective_square_size_mm)
+from backend.services.calibration.calibration_solver import CalibrationSolver
+from backend.services.overlays import OverlayPrefetcher, OverlayWorkflow
+from backend.services.signatures import SignatureController, SignatureScanManager
+from backend.dataset_layout import (CHANNEL_DIR_NAMES, classify_path, discover_workspace, is_collection_dir,
+                                    is_reserved_dataset_dir, reserved_name_reason)
 from backend.services.cache_flush_coordinator import CacheFlushCoordinator
-from backend.services.cache_service import CachePersistPayload
+from backend.services.cache_service import SAVE_CONFLICT, CachePersistPayload, SaveOutcome
 from backend.services.cache_writer import (CacheFlushNotifier,
                                            CacheFlushRunnable,
                                            write_cache_payload)
 from frontend.services.calibration_workflow import CalibrationWorkflow
-from backend.services.collection import Collection
 from frontend.services.dataset_actions import DatasetActions
+from frontend.services.labelling_workflow import LabellingWorkflow
 from backend.services.dataset_handler import DatasetHandler
-from backend.services.dataset_session import DatasetSession
+from backend.services import dataset_lock
+from backend.services.dataset_lock import (DatasetInUseError, DatasetLocks,
+                                           LockState, LockUnavailableError)
+from backend.services.dataset_session import (DatasetSession, same_folder,
+                                              write_datasets)
 from frontend.services.filter_controller import FilterController
 from backend.services.filter_modes import (FILTER_ACTION_NAMES, FILTER_ALL,
                                            FILTER_CAL_ANY,
@@ -46,7 +61,6 @@ from backend.services.filter_modes import (FILTER_ACTION_NAMES, FILTER_ALL,
                                            FILTER_STATUS_TITLES)
 from backend.services.handler_registry import get_handler_registry
 from backend.services.labels import LabelService
-from backend.services.labels.attribute_propagator import propagate_attributes
 from frontend.services.marking_controller import (RERUN_DETECTION_SHORTCUT,
                                                   MarkingController)
 from backend.services.navigation_controller import NavigationController
@@ -55,19 +69,22 @@ from backend.services.pattern_sweep import PatternSweepRunnable
 from backend.services.progress_tracker import ProgressTracker
 from backend.services.quality.quality_controller import QualityController
 from backend.services.quality.quality_scan_manager import QualityScanManager
+from backend.services.stereo_alignment_export import (PARALLAX_SOURCE_AUTO, PARALLAX_SOURCE_GUI_FINETUNED,
+                                                      export_stereo_alignment)
 from backend.services.thread_pool_manager import get_thread_pool_manager
 from backend.services.view_state_controller import ViewStateController
 from backend.services.workspace_cache_coordinator import get_cache_coordinator
 from backend.services.workspace_config import get_workspace_config_service
-from backend.services.workspace_inspector import scan_workspace
 from backend.services.workspace_scan import WorkspaceScanRunnable
+from backend.utils.stereo_alignment import compute_auto_parallax
 from backend.utils.table_writer import (format_outliers_table,
                                         write_table_to_log)
 from common.log_utils import (log_debug, log_error, log_info, log_perf,
                               log_warning)
+from common.provenance import ORIGIN_MANUAL, stamp, sweep_origin
 from common.reasons import (REASON_BLURRY, REASON_DUPLICATE, REASON_KEY_MAP,
                             REASON_MISSING_PAIR, REASON_MOTION, REASON_PATTERN,
-                            REASON_SHORTCUTS, REASON_SYNC, reason_matches)
+                            REASON_SHORTCUTS, REASON_SYNC)
 from config import get_config
 # Frontend services (Qt-dependent)
 from frontend.services import (CancelController, ProgressQueueManager,
@@ -75,16 +92,28 @@ from frontend.services import (CancelController, ProgressQueueManager,
 from frontend.services.ui_event_handler import UIEventHandler
 from frontend.ui_mainwindow import Ui_MainWindow
 from frontend.utils.ui_guards import require_dataset, require_images
-from common.ui_messages import (MSG_ALL_PAIRS_TRASHED,
+from common.ui_messages import (BUTTON_OPEN_WHEN_FREE, BUTTON_RELOAD_LATER,
+                                BUTTON_RELOAD_NOW, BUTTON_TAKE_OVER,
+                                HOLDER_STARTING_UP, TITLE_DATASET_CHANGED_ON_DISK,
+                                TITLE_NOT_SAVING,
+                                MSG_ALL_PAIRS_TRASHED, MSG_UNTAG_IS_RESET,
                                 MSG_WORKSPACE_WRITE_DEFERRED,
                                 MSG_WORKSPACE_WRITE_RUNNING, STATUS_NO_IMAGES,
-                                restored_pairs_message)
+                                calibration_source_name, calibration_source_text,
+                                dataset_display_name,
+                                intrinsic_solve_inherited_warning,
+                                dataset_in_use_message,
+                                disk_conflict_message,
+                                not_saved_on_close_message,
+                                foreign_lock_message,
+                                lock_unavailable_message,
+                                restored_pairs_message, take_over_confirmation,
+                                waiting_for_dataset_message)
 from frontend.widgets import style
 from frontend.widgets.calibration_check_dialog import CalibrationCheckDialog
 from frontend.widgets.calibration_outliers_dialog import \
     CalibrationOutliersDialog
 from frontend.widgets.help_dialog import AboutDialog, HelpDialog
-from frontend.widgets.label_report_dialog import LabelReportDialog
 from frontend.widgets.progress_panel import ProgressPanel
 from frontend.widgets.stats_panel import StatsPanel
 from frontend.widgets.workspace_dialog import WorkspacePanel
@@ -95,10 +124,22 @@ config = get_config()
 
 
 class _HeldDataset(NamedTuple):
-    """Dataset or collection to reopen after a workspace operation, at the same image."""
+    """Dataset or collection to reopen after a workspace operation, at the same image.
+
+    locks keeps the open dataset locked while the viewer has closed it for the operation
+    (DatasetSession.hold_locks); None for a dataset that was not open.
+    """
     path: Path
     is_collection: bool
     base: Optional[str]
+    locks: Optional[DatasetLocks] = None
+
+
+class _LockedOpen(NamedTuple):
+    """A dataset or collection to open once the other processes holding it release it."""
+    path: Path
+    is_collection: bool
+    held: List[Path]  # the folders that were in use
 
 
 def _paths_overlap(first: Path, second: Path) -> bool:
@@ -107,10 +148,29 @@ def _paths_overlap(first: Path, second: Path) -> bool:
     return first == second or first.is_relative_to(second) or second.is_relative_to(first)
 
 
+# Jobs the user starts on the open dataset (progress tasks): the viewer does not switch
+# datasets under them by itself (ImageViewer._busy_with_open_dataset). The duplicate sweep is
+# not listed: it also starts by itself on load, so only a forced one counts (checked there).
+_DATASET_JOB_TASKS = (
+    config.progress_task_quality,
+    config.progress_task_patterns,
+    config.progress_task_solver,
+    config.progress_task_extrinsic,
+)
+
+
+def _release_held(held: Optional[_HeldDataset]) -> None:
+    if held is not None and held.locks is not None:
+        held.locks.release()
+
+
 class ImageViewer(QMainWindow):
     def __init__(self) -> None:
 
         super().__init__()
+
+        # The dataset locks this process takes name the viewer (also when a script drives it).
+        dataset_lock.set_process_holder("gui", "viewer")
 
         # Initialize dialog references early to avoid AttributeError in callbacks
         self._outlier_dialog = None
@@ -183,15 +243,21 @@ class ImageViewer(QMainWindow):
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self._status_path_label.setStyleSheet("color: palette(mid); padding: 0 6px;")
+        # Where the open dataset's calibration comes from, when it is not its own (or is broken).
+        self._status_calibration_label = QLabel()
+        self._status_calibration_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
         status = self.statusBar()
         if status is not None:
+            status.addPermanentWidget(self._status_calibration_label)
             status.addPermanentWidget(self._status_path_label)
 
     def _init_session_and_preferences(self) -> None:
         """Initialize session, state, and load user preferences."""
 
         t = time.perf_counter()
-        self.session = DatasetSession()
+        self.session = DatasetSession(app_cache=True)
         self.state = self.session.state
         log_perf(f"DatasetSession init {time.perf_counter() - t:.3f}s")
 
@@ -224,8 +290,8 @@ class ImageViewer(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             log_warning(f"Failed to set workspace on cache coordinator: {exc}", "VIEWER")
 
-        # Set workspace root in session's cache service to exclude from recent
-        self.session.cache_service.set_workspace_root(Path(self.workspace_dir))
+        # The session resolves calibration against the workspace and keeps it out of the recents
+        self.session.set_workspace_root(Path(self.workspace_dir))
 
         # Initialize workspace config service
         get_workspace_config_service().set_workspace(Path(self.workspace_dir))
@@ -240,20 +306,6 @@ class ImageViewer(QMainWindow):
         self._setup_recent_menu()
         self._update_workspace_label()
         log_debug(f"workspace setup {time.perf_counter() - t:.3f}s", "PERF")
-        # Default: use our multispectral schema (12 classes with attributes)
-        # src/frontend/image_viewer.py -> repo root (parents[2]) / config
-        self._default_label_yaml_path = Path(__file__).resolve().parents[2] / "config" / "labels_multispectral_dataset.yaml"
-
-        self.label_model_path = preferences.get("label_model")
-        # A saved schema path that no longer exists (for example, the default schema before it was
-        # renamed) falls back to the default one.
-        saved_label_yaml = preferences.get("label_yaml")
-        if saved_label_yaml and not Path(saved_label_yaml).exists():
-            saved_label_yaml = None
-        self.label_yaml_path = saved_label_yaml or (
-            str(self._default_label_yaml_path) if self._default_label_yaml_path.exists() else None
-        )
-        self.label_input_mode = preferences.get("label_input_mode", "visible")
 
         self.view_rectified = bool(preferences.get("view_rectified", False))
 
@@ -332,9 +384,12 @@ class ImageViewer(QMainWindow):
 
         self.pool_manager = get_thread_pool_manager()
         self.thread_pool = self.pool_manager.global_pool()
-        self.calibration_thread_pool = self.pool_manager.calibration_pool(parent=self)
+        self.calibration_thread_pool = self.pool_manager.calibration_pool()
 
-        self.signature_controller = SignatureController(self.thread_pool)
+        self.signature_controller = SignatureController(
+            self.thread_pool,
+            max_concurrent=self._worker_limits.signature_scan_inflight,
+        )
         self.signature_manager = SignatureScanManager(
             parent=self,
             session=self.session,
@@ -344,7 +399,7 @@ class ImageViewer(QMainWindow):
             task_id=config.progress_task_signatures,
             max_inflight=self._worker_limits.signature_scan_inflight,
             timer_interval_ms=config.signature_scan_timer_interval_ms,
-            cancel_state_callback=self._update_cancel_button,
+            on_cancel_state=self._update_cancel_button,
         )
 
         self.quality_controller = QualityController(self.thread_pool)
@@ -360,6 +415,7 @@ class ImageViewer(QMainWindow):
             on_cancel_state=self._update_cancel_button,
         )
         self.quality_manager.finished.connect(self._handle_quality_finished)
+        self.quality_manager.sweepFailed.connect(self._handle_sweep_failed)
         self._reset_queue_progress_state()
 
         self.cache_timer = QTimer(self)
@@ -371,10 +427,18 @@ class ImageViewer(QMainWindow):
         self._workspace_write_count = 0
         self._workspace_write_targets: List[Path] = []
         self._workspace_reopen: Optional[_HeldDataset] = None
+        # A dataset to open once other processes release it ("Open when it is free").
+        self._locked_open: Optional[_LockedOpen] = None
+        self._locked_open_timer = QTimer(self)
+        self._locked_open_timer.setInterval(config.dataset_lock_poll_interval_ms)
+        self._locked_open_timer.timeout.connect(self._retry_locked_open)
         self._save_status_handler: Optional[DatasetHandler] = None  # linked to the status bar
         self._cache_flush_coordinator = CacheFlushCoordinator()
         self._cache_flush_notifier = CacheFlushNotifier(self)
+        # Conflicts reported in this event-loop turn -> one dialog (_ask_reload_after_conflicts).
+        self._pending_conflicts: Dict[Path, Optional[Path]] = {}
         self._cache_flush_notifier.finished.connect(self._handle_cache_flush_finished)
+        self._cache_flush_notifier.conflict.connect(self._handle_disk_conflict)
 
         self.overlay_workflow = OverlayWorkflow(config.overlay_cache_limit)
         self.overlay_prefetcher = OverlayPrefetcher(
@@ -390,7 +454,8 @@ class ImageViewer(QMainWindow):
             self.session,
             self.state,
             get_label_boxes=self._read_label_boxes,
-            get_label_signature=self._label_signature,
+            get_label_signature=lambda base, channel: self.label_service.overlay_signature(base, channel),
+            get_label_notice=lambda base, channel: self.labelling_workflow.outdated_notice(base, channel),
             get_error_thresholds=self._calibration_error_thresholds,
             parent=self,
         )
@@ -398,7 +463,7 @@ class ImageViewer(QMainWindow):
         self.calibration_queue = DeferredCalibrationQueue(
             parent=self,
             interval_ms=config.calibration_queue_interval_ms,
-            validator=lambda base: bool(self.session.loader and base in self.state.calibration_marked),
+            validator=lambda base: self.session.image_source is not None and self.state.is_calibration_marked(base),
             scheduler=lambda base, force: self.calibration_workflow.schedule_calibration_job(base, force=force, priority=True),
         )
 
@@ -431,17 +496,36 @@ class ImageViewer(QMainWindow):
             reconcile_filter_state=lambda: self.filter_controller.reconcile_filter_state(show_warning=True),
             calibration_shortcut=config.calibration_toggle_shortcut,
             get_image_path=lambda base, channel: str(p) if (p := self.session.get_image_path(base, channel)) else None,
-            enter_labelling_mode=lambda: self._toggle_manual_label_mode(True),
-            enter_auto_labelling_mode=lambda: self._toggle_auto_label_mode(True),
+            enter_labelling_mode=lambda: self.labelling_workflow.toggle_manual_label_mode(True),
+            enter_auto_labelling_mode=lambda: self.labelling_workflow.toggle_auto_label_mode(True),
         )
 
         self._setup_calibration_outlier_action()
 
-        self.label_service: Optional[LabelService] = None
-        self._manual_label_mode = False
-        self._auto_label_active = False
-        self._attr_propagation_enabled = True
-        self._auto_detected_bases: set[tuple[str, str]] = set()  # (base, channel) already processed
+        self.label_service = LabelService()  # one per session; open() on each dataset/collection load
+        self.labelling_workflow = LabellingWorkflow(
+            session=self.session,
+            label_service=self.label_service,
+            ui=self.ui,
+            lwir_view=self.lwir_view,
+            vis_view=self.vis_view,
+            view_state=self.view_state,
+            overlay_orchestrator=self.overlay_orchestrator,
+            progress_tracker=self.progress_tracker,
+            cancel_controller=self.cancel_controller,
+            thread_pool=self.thread_pool,
+            parent=self,
+            invalidate_overlay_cache=self.invalidate_overlay_cache,
+            load_current=self.load_current,
+            load_image_pair=self.load_image_pair,
+            get_current_base=self._current_base,
+            get_workspace_dir=lambda: self.workspace_dir,
+            get_workspace_root=self._workspace_root,
+            persist_preferences=self._persist_preferences,
+            sync_action_states=self._sync_action_states,
+            on_cancel_state=self._update_cancel_button,
+        )
+        self.labelling_workflow.statusMessage.connect(self._safe_status_message)
 
     def _init_calibration_pipeline(self) -> None:
         """Initialize calibration pipeline: debugger, controllers, solvers, and workflow."""
@@ -479,9 +563,11 @@ class ImageViewer(QMainWindow):
         # Auto-search calibration progress tracking variables
         self._calib_search_task_id: Optional[str] = None
         self._calib_search_total: int = 0
-        self._calib_search_completed: int = 0
+        # The search's bases still to complete: each counts once, even when a base already
+        # being detected when the search started completes again with its forced re-run.
+        self._calib_search_pending: Set[str] = set()
         self._calib_search_found: int = 0
-        self._calib_search_errors: int = 0
+        self._calib_search_errors: Set[str] = set()
         self._calib_search_tqdm: Optional[tqdm] = None
 
         self.calibration_solver = CalibrationSolver(
@@ -506,6 +592,7 @@ class ImageViewer(QMainWindow):
         self.signature_manager.signatureReady.connect(self._handle_signature_ready)
         self.signature_manager.signatureFailed.connect(self._handle_signature_failed)
         self.signature_manager.sweepCompleted.connect(self._handle_signature_sweep_completed)
+        self.signature_manager.sweepFailed.connect(self._handle_sweep_failed)
 
     def _finalize_initialization(self) -> None:
         """Complete initialization: setup UI, connect signals, load initial state."""
@@ -545,11 +632,13 @@ class ImageViewer(QMainWindow):
                 (getattr(self.ui, "action_toggle_rectified", None), self.view_rectified),
                 (getattr(self.ui, "action_show_labels", None), self.view_state.show_labels),
                 (getattr(self.ui, "action_show_projected_labels", None), self.view_state.show_projected_labels),
+                (getattr(self.ui, "action_show_covered_suggestions", None), self.label_service.show_covered),
                 (getattr(self.ui, "action_show_overlays", None), self.view_state.show_overlays),
                 (getattr(self.ui, "action_apply_parallax", None), self._apply_parallax_correction),
-                (getattr(self.ui, "action_label_manual_mode", None), self._manual_label_mode),
-                (getattr(self.ui, "action_label_auto_mode", None), self._auto_label_active),
-                (getattr(self.ui, "action_label_propagate_attrs", None), self._attr_propagation_enabled),
+                (getattr(self.ui, "action_label_manual_mode", None), self.labelling_workflow.manual_label_mode),
+                (getattr(self.ui, "action_label_auto_mode", None), self.labelling_workflow.auto_label_active),
+                (getattr(self.ui, "action_label_propagate_attrs", None),
+                 self.labelling_workflow.attr_propagation_enabled),
             ]
             for action, state in toggles:
                 if not action:
@@ -743,29 +832,36 @@ class ImageViewer(QMainWindow):
             self.ui.action_calibration_check.triggered.connect(self._handle_show_calibration_dialog)
         if hasattr(self.ui, "action_calibration_outliers"):
             self.ui.action_calibration_outliers.triggered.connect(self._open_calibration_outlier_dialog)
+        labelling = self.labelling_workflow
         if hasattr(self.ui, "action_label_config_model"):
-            self.ui.action_label_config_model.triggered.connect(self._handle_configure_label_model)
+            self.ui.action_label_config_model.triggered.connect(labelling.handle_configure_label_model)
         if hasattr(self.ui, "action_label_config_labels"):
-            self.ui.action_label_config_labels.triggered.connect(self._handle_configure_label_yaml)
+            self.ui.action_label_config_labels.triggered.connect(labelling.handle_configure_label_yaml)
         if hasattr(self.ui, "action_label_reload_config"):
-            self.ui.action_label_reload_config.triggered.connect(self._handle_reload_label_config)
+            self.ui.action_label_reload_config.triggered.connect(labelling.handle_reload_label_config)
         if hasattr(self.ui, "action_label_current"):
-            self.ui.action_label_current.triggered.connect(self._handle_label_current)
+            self.ui.action_label_current.triggered.connect(labelling.handle_label_current)
         if hasattr(self.ui, "action_label_dataset"):
-            self.ui.action_label_dataset.triggered.connect(self._handle_label_dataset)
+            self.ui.action_label_dataset.triggered.connect(labelling.handle_label_dataset)
         if hasattr(self.ui, "action_label_clear_current"):
-            self.ui.action_label_clear_current.triggered.connect(self._handle_clear_labels_current)
+            self.ui.action_label_clear_current.triggered.connect(labelling.handle_clear_labels_current)
+        if hasattr(self.ui, "action_label_clear_suggestions"):
+            self.ui.action_label_clear_suggestions.triggered.connect(labelling.handle_clear_suggestions)
+        if hasattr(self.ui, "action_show_covered_suggestions"):
+            self.ui.action_show_covered_suggestions.toggled.connect(labelling.handle_show_covered_toggle)
+        if hasattr(self.ui, "action_label_labeller_name"):
+            self.ui.action_label_labeller_name.triggered.connect(labelling.handle_set_labeller_name)
         if hasattr(self.ui, "action_label_manual_mode"):
-            self.ui.action_label_manual_mode.toggled.connect(self._handle_manual_label_mode_toggle)
+            self.ui.action_label_manual_mode.toggled.connect(labelling.handle_manual_label_mode_toggle)
         if hasattr(self.ui, "action_label_auto_mode"):
-            self.ui.action_label_auto_mode.toggled.connect(self._handle_auto_label_mode_toggle)
+            self.ui.action_label_auto_mode.toggled.connect(labelling.handle_auto_label_mode_toggle)
         if hasattr(self.ui, "action_label_detection_channel"):
-            self.ui.action_label_detection_channel.triggered.connect(self._handle_toggle_detection_channel)
-            self._sync_detection_channel_action()
+            self.ui.action_label_detection_channel.triggered.connect(labelling.handle_toggle_detection_channel)
+            labelling.sync_detection_channel_action()
         if hasattr(self.ui, "action_label_propagate_attrs"):
-            self.ui.action_label_propagate_attrs.toggled.connect(self._handle_propagate_attrs_toggle)
+            self.ui.action_label_propagate_attrs.toggled.connect(labelling.handle_propagate_attrs_toggle)
         if hasattr(self.ui, "action_label_report"):
-            self.ui.action_label_report.triggered.connect(self._handle_label_report)
+            self.ui.action_label_report.triggered.connect(labelling.handle_label_report)
         if hasattr(self.ui, "action_show_help"):
             self.ui.action_show_help.triggered.connect(self.show_help_dialog)
         if hasattr(self.ui, "action_about"):
@@ -808,19 +904,20 @@ class ImageViewer(QMainWindow):
         self.vis_view.transformChanged.connect(self.lwir_view.apply_external_transform)
         self.lwir_view.contextRequested.connect(self.marking_controller.show_context_menu)
         self.vis_view.contextRequested.connect(self.marking_controller.show_context_menu)
+        labelling = self.labelling_workflow
         self.lwir_view.labelBoxDefined.connect(
-            lambda l, t, r, b: self._handle_manual_box_defined("lwir", l, t, r, b)
+            lambda l, t, r, b: labelling.handle_manual_box_defined("lwir", l, t, r, b)
         )
         self.vis_view.labelBoxDefined.connect(
-            lambda l, t, r, b: self._handle_manual_box_defined("visible", l, t, r, b)
+            lambda l, t, r, b: labelling.handle_manual_box_defined("visible", l, t, r, b)
         )
-        self.lwir_view.labelSelectionCanceled.connect(lambda: self._handle_manual_selection_canceled("lwir"))
-        self.vis_view.labelSelectionCanceled.connect(lambda: self._handle_manual_selection_canceled("visible"))
+        self.lwir_view.labelSelectionCanceled.connect(lambda: labelling.handle_manual_selection_canceled("lwir"))
+        self.vis_view.labelSelectionCanceled.connect(lambda: labelling.handle_manual_selection_canceled("visible"))
         self.lwir_view.labelDeleteRequested.connect(
-            lambda x, y, g: self._handle_manual_delete_request("lwir", x, y, g)
+            lambda x, y, g: labelling.handle_manual_delete_request("lwir", x, y, g)
         )
         self.vis_view.labelDeleteRequested.connect(
-            lambda x, y, g: self._handle_manual_delete_request("visible", x, y, g)
+            lambda x, y, g: labelling.handle_manual_delete_request("visible", x, y, g)
         )
 
     def _setup_progress_panel(self) -> None:
@@ -981,14 +1078,10 @@ class ImageViewer(QMainWindow):
             pass
 
     def _format_recent_label(self, path: Path) -> str:
-        kind = self.session.cache_service.dataset_kind(path)
+        kind = classify_path(path)
         if kind == "collection":
             return f"Collection: {path.name}"
         if kind == "dataset":
-            return f"Dataset: {path.name}"
-        if self._is_collection_path(path):
-            return f"Collection: {path.name}"
-        if self._is_dataset_path(path):
             return f"Dataset: {path.name}"
         return str(path)
 
@@ -1085,7 +1178,8 @@ class ImageViewer(QMainWindow):
         add_action("Show calibration info…", QStyle.StandardPixmap.SP_FileDialogInfoView, self._handle_show_workspace_calibration_info, calib_menu)
 
         self.menu_workspace.addSeparator()
-        add_action("Label report…", QStyle.StandardPixmap.SP_FileDialogDetailedView, self._handle_workspace_label_report)
+        add_action("Label report…", QStyle.StandardPixmap.SP_FileDialogDetailedView,
+                   self.labelling_workflow.handle_workspace_label_report)
 
         self.menu_workspace.addSeparator()
         add_action("Reset selected dataset (dangerous)…", QStyle.StandardPixmap.SP_MessageBoxWarning, self._handle_workspace_reset_selected)
@@ -1116,28 +1210,7 @@ class ImageViewer(QMainWindow):
             log_info(f"Auto-loading last dataset: {dataset_path} ({dataset_path.name})", "VIEWER")
             self._load_path(dataset_path)
 
-    @staticmethod
-    def _is_dataset_path(path: Path) -> bool:
-        return path.is_dir() and (path / "lwir").is_dir() and (path / "visible").is_dir()
-
-    @staticmethod
-    def _is_collection_path(path: Path) -> bool:
-        if not path.is_dir():
-            return False
-        return Collection.is_collection_dir(path)
-
     def _load_path(self, path: Path) -> None:
-        kind = self.session.cache_service.dataset_kind(path)
-        log_debug(f"_load_path: path={path}, cached_kind={kind}", "VIEWER")
-        if kind == "collection":
-            log_debug("Loading as collection (from cache)", "VIEWER")
-            self._load_collection(path)
-            return
-        if kind == "dataset":
-            log_debug("Loading as dataset (from cache)", "VIEWER")
-            self._load_dataset(path)
-            return
-
         # PRIORITY ORDER:
         # 1. Collection (has child datasets inside) takes priority - loads multiple datasets together
         # 2. Dataset (has lwir/visible) - loads single dataset
@@ -1149,9 +1222,10 @@ class ImageViewer(QMainWindow):
         #
         # EXCEPTION: Workspace root is NEVER loaded as collection (even if it has collection structure)
 
-        is_collection = self._is_collection_path(path)
+        kind = classify_path(path)
+        is_collection = kind == "collection"
         is_workspace_root = self.workspace_dir and str(path) == self.workspace_dir
-        log_debug(f"is_collection_path={is_collection}, is_workspace_root={is_workspace_root}", "VIEWER")
+        log_debug(f"classify_path={kind}, is_workspace_root={is_workspace_root}", "VIEWER")
 
         if is_collection and not is_workspace_root:
             log_debug("Loading as collection (detected)", "VIEWER")
@@ -1169,14 +1243,18 @@ class ImageViewer(QMainWindow):
             )
             return
 
-        is_dataset = self._is_dataset_path(path)
-        log_debug(f"is_dataset_path={is_dataset}", "VIEWER")
-        if is_dataset:
+        if kind == "dataset":
             log_debug("Loading as dataset (detected)", "VIEWER")
             self._load_dataset(path)
             return
 
         # Not a dataset or collection
+        if is_reserved_dataset_dir(path):
+            QMessageBox.warning(
+                self, "Open",
+                f"{path} is not opened as a dataset: {reserved_name_reason(path.name)}",
+            )
+            return
         QMessageBox.warning(self, "Open", f"{path} is not a dataset or collection.")
 
     def _collection_root_for(self, path: Path) -> Optional[Path]:
@@ -1191,7 +1269,7 @@ class ImageViewer(QMainWindow):
             if cur.parent == cur:
                 return None
 
-            if self._is_collection_path(cur):
+            if is_collection_dir(cur):
                 return cur
             cur = cur.parent
 
@@ -1209,15 +1287,6 @@ class ImageViewer(QMainWindow):
     def _workspace_root(self) -> str:
         return str(self.workspace_dir) if self.workspace_dir else str(config.default_dataset_dir)
 
-    def _workspace_label_config_path(self) -> Optional[Path]:
-        """Return the workspace-level ``labels_config.yaml`` if it exists."""
-        if self.workspace_dir:
-            from backend.services.labels.label_storage import WORKSPACE_CONFIG_FILENAME
-            p = Path(self.workspace_dir) / WORKSPACE_CONFIG_FILENAME
-            if p.exists():
-                return p
-        return None
-
     def _update_workspace_label(self) -> None:
         panel = getattr(self, "workspace_panel", None)
         if panel:
@@ -1231,11 +1300,12 @@ class ImageViewer(QMainWindow):
             return
         path = Path(self.session.dataset_path)
         total = self.session.total_pairs()
-        kind = self.session.loaded_kind or self.session.cache_service.dataset_kind(path)
+        kind = self.session.loaded_kind or classify_path(path)
         if kind == "collection":
             title = f"Image Viewer - {path.name} - {total} images (collection)"
         else:
             title = f"Image Viewer - {path.name} - {total} images"
+        title += self._not_saving_title_suffix()
         log_debug(f"Window title set to: {title}", "VIEWER")
         self.setWindowTitle(title)
 
@@ -1244,7 +1314,7 @@ class ImageViewer(QMainWindow):
         label = "Workspace Viewer"
         if datasets or collections:
             label = f"Workspace Viewer - {datasets} dataset(s), {collections} collection(s)"
-        self.setWindowTitle(label)
+        self.setWindowTitle(label + self._not_saving_title_suffix())
 
     def _handle_workspace_refreshed(self, datasets: int, collections: int) -> None:
         self._workspace_counts = (datasets, collections)
@@ -1410,19 +1480,19 @@ class ImageViewer(QMainWindow):
         if getattr(self, "workspace_panel", None) is not None:
             self.workspace_panel.hide_start_screen()
         # Close the dataset/collection from the previous workspace and show a clean screen.
-        # Flush first so any pending changes of the previous dataset are saved before reset.
-        if self.session.cache_dirty:
-            self._flush_cache(wait=True)
+        # Flush first so any pending changes of the previous dataset are saved before reset
+        # (which releases its lock), also waiting for a save already in flight.
+        self._flush_cache(wait=True)
         self._reset_runtime_state()
         self._show_empty_state()
-        self._workspace_reopen = None  # nothing from the previous workspace opens again
+        self._replace_workspace_reopen(None)  # nothing from the previous workspace opens again
         self.workspace_dir = dir_path
         try:
             get_cache_coordinator().set_workspace(Path(dir_path))
         except Exception:
             pass
-        # Update workspace root in cache service to exclude from recent
-        self.session.cache_service.set_workspace_root(Path(dir_path))
+        # The session resolves calibration against the workspace and keeps it out of the recents
+        self.session.set_workspace_root(Path(dir_path))
         # Update workspace config service
         get_workspace_config_service().set_workspace(Path(dir_path))
         self.dataset_actions.default_dataset_dir = dir_path
@@ -1566,43 +1636,23 @@ class ImageViewer(QMainWindow):
             return
 
         self._safe_status_message(f"Deleting {reason_label} images across workspace...", 5000)
+
+        def delete(session) -> int:
+            to_delete = session.state.marked_bases(reason)
+            return session.delete_entries(to_delete).moved if to_delete else 0
+
         held = self._hold_open_dataset([workspace_path])
         written: List[Path] = []
-        total_deleted = 0
         try:
-            for info in scan_workspace(workspace_path):
-                if info.is_collection:
-                    continue
-                session = DatasetSession()
-                if not session.load(info.path):
-                    continue
-                # Filter marks by reason - only keep matching ones temporarily.
-                # marks values are unified dicts {"reason": str, "auto": bool}; compare on "reason".
-                marks = session.state.cache_data.get("marks", {})
-                to_delete = {
-                    base: r for base, r in marks.items()
-                    if isinstance(r, dict) and reason_matches(r.get("reason"), reason)
-                }
-                if to_delete:
-                    # Temporarily replace marks with filtered set, delete, then restore
-                    original_marks = dict(marks)
-                    session.state.cache_data["marks"] = to_delete
-                    outcome = session.delete_marked_entries()
-                    total_deleted += outcome.moved
-                    written.append(info.path)
-                    kept_marks = session.state.cache_data["marks"]
-                    for base, entry in original_marks.items():
-                        if base not in to_delete:
-                            kept_marks.setdefault(base, entry)
-                    session.state.rebuild_reason_counts()
-                    # Save changes
-                    payload = session.snapshot_cache_payload()
-                    if payload:
-                        write_cache_payload(payload)
+            outcome = write_datasets(discover_workspace(workspace_path).dataset_dirs(), delete)
+            written = outcome.written + outcome.not_saved  # both changed: reload
         finally:
             self._finish_workspace_write(held, written)
 
-        self._safe_status_message(f"Deleted {total_deleted} {reason_label} images across workspace", 5000)
+        self._safe_status_message(
+            outcome.with_skipped(f"Deleted {outcome.changed} {reason_label} images across workspace", workspace_path),
+            5000,
+        )
         # Refresh workspace panel
         panel = getattr(self, "workspace_panel", None)
         if panel:
@@ -1619,7 +1669,8 @@ class ImageViewer(QMainWindow):
             self,
             f"Untag {reason_label} across workspace",
             f"Remove {what} delete tags from images in every dataset?\n\n"
-            "This does NOT restore deleted images, only removes tags from non-deleted ones.",
+            "This does NOT restore deleted images, only removes tags from non-deleted ones.\n"
+            f"{MSG_UNTAG_IS_RESET}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1629,42 +1680,17 @@ class ImageViewer(QMainWindow):
         self._safe_status_message(f"Untagging {reason_label} images across workspace...", 5000)
         held = self._hold_open_dataset([workspace_path])
         written: List[Path] = []
-        total_untagged = 0
         try:
-            for info in scan_workspace(workspace_path):
-                if info.is_collection:
-                    continue
-                session = DatasetSession()
-                if not session.load(info.path):
-                    continue
-                marks = session.state.cache_data.get("marks", {})
-                if reason is None:
-                    # Untag all
-                    count = len(marks)
-                    session.state.cache_data["marks"] = {}
-                else:
-                    # Untag specific reason - only affects that specific reason (new unified format)
-                    to_untag = [
-                        base for base, entry in marks.items()
-                        if isinstance(entry, dict) and reason_matches(entry.get("reason"), reason)
-                    ]
-                    for base in to_untag:
-                        marks.pop(base, None)
-                    count = len(to_untag)
-                if not count:
-                    continue
-                session.state.rebuild_reason_counts()
-                session.mark_cache_dirty()
-                total_untagged += count
-                # Save changes
-                payload = session.snapshot_cache_payload()
-                if payload:
-                    write_cache_payload(payload)
-                    written.append(info.path)
+            outcome = write_datasets(discover_workspace(workspace_path).dataset_dirs(),
+                                     lambda session: len(session.untag_by_reason(reason)))
+            written = outcome.written + outcome.not_saved  # both changed: reload
         finally:
             self._finish_workspace_write(held, written)
 
-        self._safe_status_message(f"Untagged {total_untagged} {reason_label} images across workspace", 5000)
+        self._safe_status_message(
+            outcome.with_skipped(f"Untagged {outcome.changed} {reason_label} images across workspace", workspace_path),
+            5000,
+        )
         panel = getattr(self, "workspace_panel", None)
         if panel:
             panel.refresh_workspace()
@@ -1689,25 +1715,17 @@ class ImageViewer(QMainWindow):
         self._safe_status_message(f"Restoring {reason_label} images across workspace...", 5000)
         held = self._hold_open_dataset([workspace_path])
         written: List[Path] = []
-        total_restored = 0
         try:
-            for info in scan_workspace(workspace_path):
-                if info.is_collection:
-                    continue
-                session = DatasetSession()
-                if not session.load(info.path):
-                    continue
-                restored = session.restore_from_trash_by_reason(reason)
-                if restored:
-                    total_restored += restored
-                    written.append(info.path)
-                    payload = session.snapshot_cache_payload()
-                    if payload:
-                        write_cache_payload(payload)
+            outcome = write_datasets(discover_workspace(workspace_path).dataset_dirs(),
+                                     lambda session: session.restore_from_trash_by_reason(reason))
+            written = outcome.written + outcome.not_saved  # both changed: reload
         finally:
             self._finish_workspace_write(held, written)
 
-        self._safe_status_message(restored_pairs_message(total_restored, reason_label), 5000)
+        self._safe_status_message(
+            outcome.with_skipped(restored_pairs_message(outcome.changed, reason_label), workspace_path),
+            5000,
+        )
         panel = getattr(self, "workspace_panel", None)
         if panel:
             panel.refresh_workspace()
@@ -1738,32 +1756,40 @@ class ImageViewer(QMainWindow):
             self.ui.tab_widget.setCurrentWidget(getattr(self.ui, "tab_workspace", None))
 
     def _handle_set_workspace_calibration(self) -> None:
-        """Set the current dataset's calibration as workspace default."""
+        """Set the current dataset's own calibration as workspace default."""
         if not self.session.dataset_path:
             self._safe_status_message("No dataset loaded. Load a dataset with calibration first.", 5000)
             return
-
-        config = get_config()
-
-        # Check if current dataset has calibration files
-        intrinsic_path = self.session.dataset_path / config.calibration_intrinsic_filename
-        extrinsic_path = self.session.dataset_path / config.calibration_extrinsic_filename
-
-        if not intrinsic_path.exists() and not extrinsic_path.exists():
+        dataset_path = Path(self.session.dataset_path)
+        resolution = self.session.loaded_calibration.resolution
+        if resolution.source is CalibrationSource.NONE:
             self._safe_status_message("Current dataset has no calibration files. Run calibration first.", 5000)
             return
+        if resolution.source is not CalibrationSource.OWN:
+            where = calibration_source_text(resolution.source.value, resolution.source_dataset, resolution.problem,
+                                            source_dir=resolution.source_dir)
+            QMessageBox.information(
+                self,
+                "Set Workspace Default Calibration",
+                f"'{dataset_path.name}' has no calibration of its own: it uses the calibration {where}.\n\n"
+                "Open the dataset that holds the calibration files and set the default from it.",
+            )
+            return
+        if resolution.broken:
+            QMessageBox.warning(
+                self,
+                "Set Workspace Default Calibration",
+                f"The calibration of '{dataset_path.name}' cannot be used:\n\n{resolution.problem}",
+            )
+            return
 
-        # Confirm with user
-        files_info = []
-        if intrinsic_path.exists():
-            files_info.append(f"• Intrinsic: {config.calibration_intrinsic_filename}")
-        if extrinsic_path.exists():
-            files_info.append(f"• Extrinsic: {config.calibration_extrinsic_filename}")
-
+        files_info = [f"• {kind}: {ref.path.name}"
+                      for kind, ref in (("Intrinsic", resolution.intrinsic), ("Extrinsic", resolution.extrinsic))
+                      if ref is not None]
         reply = QMessageBox.question(
             self,
             "Set Workspace Default Calibration",
-            f"Set calibration from '{self.session.dataset_path.name}' as workspace default?\n\n"
+            f"Set calibration from '{dataset_path.name}' as workspace default?\n\n"
             f"Files:\n{chr(10).join(files_info)}\n\n"
             "This calibration will be used for datasets that don't have their own calibration.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1773,27 +1799,29 @@ class ImageViewer(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        # Set workspace default
         ws_config = get_workspace_config_service()
         success = ws_config.set_default_calibration(
-            intrinsic_path=intrinsic_path if intrinsic_path.exists() else None,
-            extrinsic_path=extrinsic_path if extrinsic_path.exists() else None,
-            source_dataset=self.session.dataset_path.name,
+            intrinsic_path=resolution.intrinsic.path if resolution.intrinsic else None,
+            extrinsic_path=resolution.extrinsic.path if resolution.extrinsic else None,
+            source_dataset=dataset_path,
         )
 
         if success:
-            self._safe_status_message(
-                f"Workspace default calibration set from '{self.session.dataset_path.name}'", 5000
-            )
+            self._safe_status_message(f"Workspace default calibration set from '{dataset_path.name}'", 5000)
+            self._reload_calibration_after_default_change()
         else:
             self._safe_status_message("Failed to save workspace configuration", 5000)
 
     def _handle_clear_workspace_calibration(self) -> None:
-        """Clear the workspace default calibration."""
+        """Clear the workspace default calibration, also when it is broken."""
         ws_config = get_workspace_config_service()
+        default_calib, problem = ws_config.default_calibration_status()
 
-        if not ws_config.get_default_calibration():
-            self._safe_status_message("No workspace default calibration is set", 3000)
+        if default_calib is None:
+            if problem:  # the settings file itself is malformed: it is never overwritten
+                QMessageBox.warning(self, "Clear Workspace Calibration", problem)
+            else:
+                self._safe_status_message("No workspace default calibration is set", 3000)
             return
 
         reply = QMessageBox.question(
@@ -1811,30 +1839,56 @@ class ImageViewer(QMainWindow):
         success = ws_config.clear_default_calibration()
         if success:
             self._safe_status_message("Workspace default calibration cleared", 5000)
+            self._reload_calibration_after_default_change()
         else:
             self._safe_status_message("Failed to clear workspace configuration", 5000)
 
-    def _handle_show_workspace_calibration_info(self) -> None:
-        """Show information about the workspace default calibration."""
-        ws_config = get_workspace_config_service()
-        default_calib = ws_config.get_default_calibration()
+    def _reload_calibration_after_default_change(self) -> None:
+        """The workspace default changed: the open dataset or collection may now inherit another
+        calibration, or none. Its matrices, the status line, the overlays and the report follow
+        without a reopen. An imported calibration replaces every other source for the session
+        (DatasetSession.import_calibration), so it stays."""
+        loaded = self.session.loaded_calibration
+        if loaded is None or loaded.resolution.source is CalibrationSource.IMPORTED:
+            return
+        self.session.reload_calibration()
+        self._on_calibration_changed()
 
-        if not default_calib:
+    def _on_calibration_changed(self) -> None:
+        """The calibration in memory changed (a solve, an import, another workspace default):
+        refresh everything that shows or uses it. The one place for this sequence."""
+        self._update_calibration_status()
+        self._validate_rectified_after_load()
+        self.invalidate_overlay_cache()
+        self._refresh_calibration_report_if_open()
+        self._sync_parallax_with_calibration()
+        if self.session.has_images():
+            self.load_current()
+
+    def _handle_show_workspace_calibration_info(self) -> None:
+        """Show information about the workspace default calibration, and its problem when broken."""
+        ws_config = get_workspace_config_service()
+        default_calib, problem = ws_config.default_calibration_status()
+
+        if default_calib is None:
             QMessageBox.information(
                 self,
                 "Workspace Calibration",
-                "No workspace default calibration is set.\n\n"
+                problem or "No workspace default calibration is set.\n\n"
                 "Use 'Set from current dataset…' to set one.",
             )
             return
 
-        info_lines = [f"Source dataset: {default_calib.source_dataset or 'Unknown'}"]
+        source_name = calibration_source_name(default_calib.source_dataset, self.session.workspace_root)
+        info_lines = [f"Source dataset: {source_name or 'unknown'}"]
         if default_calib.intrinsic_path:
-            exists = "✓" if default_calib.intrinsic_path.exists() else "✗ (missing)"
+            exists = "✓" if default_calib.intrinsic_path.is_file() else "✗ (missing)"
             info_lines.append(f"\nIntrinsic: {exists}\n  {default_calib.intrinsic_path}")
         if default_calib.extrinsic_path:
-            exists = "✓" if default_calib.extrinsic_path.exists() else "✗ (missing)"
+            exists = "✓" if default_calib.extrinsic_path.is_file() else "✗ (missing)"
             info_lines.append(f"\nExtrinsic: {exists}\n  {default_calib.extrinsic_path}")
+        if problem:
+            info_lines.append(f"\n✗ {problem}")
 
         QMessageBox.information(
             self,
@@ -1874,20 +1928,34 @@ class ImageViewer(QMainWindow):
     # Workspace operations write the dataset caches and move files through their own
     # sessions. The open dataset or collection is saved before them, so they start from
     # its pending changes, and read again after them, so the viewer never saves back a
-    # state that predates the operation.
+    # state that predates the operation. Its locks stay held throughout (_HeldDataset.locks):
+    # the operation's sessions take them again within this process, and no other process
+    # can take the dataset while the viewer has it closed.
 
     def _hold_open_dataset(self, targets: Sequence[Path]) -> Optional[_HeldDataset]:
         """Save the open dataset or collection if a workspace operation on ``targets`` covers it.
 
         Returns what is needed to reopen it, or None when the operation does not touch it.
+        Its locks are released by _finish_workspace_write or _end_workspace_write.
         """
         path = self.session.dataset_path
         if path is None or not any(_paths_overlap(path, target) for target in targets):
             return None
-        if self.label_service:
-            self.label_service.save_all()
-        self._flush_cache(wait=True)
-        return _HeldDataset(Path(path), self.session.loaded_kind == "collection", self._current_base())
+        # Held before the save, whose wait processes events: what is saved is what is held.
+        held = _HeldDataset(Path(path), self.session.loaded_kind == "collection", self._current_base(),
+                            self.session.hold_locks())
+        try:
+            self._flush_cache(wait=True)
+        except BaseException:
+            _release_held(held)
+            raise
+        return held
+
+    def _replace_workspace_reopen(self, held: Optional[_HeldDataset]) -> None:
+        """Set the dataset to open when the workspace operations end, releasing the previous one."""
+        previous, self._workspace_reopen = self._workspace_reopen, held
+        if previous is not held:
+            _release_held(previous)
 
     def _reload_held_dataset(self, held: _HeldDataset) -> None:
         """Read a dataset or collection again after a workspace operation, at the same image."""
@@ -1895,10 +1963,13 @@ class ImageViewer(QMainWindow):
         if self.cache_timer.isActive():
             self.cache_timer.stop()
         self.session.cache_dirty = False
+        waiting = self._locked_open  # reopening is not a new load: keep waiting for the other dataset
         if held.is_collection:
             self._load_collection(held.path)
         else:
             self._load_dataset(held.path)
+        if waiting is not None and self._locked_open is None:
+            self._wait_for_locked_open(waiting)
         bases = self.session.get_all_bases()
         if held.base in bases and bases.index(held.base) != self.current_index:
             self.current_index = bases.index(held.base)
@@ -1906,8 +1977,11 @@ class ImageViewer(QMainWindow):
 
     def _finish_workspace_write(self, held: Optional[_HeldDataset], written: Sequence[Path]) -> None:
         """End of an operation run here: reload the held dataset if the operation wrote it."""
-        if held is not None and any(_paths_overlap(held.path, path) for path in written):
-            self._reload_held_dataset(held)
+        try:
+            if held is not None and any(_paths_overlap(held.path, path) for path in written):
+                self._reload_held_dataset(held)
+        finally:
+            _release_held(held)
 
     def _begin_workspace_write(self, targets: List[Path]) -> None:
         """Start of a background workspace operation (WorkspacePanel.writeStarted).
@@ -1921,7 +1995,7 @@ class ImageViewer(QMainWindow):
         held = self._hold_open_dataset(targets)
         if held is None:
             return
-        self._workspace_reopen = held
+        self._replace_workspace_reopen(held)
         self._reset_runtime_state()
         self._show_empty_state()
         self.lwir_view.set_placeholder(MSG_WORKSPACE_WRITE_RUNNING)
@@ -1934,18 +2008,30 @@ class ImageViewer(QMainWindow):
             return  # another operation still runs: reopen when it ends
         self._workspace_write_targets.clear()
         held, self._workspace_reopen = self._workspace_reopen, None
-        if held is not None:
+        if held is None:
+            return
+        try:
             self._reload_held_dataset(held)
+        finally:
+            _release_held(held)
 
     def _defer_load_during_workspace_write(self, path: Path, *, is_collection: bool) -> bool:
         """Defer opening a dataset that a background workspace operation is changing.
 
-        Returns True if deferred: the dataset then opens when the operation ends.
+        Returns True if deferred: the dataset then opens when the operation ends. If not, the
+        caller drops the dataset to reopen once the new one is open (_locked_session_load), so a
+        cancelled open keeps it.
         """
         if not any(_paths_overlap(path, target) for target in self._workspace_write_targets):
-            self._workspace_reopen = None  # the dataset opened now replaces the one to reopen
             return False
-        self._workspace_reopen = _HeldDataset(Path(path), is_collection, None)
+        previous = self._workspace_reopen
+        if previous is not None and _paths_overlap(previous.path, path):
+            # The held dataset (or one inside it, or around it) asked for again: its locks stay
+            # held until the reopen, so no other process takes it in between.
+            base = previous.base if same_folder(previous.path, path) else None
+            self._workspace_reopen = _HeldDataset(Path(path), is_collection, base, previous.locks)
+        else:
+            self._replace_workspace_reopen(_HeldDataset(Path(path), is_collection, None))
         QMessageBox.information(self, "Workspace operation", MSG_WORKSPACE_WRITE_DEFERRED)
         return True
 
@@ -1971,6 +2057,7 @@ class ImageViewer(QMainWindow):
 
     def _reset_runtime_state(self) -> None:
         self.current_index = 0
+        self.labelling_workflow.close()  # it writes the run registry: before the reset releases the lock
         self.session.reset_state()
         self.calibration_controller.cancel_all()
         self.signature_manager.cancel_all()
@@ -1982,15 +2069,13 @@ class ImageViewer(QMainWindow):
         self.signature_manager.reset_progress()
         self.quality_manager.reset()
         self._clear_pending_calibration_marks()
-        if self.label_service:
-            self.label_service.clear_cache()
-        self._manual_label_mode = False
-        self._update_labeling_views()
+        self.labelling_workflow.leave_manual_mode()
         self._sync_action_states()
         self.overlay_prefetcher.clear()
         self.invalidate_overlay_cache()
         self.progress_tracker.clear()
         self._update_dataset_label()
+        self._update_calibration_status()
 
     def _bump_signature_epoch(self) -> None:
         # Reset signature cache epoch so duplicate scan reschedules after mutations.
@@ -1998,6 +2083,7 @@ class ImageViewer(QMainWindow):
         self.signature_manager.reset_progress()
         self._reset_queue_progress_state()
         self.cancel_controller.clear()
+        self.labelling_workflow.register_batch_cancel()  # the labelling run keeps going
         self._update_cancel_button()
 
     def _update_dataset_label(self) -> None:
@@ -2008,16 +2094,10 @@ class ImageViewer(QMainWindow):
             label.setText("No dataset loaded")
             return
         path = Path(self.session.dataset_path)
-        kind = self.session.loaded_kind or self.session.cache_service.dataset_kind(path)
+        kind = self.session.loaded_kind or classify_path(path)
         if kind == "collection":
             label.setText(f"Collection: {path.name}")
-            return
-        if kind == "dataset":
-            label.setText(f"Dataset: {path.name}")
-            return
-        if self._is_collection_path(path):
-            label.setText(f"Collection: {path.name}")
-        elif self._is_dataset_path(path):
+        elif kind == "dataset":
             label.setText(f"Dataset: {path.name}")
         else:
             label.setText(str(path))
@@ -2075,43 +2155,56 @@ class ImageViewer(QMainWindow):
             self._safe_status_message("Pattern sweep: no images.", 3000)
             return
 
-        # Build items using session methods (works for both datasets and collections)
-        items: List[Tuple[str, Optional[Path], Optional[Path]]] = [
-            (base, self.session.get_image_path(base, "visible"), self.session.get_image_path(base, "lwir"))
-            for base in bases
-        ]
-
+        source = self.session.image_source
         started_on = str(self.session.dataset_path)
-        total = len(items)
+        total = len(bases)
         task_id = config.progress_task_patterns
-        runnable = PatternSweepRunnable(items, patterns_dir=patterns_dir, threshold=threshold)
+        sweep_stamp = stamp(sweep_origin("patterns"))  # one stamp for the marks of this run
+        runnable = PatternSweepRunnable(source, bases, patterns_dir=patterns_dir, threshold=threshold)
 
-        # Start progress bar
+        # Start progress bar; the cancel button stops the sweep before its next image
         self.progress_tracker.start(task_id, "Pattern sweep", total)
+        self.cancel_controller.register(task_id, runnable.cancel)
+        self._background_jobs.append(runnable)  # the close cancels it (cancel_controller may not hold it)
+        self._update_cancel_button()
+
+        def _owns_bar() -> bool:
+            # The shared task id belongs to another run only when a different handler holds
+            # it (a sweep started since). No handler means this run still owns its bar: a
+            # user cancel already finished it (finishing again is a no-op), and
+            # cancel_controller.clear() (e.g. after a delete or restore) drops the handler
+            # while the sweep keeps running.
+            owner = self.cancel_controller.handler_for(task_id)
+            return owner is None or owner == runnable.cancel
+
+        def _stop_progress() -> None:
+            if runnable in self._background_jobs:
+                self._background_jobs.remove(runnable)
+            if _owns_bar():
+                self.progress_tracker.finish(task_id)
+            if self.cancel_controller.handler_for(task_id) == runnable.cancel:
+                self.cancel_controller.unregister(task_id)
+            self._update_cancel_button()
 
         def _on_progress(idx: int, total: int, base: str) -> None:
-            self.progress_tracker.update(task_id, idx, total)
+            if _owns_bar():
+                self.progress_tracker.update(task_id, idx, total)
 
         def _on_failed(message: str) -> None:
-            self.progress_tracker.finish(task_id)
+            _stop_progress()
             self._safe_status_message(f"Pattern sweep failed: {message}", 6000)
 
-        def _on_finished(matched: Dict[str, str], scanned: int) -> None:
-            self.progress_tracker.finish(task_id)
+        def _on_finished(matched: Dict[str, str], complete: bool) -> None:
+            _stop_progress()
             if str(self.session.dataset_path) != started_on:
                 return
-            changed = False
-            match_count = 0
             pattern_counts: Dict[str, int] = {}
-            for base, pattern_name in matched.items():
+            for pattern_name in matched.values():
                 pattern_counts[pattern_name] = pattern_counts.get(pattern_name, 0) + 1
-                # User note: use pattern name as auto reason to track which pattern
-                reason_label = f"pattern:{pattern_name}"
-                if self.state.set_mark_reason(base, reason_label, REASON_PATTERN, auto=True):
-                    changed = True
-                    match_count += 1
-            self.state.rebuild_reason_counts()
-            if changed:
+            match_count = self.session.apply_pattern_matches(matched, sweep_stamp)
+            if complete:  # a cancelled sweep keeps its marks but is not recorded as done
+                self.session.mark_sweep_done('patterns')
+            if match_count:
                 self.invalidate_overlay_cache()
                 self._update_delete_button()
                 self._update_stats_panel()
@@ -2120,15 +2213,19 @@ class ImageViewer(QMainWindow):
 
             # Build summary with per-pattern counts
             pattern_summary = ", ".join(f"{name}: {cnt}" for name, cnt in sorted(pattern_counts.items()))
-            msg = f"Pattern sweep: {match_count} match(es) (scanned {scanned})"
+            if complete:
+                msg = f"Pattern sweep: {match_count} match(es) (scanned {total})"
+            else:
+                msg = f"Pattern sweep cancelled: {match_count} match(es) kept"
             if pattern_summary:
                 msg += f"; {pattern_summary}"
             self._safe_status_message(msg, 8000)
 
-            # Mark pattern sweep as completed and refresh the workspace summary now
-            # (parity with the duplicate sweep) instead of waiting for save/close.
-            self.session.mark_sweep_done('patterns')
-            self._persist_and_refresh_workspace()
+            if complete or match_count:
+                # Refresh the workspace summary now (parity with the duplicate sweep)
+                # instead of waiting for save/close; a cancelled sweep persists the marks
+                # it kept (its sweep flag stays unset).
+                self._persist_and_refresh_workspace()
 
         runnable.signals.progress.connect(_on_progress)
         runnable.signals.failed.connect(_on_failed)
@@ -2140,13 +2237,12 @@ class ImageViewer(QMainWindow):
         the workspace summary reflects a just-completed sweep immediately instead of on
         the next save/close. Call after setting a sweep flag on the session.
 
-        Collections are left to refresh on the next workspace rescan here; only the
-        duplicate-sweep path propagates the flag eagerly into each child handler.
+        For a collection, the flush distributes the session state to every child cache
+        (distribute_to_children), which also flushes the children's handlers.
         """
-        if self.session.cache_dirty:
-            payload = self.session.snapshot_cache_payload()
-            if payload:
-                write_cache_payload(payload)
+        # The one flush path: waits for an in-flight background flush, so an older snapshot
+        # cannot overwrite this one.
+        self._flush_cache(wait=True)
         if self.session.loaded_kind != "collection" and self.session.dataset_path:
             handler = get_handler_registry().get(self.session.dataset_path)
             if handler:
@@ -2164,27 +2260,32 @@ class ImageViewer(QMainWindow):
             )
         else:
             self._safe_status_message("Quality sweep finished: no candidates found.", 4000)
-        # QualityScanManager._finalize_marks already recorded completion on the session;
-        # refresh the workspace summary now, mirroring the pattern/duplicate sweeps.
+        # QualityScanManager._sweep_ended already recorded completion on the session when
+        # no image failed (else sweepFailed follows); refresh the workspace summary now,
+        # mirroring the pattern/duplicate sweeps.
         self._persist_and_refresh_workspace()
 
     # ============================================================================
     # DATASET LOADING & NAVIGATION
     # ============================================================================
 
-    def _load_dataset(self, dir_path: Path) -> None:
+    def _load_dataset(self, dir_path: Path, *, take_over_foreign: bool = False) -> None:
         log_debug(f"_load_dataset called: {dir_path}", "VIEWER")
+        self._cancel_locked_open(reopening=dir_path)
         if self._defer_load_during_workspace_write(dir_path, is_collection=False):
             return
 
         # CRITICAL: Flush pending cache before switching datasets
-        # This ensures outliers and other changes are saved before state.reset() clears them
-        if self.session.cache_dirty:
-            log_debug("Flushing cache before dataset switch", "VIEWER")
-            self._flush_cache(wait=True)
+        # This ensures outliers and other changes are saved before state.reset() clears them,
+        # and that a save in flight ends before the switch releases this dataset's lock.
+        self._flush_cache(wait=True)
 
+        loaded = self._locked_session_load(dir_path, is_collection=False, take_over_foreign=take_over_foreign)
+        if loaded is None:
+            return  # in use or not lockable: the open dataset stays
+        self._update_calibration_status()
         self.current_index = 0
-        if not self.session.load(dir_path):
+        if not loaded:
             log_warning(f"_load_dataset failed for: {dir_path}", "VIEWER")
             self._reset_runtime_state()
             self._show_empty_state()
@@ -2212,21 +2313,7 @@ class ImageViewer(QMainWindow):
         # value (workspace table vs loaded session disagreeing). .image_labels.yaml is
         # the single source of truth — consistent with what the workspace table derives.
 
-        # Initialize LabelService for this dataset
-        self.label_service = LabelService(dataset_path=dir_path)
-        # Config resolution: 1) workspace level, 2) user preference, 3) repo default
-        config_path = self._workspace_label_config_path()
-        if not config_path and self.label_yaml_path:
-            candidate = Path(self.label_yaml_path)
-            if candidate.exists():
-                config_path = candidate
-        if not config_path and self._default_label_yaml_path.exists():
-            config_path = self._default_label_yaml_path
-        if config_path:
-            self.label_service.load_config(config_path)
-            self._on_class_map_updated()
-        else:
-            self.label_yaml_path = None
+        self.labelling_workflow.open(dir_path, self.session.loader)
 
         self.signature_manager.reset_epoch()
         self._reset_calibration_jobs()
@@ -2254,7 +2341,10 @@ class ImageViewer(QMainWindow):
         self._update_delete_button()
         self._update_restore_menu()
         self._update_stats_panel()
-        self._mark_cache_dirty()
+        # The cache was flushed before the switch: a dirty session now means that loading
+        # changed the state (DatasetSession.load); otherwise nothing is rewritten.
+        if self.session.cache_dirty:
+            self._mark_cache_dirty()
 
         # Disable rectified view if no calibration available
         self._validate_rectified_after_load()
@@ -2282,6 +2372,30 @@ class ImageViewer(QMainWindow):
         self.ui.text_metadata_lwir.clear()
         self.ui.text_metadata_vis.clear()
 
+    def _update_calibration_status(self) -> None:
+        """Persistent status line: where the calibration comes from when it is not the dataset's own,
+        or why it cannot be used. Empty for an own calibration, no calibration or nothing loaded."""
+        loaded = self.session.loaded_calibration  # None while nothing is loaded
+        resolution = loaded.resolution if loaded is not None else None
+        text, tooltip = "", ""
+        if resolution is not None and (resolution.broken or resolution.inherited
+                                       or resolution.source is CalibrationSource.IMPORTED):
+            text = "Calibration: " + calibration_source_text(
+                resolution.source.value, resolution.source_dataset, resolution.problem,
+                source_dir=resolution.source_dir)
+        if resolution is not None and resolution.broken:
+            tooltip = text
+        elif resolution is not None and resolution.inherited:
+            tooltip = f"{text} ({resolution.source_dir})"
+        elif resolution is not None and resolution.source is CalibrationSource.IMPORTED:
+            tooltip = f"{text} (not saved): {resolution.source_dataset}"
+        label = self._status_calibration_label
+        label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, 600))
+        label.setToolTip(tooltip)
+        color = (style.TEXT_ERROR if resolution is not None and resolution.broken
+                 else "palette(mid)")
+        label.setStyleSheet(f"color: {color}; padding: 0 6px;")
+
     def _on_save_status_changed(self, status: str) -> None:
         """Show save status in status bar."""
         # Determine if we're showing dataset or collection
@@ -2296,19 +2410,23 @@ class ImageViewer(QMainWindow):
         duration = 2000 if status == "saved" else 0  # Permanent for pending/saving
         self._safe_status_message(msg, duration)
 
-    def _load_collection(self, dir_path: Path) -> None:
+    def _load_collection(self, dir_path: Path, *, take_over_foreign: bool = False) -> None:
         log_debug(f"_load_collection called: {dir_path}", "VIEWER")
+        self._cancel_locked_open(reopening=dir_path)
         if self._defer_load_during_workspace_write(dir_path, is_collection=True):
             return
 
         # CRITICAL: Flush pending cache before switching to collection
-        # This ensures outliers and other changes are saved before state.reset() clears them
-        if self.session.cache_dirty:
-            log_debug("Flushing cache before collection switch", "VIEWER")
-            self._flush_cache(wait=True)
+        # This ensures outliers and other changes are saved before state.reset() clears them,
+        # and that a save in flight ends before the switch releases this dataset's lock.
+        self._flush_cache(wait=True)
 
+        loaded = self._locked_session_load(dir_path, is_collection=True, take_over_foreign=take_over_foreign)
+        if loaded is None:
+            return  # in use or not lockable: the open dataset stays
+        self._update_calibration_status()
         self.current_index = 0
-        if not self.session.load_collection(dir_path):
+        if not loaded:
             log_debug(f"_load_collection failed for: {dir_path}", "VIEWER")
             self._reset_runtime_state()
             self._show_empty_state()
@@ -2322,25 +2440,7 @@ class ImageViewer(QMainWindow):
         self.filter_controller.filter_mode = FILTER_ALL
         self.filter_controller.reconcile_filter_state(show_warning=False)
 
-        # Initialize LabelService for collection with default config
-        # Collections store labels per-child-dataset; configure collection routing
-        self.label_service = LabelService(dataset_path=dir_path)
-        if self.session.collection:
-            self.label_service.set_collection_children(
-                dict(self.session.collection._child_dirs)
-            )
-        # Config resolution: 1) workspace level, 2) user preference, 3) repo default
-        config_path = self._workspace_label_config_path()
-        if not config_path and self.label_yaml_path:
-            candidate = Path(self.label_yaml_path)
-            if candidate.exists():
-                config_path = candidate
-        if not config_path and self._default_label_yaml_path.exists():
-            config_path = self._default_label_yaml_path
-        if config_path:
-            self.label_service.load_config(config_path)
-            log_debug(f"Loaded label config for collection: {config_path}", "VIEWER")
-            self._on_class_map_updated()
+        self.labelling_workflow.open(dir_path, self.session.collection)
 
         self.signature_manager.reset_epoch()
         self._reset_calibration_jobs()
@@ -2363,11 +2463,146 @@ class ImageViewer(QMainWindow):
         self._update_delete_button()
         self._update_restore_menu()
         self._update_stats_panel()
-        self._mark_cache_dirty()
+        # Loading imported the children's corner files (DatasetSession.load_collection): save them.
+        if self.session.cache_dirty:
+            self._mark_cache_dirty()
         self._sync_parallax_with_calibration()
         if self.filter_controller.filter_mode != FILTER_ALL:
             self.filter_controller.reconcile_filter_state(show_warning=False)
         self._show_placeholder_if_all_trashed()
+
+    # ------------------------------------------------------------------
+    # Datasets held by another process (dataset_lock)
+    # ------------------------------------------------------------------
+    def _locked_session_load(self, path: Path, *, is_collection: bool, take_over_foreign: bool) -> Optional[bool]:
+        """session.load / load_collection; None, with the open dataset kept, when it cannot be locked.
+
+        Labelling's runs of the open dataset end first, while it is still locked (the load
+        releases its lock). Once locked, the dataset opened now replaces the one a workspace
+        operation would reopen.
+        """
+        self.labelling_workflow.end_session_runs()
+        try:
+            if is_collection:
+                loaded = self.session.load_collection(path, take_over_foreign=take_over_foreign)
+            else:
+                loaded = self.session.load(path, take_over_foreign=take_over_foreign)
+            self._replace_workspace_reopen(None)
+            return loaded
+        except DatasetInUseError as err:
+            log_info(f"Not opening {path}: {err}", "VIEWER")
+            self._handle_dataset_in_use(path, is_collection, err)
+        except LockUnavailableError as exc:
+            log_warning(f"Not opening {path}: {exc}", "VIEWER")
+            child = dataset_display_name(exc.path, Path(path).resolve()) if is_collection else None
+            QMessageBox.warning(self, "Cannot open dataset",
+                                lock_unavailable_message(path.name, str(exc), child=child))
+        return None
+
+    def _handle_dataset_in_use(self, path: Path, is_collection: bool, err: DatasetInUseError) -> None:
+        """Ask what to do about a dataset (or collection children) another process holds.
+
+        Held by a live process here: wait until it is free, or cancel. Held by another host
+        (a copied lock file): take it over after a confirmation, or cancel.
+        """
+        holders = [f"{held.name}: {holder.describe() if holder else HOLDER_STARTING_UP}"
+                   for held, holder in err.holders.items()]
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Dataset in use")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if err.foreign:
+            box.setText(foreign_lock_message(path.name, holders))
+            box.button(QMessageBox.StandardButton.Yes).setText(BUTTON_TAKE_OVER)
+        else:
+            box.setText(dataset_in_use_message(path.name, holders))
+            box.button(QMessageBox.StandardButton.Yes).setText(BUTTON_OPEN_WHEN_FREE)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        if err.foreign:
+            confirm = QMessageBox.question(
+                self,
+                "Take over the lock",
+                take_over_confirmation(path.name),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirm == QMessageBox.StandardButton.Yes:
+                self._open_locked(path, is_collection, take_over_foreign=True)
+            return
+        self._wait_for_locked_open(_LockedOpen(Path(path), is_collection, list(err.holders)))
+
+    def _wait_for_locked_open(self, pending: _LockedOpen) -> None:
+        self._locked_open = pending
+        self._locked_open_timer.start()
+        self._safe_status_message(waiting_for_dataset_message(pending.path.name))
+
+    def _busy_with_open_dataset(self) -> bool:
+        """True while an action runs on the open dataset: switching datasets now would pull it
+        from under the action. "Open when it is free" waits for this to end.
+
+        - a dialog or menu (nested event loop): a flow that asks first (reset dataset, delete
+          marked, ...) would act on the newly opened dataset;
+        - a workspace operation: it reopens what it holds when it ends;
+        - a detection (it processes events) or "Run labelling on dataset…" (in the background);
+        - "Delete by reason" moving files, or a cache save in flight (its wait processes events);
+        - a sweep, "Auto calibration search" or calibration solve the user started on the
+          open dataset (a switch cancels it). The duplicate sweep counts only when the user
+          ran it (Dataset > Run duplicate sweep): the one that starts by itself when a
+          dataset opens does not hold the wait, it starts again when that dataset reopens.
+        """
+        return (QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None
+                or self._workspace_write_count > 0
+                or self.labelling_workflow.busy
+                or self.dataset_actions.delete_job_active
+                or not self._cache_flush_coordinator.is_idle()
+                or self._calib_search_task_id is not None
+                or self.signature_manager.forced_sweep_running
+                or any(self.progress_tracker.is_busy(task) for task in _DATASET_JOB_TASKS))
+
+    def _retry_locked_open(self) -> None:
+        """Poll of "Open when it is free": open the dataset once no other process here holds it.
+
+        A lock left by another host does not block the retry: the load asks about it then.
+        """
+        pending = self._locked_open
+        if pending is None or self._is_closing:
+            self._locked_open_timer.stop()
+            return
+        if self._busy_with_open_dataset():
+            return  # the timer keeps running: retry on a later tick
+        try:
+            busy = any(dataset_lock.probe(path)[0] is LockState.IN_USE for path in pending.held)
+        except LockUnavailableError:
+            busy = False  # the load reports it
+        if busy:
+            return
+        self._cancel_locked_open()
+        self._open_locked(pending.path, pending.is_collection, take_over_foreign=False)
+
+    def _cancel_locked_open(self, reopening: Optional[Path] = None) -> None:
+        """Stop waiting for a dataset in use (any other load replaces the wait).
+
+        Reading the open dataset again (``reopening`` it, e.g. after a reset) keeps the wait.
+        """
+        current = self.session.dataset_path
+        if reopening is not None and current is not None and same_folder(current, reopening):
+            return
+        self._locked_open_timer.stop()
+        pending, self._locked_open = self._locked_open, None
+        status = self.statusBar()
+        if pending is not None and status is not None \
+                and status.currentMessage() == waiting_for_dataset_message(pending.path.name):
+            status.clearMessage()
+
+    def _open_locked(self, path: Path, is_collection: bool, *, take_over_foreign: bool) -> None:
+        if is_collection:
+            self._load_collection(path, take_over_foreign=take_over_foreign)
+        else:
+            self._load_dataset(path, take_over_foreign=take_over_foreign)
+        self._show_dataset_tab_if_loaded()
 
     def _current_base(self) -> Optional[str]:
         return self.session.get_base(self.current_index)
@@ -2400,8 +2635,8 @@ class ImageViewer(QMainWindow):
         self.load_image_pair(base)
         self._update_stats_panel()
         self.signature_manager.schedule_index(self.current_index)
-        if self._auto_label_active:
-            self._run_auto_label_on_current()
+        if self.labelling_workflow.auto_label_active:
+            self.labelling_workflow.run_auto_label_on_current()
 
     # ============================================================================
     # IMAGE DISPLAY & OVERLAYS
@@ -2421,6 +2656,7 @@ class ImageViewer(QMainWindow):
         if self.filter_controller.filter_mode != FILTER_ALL and filter_total:
             label = FILTER_STATUS_TITLES.get(self.filter_controller.filter_mode, "Filter")
             title += f" · {label} {filter_index}/{filter_total}"
+        title += self._not_saving_title_suffix()
         self.setWindowTitle(title)
         self._status_path_label.setText(base)
 
@@ -2495,8 +2731,8 @@ class ImageViewer(QMainWindow):
         self.ui_helper.update_metadata_panel(base, type_dir, widget)
 
     def _has_calibration_data(self) -> bool:
-        matrices = self.state.cache_data.get("_matrices") or {}
-        return any(data for data in matrices.values() if data)
+        loaded = self.session.loaded_calibration
+        return loaded is not None and any(data for data in loaded.matrices.values() if data)
 
     def _validate_rectified_after_load(self) -> None:
         """Disable rectified view if no calibration is available for the loaded dataset."""
@@ -2557,1182 +2793,6 @@ class ImageViewer(QMainWindow):
         finally:
             self.progress_tracker.finish(config.progress_task_save)
 
-    def _handle_configure_label_model(self) -> None:
-        """Let the user pick a detection model from the factory registry."""
-        from backend.services.labels.detection.detector_factory import (
-            list_available_models,
-        )
-
-        specs = list_available_models()
-        display_names = [s.display_name for s in specs]
-
-        choice, ok = QInputDialog.getItem(
-            self, "Select Detection Model", "Model:", display_names, 0, False,
-        )
-        if not ok:
-            return
-
-        spec = specs[display_names.index(choice)]
-
-        # If the model needs a weights file, ask for it
-        file_path: str | None = None
-        if spec.needs_file:
-            path, _ = QFileDialog.getOpenFileName(
-                self, "Select model weights", self._workspace_root(),
-                "Model (*.pt *.pth)",
-            )
-            if not path:
-                return
-            file_path = path
-
-        # Must have label_service ready (and config for models that need it)
-        if not self.label_service:
-            QMessageBox.information(
-                self, "Detection Model",
-                "Load a dataset and configure a labels YAML first.",
-            )
-            return
-        if spec.needs_config and not self.label_service.config:
-            QMessageBox.information(
-                self, "Detection Model",
-                "This model requires a label schema.\n\n"
-                "Configure a labels YAML first.",
-            )
-            return
-
-        # Get image dimensions from the currently loaded dataset so the
-        # detector can process at full resolution instead of downscaling.
-        image_size: tuple[int, int] | None = None
-        base = self._current_base()
-        if base:
-            ch = self._label_channel()
-            image_size = self.session.get_original_image_size(base, ch)
-
-        try:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            self.label_service.load_detector(
-                spec.key, file_path=file_path, image_size=image_size,
-            )
-            self.label_model_path = file_path or spec.key
-            self._persist_preferences(label_model=self.label_model_path)
-            self._safe_status_message(f"Model loaded: {spec.display_name}", 3000)
-        except Exception as e:
-            QMessageBox.warning(
-                self, "Model Error", f"Failed to load model:\n{e}",
-            )
-        finally:
-            QApplication.restoreOverrideCursor()
-
-    def _handle_configure_label_yaml(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Select labels YAML", self._workspace_root(), "YAML (*.yaml *.yml)")
-        if not path:
-            return
-        self.label_yaml_path = path
-        self._persist_preferences(label_yaml=path)
-        # Copy config to workspace level (single authoritative location)
-        if self.workspace_dir:
-            import shutil
-            from backend.services.labels.label_storage import WORKSPACE_CONFIG_FILENAME
-            ws_config = Path(self.workspace_dir) / WORKSPACE_CONFIG_FILENAME
-            shutil.copy2(path, str(ws_config))
-        if not self.label_service and self.session.dataset_path:
-            self.label_service = LabelService(dataset_path=Path(self.session.dataset_path))
-        if self.label_service:
-            self.label_service.load_config(Path(path))
-            self._on_class_map_updated()
-        self._safe_status_message("Label classes loaded and saved to workspace.", 3000)
-
-    def _handle_reload_label_config(self) -> None:
-        """Reload label config from source, updating workspace copy."""
-        if not self.label_yaml_path:
-            QMessageBox.information(
-                self, "Reload Config",
-                "No source label config configured.\n\n"
-                "Use 'Configure labels YAML…' first to set a source config."
-            )
-            return
-
-        source_path = Path(self.label_yaml_path)
-        if not source_path.exists():
-            QMessageBox.warning(
-                self, "Reload Config",
-                f"Source config not found:\n{source_path}\n\n"
-                "Use 'Configure labels YAML…' to select a new source."
-            )
-            return
-
-        if not self.label_service:
-            QMessageBox.information(self, "Reload Config", "No dataset loaded.")
-            return
-
-        # Confirm overwrite of workspace config
-        ws_config = self._workspace_label_config_path()
-        if ws_config:
-            reply = QMessageBox.question(
-                self, "Reload Config",
-                f"This will reload the workspace label config from:\n{source_path}\n\n"
-                "Continue?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-
-        # Force reload and copy to workspace
-        self.label_service.load_config(source_path)
-        if self.workspace_dir:
-            import shutil
-            from backend.services.labels.label_storage import WORKSPACE_CONFIG_FILENAME
-            ws_dst = Path(self.workspace_dir) / WORKSPACE_CONFIG_FILENAME
-            shutil.copy2(str(source_path), str(ws_dst))
-        self._on_class_map_updated()
-        self._safe_status_message("Label config reloaded from source.", 3000)
-
-    def _ensure_label_service(self) -> bool:
-        """Ensure label service is ready for detection operations."""
-        if not self.label_service:
-            return False
-        if not self.label_service.is_ready:
-            return False
-        return True
-
-    def _label_channel(self) -> str:
-        return "lwir" if self.label_input_mode == "lwir" else "visible"
-
-    def _label_image_path(self, base: str) -> Optional[Path]:
-        return self.session.get_image_path(base, self._label_channel())
-
-    def _handle_toggle_detection_channel(self) -> None:
-        """Toggle detection input between visible and lwir."""
-        if self.label_input_mode == "lwir":
-            self.label_input_mode = "visible"
-        else:
-            self.label_input_mode = "lwir"
-        self._persist_preferences(label_input_mode=self.label_input_mode)
-        self._sync_detection_channel_action()
-        self._safe_status_message(
-            f"Detection channel set to: {self.label_input_mode}", 3000,
-        )
-
-    def _sync_detection_channel_action(self) -> None:
-        """Update menu action text to reflect current channel."""
-        if hasattr(self.ui, "action_label_detection_channel"):
-            ch = self.label_input_mode.upper()
-            self.ui.action_label_detection_channel.setText(
-                f"Detection channel: {ch}"
-            )
-
-    def _update_labeling_views(self) -> None:
-        self.vis_view.set_labeling_mode(self._manual_label_mode)
-        self.lwir_view.set_labeling_mode(self._manual_label_mode)
-        self.vis_view.set_auto_label_mode(self._auto_label_active)
-        self.lwir_view.set_auto_label_mode(self._auto_label_active)
-
-    def _handle_manual_label_mode_toggle(self, enabled: bool) -> None:
-        if enabled and not require_images(self, "Manual labels"):
-            self._manual_label_mode = False
-            self._update_labeling_views()
-            self._sync_action_states()
-            return
-        if enabled and self._auto_label_active:
-            self._toggle_auto_label_mode(False)
-        self._manual_label_mode = enabled
-        self._update_labeling_views()
-        self._sync_action_states()
-        if enabled:
-            if not self.view_state.show_labels:
-                self.view_state.show_labels = True
-                self._persist_preferences(show_labels=True)
-            self._safe_status_message(
-                "Manual label mode: click two corners (rubber band), right-click to delete a box, Esc cancels.",
-                5000,
-            )
-        else:
-            self._safe_status_message("Manual label mode off.", 2000)
-
-    def _handle_auto_label_mode_toggle(self, enabled: bool) -> None:
-        """Handle auto-labelling mode toggle from menu / context menu."""
-        if enabled and not require_images(self, "Auto labelling"):
-            self._auto_label_active = False
-            self._sync_action_states()
-            return
-        if enabled:
-            # Ensure detector is configured; if not, open model picker directly
-            if not self._ensure_label_service() or not self.label_service:
-                QMessageBox.information(
-                    self, "Auto Labelling",
-                    "Configure a labels YAML first.",
-                )
-                self._auto_label_active = False
-                self._sync_action_states()
-                return
-            if not self.label_service.has_detector:
-                self._auto_label_active = False
-                self._sync_action_states()
-                self._handle_configure_label_model()
-                # Re-check after model selection
-                if not self.label_service or not self.label_service.has_detector:
-                    return
-                self._auto_label_active = True
-                self._sync_action_states()
-            # Deactivate manual mode if it was active (mutual exclusion)
-            if self._manual_label_mode:
-                self._toggle_manual_label_mode(False)
-        self._auto_label_active = enabled
-        self._update_labeling_views()
-        self._sync_action_states()
-        if enabled:
-            self._auto_detected_bases.clear()
-            if not self.view_state.show_labels:
-                self.view_state.show_labels = True
-                self._persist_preferences(show_labels=True)
-            self._safe_status_message(
-                "Auto label mode: detection runs on every navigation. Right-click labels to edit/delete.",
-                5000,
-            )
-            # Run detection on the current image immediately
-            self._run_auto_label_on_current()
-        else:
-            self._safe_status_message("Auto label mode off.", 2000)
-
-    def _handle_propagate_attrs_toggle(self, enabled: bool) -> None:
-        """Handle 'Suggest attributes from neighbors' toggle."""
-        self._attr_propagation_enabled = enabled
-        if enabled:
-            self._safe_status_message(
-                "Inter-frame attribute propagation enabled: attributes will be filled from adjacent frames.",
-                4000,
-            )
-        else:
-            self._safe_status_message("Attribute propagation disabled.", 2000)
-
-    def _trigger_attr_propagation(self, base: str, channel: str) -> None:
-        """Propagate attributes between *base* and its immediate neighbors.
-
-        Runs in both directions:
-          - neighbors → base  (fills missing attrs in the current frame)
-          - base → neighbors  (fills missing attrs in adjacent frames)
-
-        No-op when propagation is disabled or label service is unavailable.
-        """
-        if not self._attr_propagation_enabled or not self.label_service:
-            return
-
-        all_bases = self.session.get_all_bases()
-        if base not in all_bases:
-            return
-        idx = all_bases.index(base)
-
-        neighbors = []
-        if idx > 0:
-            neighbors.append(all_bases[idx - 1])
-        if idx + 1 < len(all_bases):
-            neighbors.append(all_bases[idx + 1])
-
-        if not neighbors:
-            return
-
-        def _img_path(b: str, c: str):
-            return self.session.get_image_path(b, c)
-
-        total = 0
-        invalidate_neighbors = []
-        for neighbor in neighbors:
-            # neighbor → current (fill current frame)
-            n = propagate_attributes(neighbor, base, channel, self.label_service, _img_path)
-            # current → neighbor (fill adjacent frame)
-            m = propagate_attributes(base, neighbor, channel, self.label_service, _img_path)
-            total += n + m
-            if m > 0:
-                invalidate_neighbors.append(neighbor)
-
-        if total > 0:
-            self.invalidate_overlay_cache(base)
-            for nb in invalidate_neighbors:
-                self.invalidate_overlay_cache(nb)
-            self.load_current()
-            self._safe_status_message(
-                f"Suggested attributes for {total} annotation(s) from adjacent frames.",
-                3000,
-            )
-
-    def _toggle_auto_label_mode(self, enabled: bool) -> None:
-        """Toggle auto-labelling mode programmatically."""
-        if hasattr(self.ui, "action_label_auto_mode"):
-            self.ui.action_label_auto_mode.setChecked(enabled)
-
-    def _run_auto_label_on_current(self) -> None:
-        """Run detection on the current image (silent, no popups).
-
-        Called automatically in auto-label mode after every navigation.
-        Each (base, channel) is processed at most once per auto-label
-        session so that user deletions are not overwritten on re-visit.
-        """
-        if not self._auto_label_active:
-            return
-        if not self._ensure_label_service() or not self.label_service:
-            return
-        if not self.label_service.has_detector:
-            return
-        base = self._current_base()
-        if not base:
-            return
-        channel = self._label_channel()
-        # Skip images already processed in this auto-label session
-        key = (base, channel)
-        if key in self._auto_detected_bases:
-            return
-        img_path = self._label_image_path(base)
-        if not img_path or not img_path.exists():
-            return
-        import cv2
-        image = cv2.imread(str(img_path))
-        if image is None:
-            return
-        task_id = config.progress_task_label_detect
-        self.progress_tracker.set_busy(task_id, "Auto-detecting\u2026")
-        QApplication.processEvents()
-        try:
-            annotations = self.label_service.auto_detect(base, channel, image)
-        finally:
-            self.progress_tracker.finish(task_id)
-        self._auto_detected_bases.add(key)
-        if annotations:
-            self._safe_status_message(
-                f"Auto-detected {len(annotations)} objects.", 2000,
-            )
-            self.invalidate_overlay_cache(base)
-            self.load_image_pair(base)
-        self._trigger_attr_propagation(base, channel)
-
-    def _handle_manual_selection_canceled(self, channel: str) -> None:  # noqa: ARG002
-        if self._manual_label_mode:
-            self._safe_status_message("Label selection cancelled.", 2000)
-
-    def _transform_display_to_original_coords(
-        self,
-        channel: str,
-        base: str,
-        left: float,
-        top: float,
-        right: float,
-        bottom: float,
-    ) -> Tuple[float, float, float, float]:
-        """Transform bbox from display coordinates back to original image coordinates.
-
-        When stereo alignment or undistort is active, the displayed image is transformed.
-        Annotations are always stored relative to the ORIGINAL image, so we need
-        to apply the inverse transform when saving manually-drawn boxes.
-
-        IMPORTANT: This must be the inverse of _transform_original_to_display_coords
-        and must reverse the transformation done by overlay_workflow._transform_label_boxes.
-
-        Args:
-            channel: 'lwir' or 'visible'
-            base: Image base name
-            left, top, right, bottom: Normalized coordinates in display space [0,1]
-
-        Returns:
-            (left, top, right, bottom) in original image normalized coords [0,1]
-        """
-        import numpy as np
-
-        # Check if any transform is active
-        if self._align_mode == "disabled" and not self.view_rectified:
-            return (left, top, right, bottom)
-
-        # Get alignment transform from state
-        alignment_transform = self.state.cache_data.get("_alignment_transform")
-
-        if alignment_transform is None and not self.view_rectified:
-            return (left, top, right, bottom)
-
-        # Get sizes
-        original_size = self.session.get_original_image_size(base, channel)
-        if not original_size:
-            log_debug("No original size available for inverse transform", "MANUAL_LABEL")
-            return (left, top, right, bottom)
-
-        orig_w, orig_h = original_size
-
-        # Get display size from alignment transform
-        if alignment_transform and alignment_transform.output_size:
-            disp_w, disp_h = alignment_transform.output_size
-        else:
-            disp_w, disp_h = orig_w, orig_h
-
-        # Get camera matrices if available (for undistort)
-        cd = self.state.cache_data
-        matrices = cd.get("_matrices") or {}
-        chan_matrices = matrices.get(channel) or {}
-        camera_matrix = chan_matrices.get("camera_matrix")
-        distortion = chan_matrices.get("distortion")
-
-        # Convert normalized display coords to display pixels
-        corners_disp = np.array([
-            [left * disp_w, top * disp_h],
-            [right * disp_w, top * disp_h],
-            [right * disp_w, bottom * disp_h],
-            [left * disp_w, bottom * disp_h],
-        ], dtype=np.float32)
-
-        # Apply inverse transform (reverse order of forward: alignment^-1 then redistort)
-        if alignment_transform:
-            # Step 1: Inverse alignment matrix
-            if channel == "visible":
-                corners_undist = alignment_transform.transform_vis_points_inverse(corners_disp)
-            else:
-                corners_undist = alignment_transform.transform_lwir_points_inverse(corners_disp)
-
-            # Step 2: If undistort was applied, we need to "redistort" the points
-            # This is an approximation - exact inverse undistort requires iteration
-            if self.view_rectified and camera_matrix is not None and distortion is not None:
-                try:
-                    import cv2
-                    cam = np.array(camera_matrix, dtype=np.float32)
-                    dist = np.array(distortion, dtype=np.float32).reshape(-1)
-                    # We have undistorted coords, need to apply distortion back
-                    # Using iterative projectPoints approach
-                    corners_orig = self._redistort_points(corners_undist, cam, dist, (orig_w, orig_h))
-                except Exception as e:
-                    log_debug(f"Redistortion failed, using linear approx: {e}", "MANUAL_LABEL")
-                    corners_orig = corners_undist
-            else:
-                corners_orig = corners_undist
-        elif self.view_rectified and camera_matrix is not None and distortion is not None:
-            # Only undistort active (no alignment) - need to redistort
-            try:
-                import cv2
-                cam = np.array(camera_matrix, dtype=np.float32)
-                dist = np.array(distortion, dtype=np.float32).reshape(-1)
-                corners_orig = self._redistort_points(corners_disp, cam, dist, (orig_w, orig_h))
-            except Exception:
-                corners_orig = corners_disp
-        else:
-            corners_orig = corners_disp
-
-        # Convert back to normalized original coords
-        corners_orig = corners_orig.astype(np.float32)
-        corners_orig[:, 0] /= orig_w
-        corners_orig[:, 1] /= orig_h
-
-        # Clamp to [0, 1]
-        corners_orig = np.clip(corners_orig, 0.0, 1.0)
-
-        # Extract bbox bounds
-        new_left = float(corners_orig[:, 0].min())
-        new_right = float(corners_orig[:, 0].max())
-        new_top = float(corners_orig[:, 1].min())
-        new_bottom = float(corners_orig[:, 1].max())
-
-        log_debug(
-            f"Inverse transform [{channel}]: display ({left:.3f},{top:.3f},{right:.3f},{bottom:.3f}) "
-            f"-> original ({new_left:.3f},{new_top:.3f},{new_right:.3f},{new_bottom:.3f})",
-            "MANUAL_LABEL"
-        )
-
-        return (new_left, new_top, new_right, new_bottom)
-
-    def _redistort_points(
-        self,
-        points: "np.ndarray",
-        camera_matrix: "np.ndarray",
-        distortion: "np.ndarray",
-        image_size: Tuple[int, int],
-    ) -> "np.ndarray":
-        """Apply distortion to undistorted points (inverse of undistortPoints).
-
-        This is an approximation that works well for points near the image center.
-        For exact results, an iterative approach would be needed.
-
-        Args:
-            points: Nx2 array of undistorted pixel coordinates
-            camera_matrix: 3x3 camera intrinsic matrix
-            distortion: Distortion coefficients
-            image_size: (width, height) of original image
-
-        Returns:
-            Nx2 array of distorted (original) pixel coordinates
-        """
-        import numpy as np
-        import cv2
-
-        # Get the new camera matrix that was used for undistortion
-        new_cam, _ = cv2.getOptimalNewCameraMatrix(
-            camera_matrix, distortion, image_size, 1, image_size
-        )
-
-        # Normalize points using the new camera matrix
-        fx, fy = new_cam[0, 0], new_cam[1, 1]
-        cx, cy = new_cam[0, 2], new_cam[1, 2]
-
-        # Convert to normalized coordinates
-        x_norm = (points[:, 0] - cx) / fx
-        y_norm = (points[:, 1] - cy) / fy
-
-        # Apply distortion model
-        k1, k2, p1, p2 = distortion[0], distortion[1], distortion[2], distortion[3]
-        k3 = distortion[4] if len(distortion) > 4 else 0
-
-        r2 = x_norm**2 + y_norm**2
-        r4 = r2**2
-        r6 = r4 * r2
-
-        # Radial distortion
-        radial = 1 + k1*r2 + k2*r4 + k3*r6
-
-        # Tangential distortion
-        x_dist = x_norm * radial + 2*p1*x_norm*y_norm + p2*(r2 + 2*x_norm**2)
-        y_dist = y_norm * radial + p1*(r2 + 2*y_norm**2) + 2*p2*x_norm*y_norm
-
-        # Convert back to pixel coordinates using original camera matrix
-        fx_orig, fy_orig = camera_matrix[0, 0], camera_matrix[1, 1]
-        cx_orig, cy_orig = camera_matrix[0, 2], camera_matrix[1, 2]
-
-        x_pixel = x_dist * fx_orig + cx_orig
-        y_pixel = y_dist * fy_orig + cy_orig
-
-        return np.column_stack([x_pixel, y_pixel])
-
-    def _transform_original_to_display_coords(
-        self,
-        channel: str,
-        base: str,
-        left: float,
-        top: float,
-        right: float,
-        bottom: float,
-    ) -> Tuple[float, float, float, float]:
-        """Transform bbox from original image coordinates to display coordinates.
-
-        When stereo alignment or undistort is active, the displayed image is transformed.
-        This converts annotation coords (stored in original space) to display space.
-
-        IMPORTANT: This method must be the exact inverse of _transform_display_to_original_coords
-        and must match the transformation used by overlay_workflow._transform_label_boxes.
-
-        Args:
-            channel: 'lwir' or 'visible'
-            base: Image base name
-            left, top, right, bottom: Normalized coordinates in original space [0,1]
-
-        Returns:
-            (left, top, right, bottom) in display normalized coords [0,1]
-        """
-        import numpy as np
-
-        # Check if any transform is active
-        if self._align_mode == "disabled" and not self.view_rectified:
-            return (left, top, right, bottom)
-
-        # Get alignment transform from state
-        alignment_transform = self.state.cache_data.get("_alignment_transform")
-
-        if alignment_transform is None and not self.view_rectified:
-            return (left, top, right, bottom)
-
-        # Get sizes
-        original_size = self.session.get_original_image_size(base, channel)
-        if not original_size:
-            return (left, top, right, bottom)
-
-        orig_w, orig_h = original_size
-
-        # Get display size from alignment transform
-        if alignment_transform and alignment_transform.output_size:
-            disp_w, disp_h = alignment_transform.output_size
-        else:
-            disp_w, disp_h = orig_w, orig_h
-
-        # Get camera matrices if available (for undistort)
-        cd = self.state.cache_data
-        matrices = cd.get("_matrices") or {}
-        chan_matrices = matrices.get(channel) or {}
-        camera_matrix = chan_matrices.get("camera_matrix")
-        distortion = chan_matrices.get("distortion")
-
-        # Build normalized corners array (same format as _transform_label_boxes)
-        corners_norm = np.array([
-            [left, top],
-            [right, top],
-            [right, bottom],
-            [left, bottom],
-        ], dtype=np.float32)
-
-        # Use the same complete transformation as overlay_workflow._transform_label_boxes
-        if alignment_transform:
-            if channel == "visible":
-                corners_disp = alignment_transform.transform_vis_corners_complete(
-                    corners_norm,
-                    original_size,
-                    self.view_rectified,
-                    camera_matrix,
-                    distortion,
-                )
-            else:
-                corners_disp = alignment_transform.transform_lwir_corners_complete(
-                    corners_norm,
-                    original_size,
-                    self.view_rectified,
-                    camera_matrix,
-                    distortion,
-                )
-            # corners_disp is now in output pixel coords
-        elif self.view_rectified and camera_matrix is not None and distortion is not None:
-            # Only undistort, no alignment
-            try:
-                import cv2
-                cam = np.array(camera_matrix, dtype=np.float32)
-                dist = np.array(distortion, dtype=np.float32).reshape(-1)
-                new_cam, _ = cv2.getOptimalNewCameraMatrix(
-                    cam, dist, (orig_w, orig_h), 1, (orig_w, orig_h)
-                )
-                # Denormalize to pixel coords first
-                corners_px = corners_norm.copy()
-                corners_px[:, 0] *= orig_w
-                corners_px[:, 1] *= orig_h
-                pts_reshaped = corners_px.reshape(-1, 1, 2)
-                undistorted = cv2.undistortPoints(pts_reshaped, cam, dist, P=new_cam)
-                corners_disp = undistorted.reshape(-1, 2)
-            except Exception:
-                corners_disp = corners_norm.copy()
-                corners_disp[:, 0] *= orig_w
-                corners_disp[:, 1] *= orig_h
-        else:
-            corners_disp = corners_norm.copy()
-            corners_disp[:, 0] *= orig_w
-            corners_disp[:, 1] *= orig_h
-
-        # Convert to normalized display coords
-        corners_disp = corners_disp.astype(np.float32)
-        corners_disp[:, 0] /= disp_w
-        corners_disp[:, 1] /= disp_h
-
-        # Clamp to [0, 1]
-        corners_disp = np.clip(corners_disp, 0.0, 1.0)
-
-        # Extract bbox bounds
-        new_left = float(corners_disp[:, 0].min())
-        new_right = float(corners_disp[:, 0].max())
-        new_top = float(corners_disp[:, 1].min())
-        new_bottom = float(corners_disp[:, 1].max())
-
-        return (new_left, new_top, new_right, new_bottom)
-
-    def _handle_manual_box_defined(self, channel: str, left: float, top: float, right: float, bottom: float) -> None:
-        """Handle manual label box definition.
-
-        The coordinates come in DISPLAY space (potentially aligned/undistorted).
-        The dialog works in DISPLAY space for intuitive editing.
-        Transformation to ORIGINAL image coordinates happens only when saving.
-        """
-        log_debug(f"box_defined signal: channel={channel}, display_coords=({left:.3f},{top:.3f},{right:.3f},{bottom:.3f})", "MANUAL_LABEL")
-        if not self._manual_label_mode:
-            log_debug("Ignored: manual_label_mode=False", "MANUAL_LABEL")
-            return
-        base = self._current_base()
-        if not base or not self.session.dataset_path:
-            log_debug(f"Ignored: base={base}, dataset_path={self.session.dataset_path}", "MANUAL_LABEL")
-            return
-
-        # Keep display coordinates for dialog (user edits what they see)
-        display_left, display_top, display_right, display_bottom = left, top, right, bottom
-
-        # Clamp coordinates to [0, 1]
-        coords = [max(0.0, min(1.0, c)) for c in (display_left, display_top, display_right, display_bottom)]
-        display_left, display_top, display_right, display_bottom = coords
-        width = display_right - display_left
-        height = display_bottom - display_top
-        if width <= 0 or height <= 0:
-            self._safe_status_message("Ignored zero-area box.", 2000)
-            return
-
-        x_center = display_left + width / 2
-        y_center = display_top + height / 2
-
-        if not self.label_service:
-            log_debug("No label_service available", "MANUAL_LABEL")
-            return
-
-        log_debug(f"label_service.config present: {self.label_service.config is not None}", "MANUAL_LABEL")
-
-        # Use full edit dialog for new annotations
-        from frontend.widgets.label_edit_dialog import LabelEditDialog
-
-        # Dialog works in DISPLAY coordinates (what user sees)
-        bbox = (x_center, y_center, width, height)
-
-        # Get the view for live preview
-        view = self.lwir_view if channel == "lwir" else self.vis_view
-
-        # Use VIEW size (display), not original image size
-        view_size = view.get_pixmap_size()
-        if not view_size:
-            view_size = self.session.get_original_image_size(base, channel)
-
-        # Callback for live bbox preview (in display coords)
-        def on_bbox_changed(x1: float, y1: float, x2: float, y2: float) -> None:
-            view.set_edit_highlight((x1, y1, x2, y2))
-
-        # Set initial highlight
-        on_bbox_changed(display_left, display_top, display_right, display_bottom)
-
-        try:
-            result = LabelEditDialog.new_annotation(
-                self, self.label_service.config, bbox,
-                image_size=view_size,
-                on_bbox_changed=on_bbox_changed,
-            )
-        finally:
-            # Clear highlight when dialog closes
-            view.clear_edit_highlight()
-
-        if not result:
-            self._safe_status_message("Label entry cancelled.", 2000)
-            return
-
-        cls_value = result.get("class_id")
-        display_bbox = result.get("bbox", bbox)  # In DISPLAY coordinates
-        attributes = result.get("attributes", {})
-
-        resolved_cls = self.label_service.class_id_for_value(cls_value) if cls_value else None
-        log_debug(f"Resolved class: '{cls_value}' -> '{resolved_cls}'", "MANUAL_LABEL")
-
-        if resolved_cls is None:
-            QMessageBox.warning(self, "Label class", "Select a class from the list or type a valid name/id.")
-            return
-
-        # Transform display bbox to original coordinates for storage
-        dx, dy, dw, dh = display_bbox
-        display_left = dx - dw / 2
-        display_top = dy - dh / 2
-        display_right = dx + dw / 2
-        display_bottom = dy + dh / 2
-
-        orig_left, orig_top, orig_right, orig_bottom = self._transform_display_to_original_coords(
-            channel, base, display_left, display_top, display_right, display_bottom
-        )
-
-        # Convert back to center format
-        orig_width = orig_right - orig_left
-        orig_height = orig_bottom - orig_top
-        orig_x = orig_left + orig_width / 2
-        orig_y = orig_top + orig_height / 2
-
-        log_debug(f"Final original coords: center=({orig_x:.3f},{orig_y:.3f}) size=({orig_width:.3f},{orig_height:.3f})", "MANUAL_LABEL")
-
-        self.label_service.add_manual_box(
-            base, channel, resolved_cls, orig_x, orig_y, orig_width, orig_height, attributes
-        )
-        log_info(
-            f"Added manual label: {channel}/{base} class={resolved_cls} "
-            f"box=({orig_x:.3f},{orig_y:.3f},{orig_width:.3f},{orig_height:.3f}) attrs={attributes}",
-            "MANUAL_LABEL"
-        )
-
-        self.invalidate_overlay_cache(base)
-        self.load_current()
-        self._safe_status_message(f"Added label to {channel}:{base}.", 3000)
-        self._trigger_attr_propagation(base, channel)
-
-    def _handle_manual_delete_request(self, channel: str, x_norm: float, y_norm: float, global_pos) -> None:
-        if not self._manual_label_mode and not self._auto_label_active:
-            return
-        base = self._current_base()
-        if not base or not self.session.dataset_path:
-            return
-
-        # Build context menu
-        menu = QMenu(self)
-
-        # Collect ALL overlapping annotations at click point
-        overlapping: list = []
-        if self.label_service:
-            overlapping = self.label_service.find_all_annotations_at(
-                base, channel, x_norm, y_norm
-            )
-
-        # --- Helper to format display name ---
-        _HIDDEN = {"model", "model_version", "raw_label", "confidence", "source",
-                    "occlusion", "truncation"}
-
-        def _display_name(ann, short: bool = False) -> str:
-            cls_name = ann.class_id
-            if self.label_service and self.label_service.config:
-                cls_def = self.label_service.config.classes.get(ann.class_id)
-                if cls_def:
-                    cls_name = cls_def.name
-            label = f"{ann.class_id}: {cls_name}" if ann.class_id != cls_name else cls_name
-            if not short:
-                # Append class-specific attributes for disambiguation
-                visible_attrs = [
-                    str(v) for k, v in ann.attributes.items()
-                    if k not in _HIDDEN and v not in (None, "", "unknown")
-                ]
-                if visible_attrs:
-                    label += f"  ({', '.join(visible_attrs)})"
-                # Confidence for auto detections
-                if ann.source.value == "auto" and ann.confidence < 1.0:
-                    label += f"  {ann.confidence:.0%}"
-            return label
-
-        # Build edit / delete / accept actions for each overlapping annotation
-        edit_actions: list = []    # (QAction, idx, annotation)
-        delete_actions: list = []  # (QAction, idx, annotation)
-        accept_actions: list = []  # (QAction, idx, annotation)
-
-        # Determine which annotations are unreviewed (source=AUTO)
-        auto_anns = [ann for _, ann in overlapping if ann.source.value == "auto"]
-
-        if len(overlapping) == 1:
-            # Single annotation — flat menu (same UX as before)
-            idx, ann = overlapping[0]
-            cls_display = _display_name(ann)
-            if ann.source.value == "auto":
-                aa = menu.addAction(f"✓ Accept label  {cls_display}")
-                accept_actions.append((aa, idx, ann))
-            ea = menu.addAction(f"Edit label  {cls_display}")
-            da = menu.addAction(f"Delete label  {cls_display}")
-            edit_actions.append((ea, idx, ann))
-            delete_actions.append((da, idx, ann))
-            # Accept-all shortcut when there are auto annotations
-            if auto_anns:
-                menu.addSeparator()
-                accept_all_action = menu.addAction(f"✓ Accept all labels on this image")
-            else:
-                accept_all_action = None
-            menu.addSeparator()
-        elif len(overlapping) > 1:
-            # Multiple overlapping annotations — sub-menus
-            # Accept sub-menu (only shown if there are auto annotations)
-            if auto_anns:
-                accept_menu = menu.addMenu(f"✓ Accept label  ({len(auto_anns)} pending)")
-                for idx, ann in overlapping:
-                    if ann.source.value == "auto":
-                        cls_display = _display_name(ann)
-                        aa = accept_menu.addAction(cls_display)
-                        accept_actions.append((aa, idx, ann))
-            edit_menu = menu.addMenu(f"Edit label  ({len(overlapping)} overlapping)")
-            delete_menu = menu.addMenu(f"Delete label  ({len(overlapping)} overlapping)")
-            for idx, ann in overlapping:
-                cls_display = _display_name(ann)
-                ea = edit_menu.addAction(cls_display)
-                da = delete_menu.addAction(cls_display)
-                edit_actions.append((ea, idx, ann))
-                delete_actions.append((da, idx, ann))
-            if auto_anns:
-                menu.addSeparator()
-                accept_all_action = menu.addAction(f"✓ Accept all labels on this image")
-            else:
-                accept_all_action = None
-            menu.addSeparator()
-        else:
-            accept_all_action = None
-
-        # Always show "Accept all" when there are unreviewed AUTO labels
-        # on this image, even if no annotation was under the cursor
-        if accept_all_action is None and self.label_service and self.label_service.has_unreviewed(base, channel):
-            accept_all_action = menu.addAction("✓ Accept all labels on this image")
-            menu.addSeparator()
-
-        # Mode switching and exit actions
-        switch_action = None
-        if self._manual_label_mode:
-            switch_action = menu.addAction("Switch to auto labelling mode")
-            if switch_action is not None:
-                switch_action.setShortcut("Ctrl+Shift+L")
-                switch_action.setShortcutVisibleInContextMenu(True)
-            exit_mode_action = menu.addAction("Exit manual labelling mode")
-            exit_mode_action.setShortcut("Ctrl+L")
-            exit_mode_action.setShortcutVisibleInContextMenu(True)
-        elif self._auto_label_active:
-            switch_action = menu.addAction("Switch to manual labelling mode")
-            if switch_action is not None:
-                switch_action.setShortcut("Ctrl+L")
-                switch_action.setShortcutVisibleInContextMenu(True)
-            exit_mode_action = menu.addAction("Exit auto labelling mode")
-            exit_mode_action.setShortcut("Ctrl+Shift+L")
-            exit_mode_action.setShortcutVisibleInContextMenu(True)
-        else:
-            exit_mode_action = None
-        menu.addSeparator()
-        menu.addAction("Cancel")
-
-        chosen = menu.exec(global_pos)
-
-        # --- Dispatch accept actions (individual) ---
-        for aa, _idx, ann in accept_actions:
-            if chosen is aa and self.label_service:
-                success = self.label_service.accept_annotation(base, channel, ann.annotation_id)
-                if success:
-                    self.invalidate_overlay_cache(base)
-                    self.load_current()
-                    self._safe_status_message(f"Accepted label {_display_name(ann)}.", 2000)
-                return
-
-        # --- Dispatch accept-all ---
-        if accept_all_action is not None and chosen is accept_all_action and self.label_service:
-            count = self.label_service.mark_all_reviewed(base, channel)
-            if count:
-                self.invalidate_overlay_cache(base)
-                self.load_current()
-                self._safe_status_message(f"Accepted {count} label(s).", 2000)
-            return
-
-        # --- Dispatch edit actions ---
-        for ea, idx, ann in edit_actions:
-            if chosen is ea:
-                self._edit_annotation(base, channel, ann)
-                return
-
-        # --- Dispatch delete actions ---
-        for da, idx, ann in delete_actions:
-            if chosen is da and self.label_service:
-                removed = self.label_service.remove_annotation(base, channel, idx)
-                if removed:
-                    self.invalidate_overlay_cache(base)
-                    self.load_current()
-                    self._safe_status_message(f"Deleted label {_display_name(ann)}.", 2000)
-                return
-
-        # --- Mode switching ---
-        if chosen is switch_action:
-            if self._manual_label_mode:
-                self._toggle_manual_label_mode(False)
-                self._toggle_auto_label_mode(True)
-            elif self._auto_label_active:
-                self._toggle_auto_label_mode(False)
-                self._toggle_manual_label_mode(True)
-        elif chosen is exit_mode_action:
-            if self._manual_label_mode:
-                self._toggle_manual_label_mode(False)
-            elif self._auto_label_active:
-                self._toggle_auto_label_mode(False)
-
-    def _edit_annotation(self, base: str, channel: str, annotation) -> None:
-        """Open dialog to edit an existing annotation.
-
-        Annotation bbox is stored in ORIGINAL coords, but we display/edit in DISPLAY coords.
-        """
-        from frontend.widgets.label_edit_dialog import LabelEditDialog
-
-        if not self.label_service:
-            return
-
-        config = self.label_service.config
-
-        # Get the view for the channel being edited
-        view = self.lwir_view if channel == "lwir" else self.vis_view
-
-        # Use VIEW size (display), not original image size
-        view_size = view.get_pixmap_size()
-        if not view_size:
-            view_size = self.session.get_original_image_size(base, channel)
-
-        # Transform annotation bbox from ORIGINAL to DISPLAY coords
-        orig_bbox = annotation.bbox  # (x_center, y_center, width, height) in original coords
-        ox, oy, ow, oh = orig_bbox
-        orig_left = ox - ow / 2
-        orig_top = oy - oh / 2
-        orig_right = ox + ow / 2
-        orig_bottom = oy + oh / 2
-
-        disp_left, disp_top, disp_right, disp_bottom = self._transform_original_to_display_coords(
-            channel, base, orig_left, orig_top, orig_right, orig_bottom
-        )
-
-        # Convert to center format for dialog
-        disp_w = disp_right - disp_left
-        disp_h = disp_bottom - disp_top
-        disp_x = disp_left + disp_w / 2
-        disp_y = disp_top + disp_h / 2
-        display_bbox = (disp_x, disp_y, disp_w, disp_h)
-
-        # Callback for live bbox preview (in display coords)
-        def on_bbox_changed(x1: float, y1: float, x2: float, y2: float) -> None:
-            view.set_edit_highlight((x1, y1, x2, y2))
-
-        # Set initial highlight
-        on_bbox_changed(disp_left, disp_top, disp_right, disp_bottom)
-
-        # Create a modified annotation with display bbox for the dialog
-        import dataclasses
-        display_annotation = dataclasses.replace(annotation, bbox=display_bbox)
-
-        try:
-            result = LabelEditDialog.edit_annotation(
-                self, config, display_annotation,
-                image_size=view_size,
-                on_bbox_changed=on_bbox_changed,
-            )
-        finally:
-            # Clear highlight when dialog closes
-            view.clear_edit_highlight()
-
-        if result:
-            # Handle delete request from the edit dialog
-            if result.get("deleted"):
-                if self.label_service:
-                    # Find list index for this annotation_id
-                    anns = self.label_service.get_annotations(base, channel)
-                    idx = next(
-                        (i for i, a in enumerate(anns)
-                         if a.annotation_id == annotation.annotation_id),
-                        None,
-                    )
-                    if idx is not None:
-                        removed = self.label_service.remove_annotation(
-                            base, channel, idx,
-                        )
-                        if removed:
-                            self.invalidate_overlay_cache(base)
-                            self.load_current()
-                            self._safe_status_message("Deleted annotation.", 2000)
-                return
-
-            cls_value = result.get("class_id")
-            new_display_bbox = result.get("bbox")  # In DISPLAY coordinates
-            new_attrs = result.get("attributes", {})
-
-            # Validate class_id against config (same as new_annotation flow)
-            new_class_id = self.label_service.class_id_for_value(cls_value) if cls_value else None
-            if new_class_id is None:
-                QMessageBox.warning(self, "Label class", "Select a class from the list or type a valid name/id.")
-                return
-
-            # Transform display bbox back to original coordinates for storage
-            if new_display_bbox:
-                dx, dy, dw, dh = new_display_bbox
-                disp_left = dx - dw / 2
-                disp_top = dy - dh / 2
-                disp_right = dx + dw / 2
-                disp_bottom = dy + dh / 2
-
-                orig_left, orig_top, orig_right, orig_bottom = self._transform_display_to_original_coords(
-                    channel, base, disp_left, disp_top, disp_right, disp_bottom
-                )
-
-                # Convert back to center format
-                new_orig_w = orig_right - orig_left
-                new_orig_h = orig_bottom - orig_top
-                new_orig_x = orig_left + new_orig_w / 2
-                new_orig_y = orig_top + new_orig_h / 2
-                new_bbox = (new_orig_x, new_orig_y, new_orig_w, new_orig_h)
-            else:
-                new_bbox = None
-
-            # Update the annotation
-            if self.label_service.update_annotation(
-                base, channel, annotation.annotation_id, new_class_id, new_attrs, new_bbox
-            ):
-                # Auto-accept: editing an AUTO annotation implies review
-                if annotation.source.value == "auto":
-                    self.label_service.accept_annotation(
-                        base, channel, annotation.annotation_id,
-                    )
-                self.invalidate_overlay_cache(base)
-                self.load_current()
-                self._safe_status_message(f"Updated label to class {new_class_id}.", 2000)
-                self._trigger_attr_propagation(base, channel)
-
-    def _toggle_manual_label_mode(self, enabled: bool) -> None:
-        """Toggle manual labelling mode programmatically."""
-        if hasattr(self.ui, "action_label_manual_mode"):
-            self.ui.action_label_manual_mode.setChecked(enabled)
-
-    def _handle_label_current(self) -> None:
-        if not require_images(self, "Labelling"):
-            return
-        base = self._current_base()
-        if not base:
-            return
-        if not self._ensure_label_service() or not self.label_service:
-            QMessageBox.information(self, "Labelling", "Configure a model and labels YAML first.")
-            return
-        if not self.label_service.has_detector:
-            self._handle_configure_label_model()
-            if not self.label_service or not self.label_service.has_detector:
-                return
-        img_path = self._label_image_path(base)
-        if not img_path or not img_path.exists():
-            QMessageBox.information(self, "Labelling", "No image available for the selected channel.")
-            return
-        channel = self._label_channel()
-        import cv2
-        image = cv2.imread(str(img_path))
-        if image is None:
-            QMessageBox.warning(self, "Labelling", "Failed to load image.")
-            return
-        # Show progress while detection runs (blocks the UI thread but
-        # the progress bar gives visual feedback before the heavy work).
-        task_id = config.progress_task_label_detect
-        self.progress_tracker.set_busy(task_id, "Running detection model\u2026")
-        QApplication.processEvents()  # flush so the bar appears
-        try:
-            annotations = self.label_service.auto_detect(base, channel, image)
-        finally:
-            self.progress_tracker.finish(task_id)
-        self._safe_status_message(f"Detected {len(annotations)} objects for {channel}:{base}.", 3000)
-        self.invalidate_overlay_cache(base)
-        self.load_current()
-
-    def _handle_label_dataset(self) -> None:
-        if not require_images(self, "Labelling"):
-            return
-        if not self._ensure_label_service() or not self.label_service:
-            QMessageBox.information(self, "Labelling", "Configure a model and labels YAML first.")
-            return
-        if not self.label_service.has_detector:
-            self._handle_configure_label_model()
-            if not self.label_service or not self.label_service.has_detector:
-                return
-        # For a collection the bases are namespaced ("dataset/base"): the session resolves
-        # each image through the loader of its child dataset, and the label service stores
-        # the labels under labels/ of that child dataset.
-        channel = self._label_channel()
-        bases = self.session.get_all_bases()
-        total = len(bases)
-        task_id = config.progress_task_label_dataset
-        self.progress_tracker.start(task_id, "Labelling dataset…", total)
-        QApplication.processEvents()
-
-        import cv2
-
-        def _load_image(base: str, ch: str):
-            img_path = self.session.get_image_path(base, ch)
-            if not img_path or not img_path.exists():
-                return None
-            return cv2.imread(str(img_path))
-
-        def _on_progress(current: int, _total_count: int, _base: str) -> None:
-            self.progress_tracker.update(task_id, current)
-            if current % 5 == 0:
-                QApplication.processEvents()
-
-        try:
-            results = self.label_service.auto_detect_batch(
-                bases, channel, _load_image, progress_callback=_on_progress,
-            )
-        finally:
-            self.progress_tracker.finish(task_id)
-        done = sum(1 for v in results.values() if v > 0)
-        self.label_service.save_all()
-        self._safe_status_message(f"Labelling finished for channel {channel} ({done}/{total}).", 4000)
-        self.invalidate_overlay_cache()
-        self.load_current()
-
-    def _handle_clear_labels_current(self) -> None:
-        base = self._current_base()
-        if not base:
-            return
-        if not self.session.dataset_path:
-            return
-        if self.label_service:
-            self.label_service.clear_labels(base)
-        self.invalidate_overlay_cache(base)
-        self.load_current()
-        self._safe_status_message("Labels cleared for current image.", 3000)
-
     def _mark_cache_dirty(self) -> None:
 
         self.session.mark_cache_dirty()
@@ -3753,13 +2813,127 @@ class ImageViewer(QMainWindow):
             self.cache_timer.stop()
         if wait:
             self._wait_for_cache_flush()
-            payload = self.session.snapshot_cache_payload()
-            if payload:
-                write_cache_payload(payload)
+        if self.session.loaded_kind == "collection":
+            # A collection writes its children here (Collection.distribute_to_children).
+            for outcome in self.session.distribute_to_children():
+                self._notify_if_conflict(outcome)
             return
         payload = self.session.snapshot_cache_payload()
-        if payload:
+        if not payload:
+            return
+        if wait:
+            self._notify_if_conflict(write_cache_payload(payload))
+        else:
             self._dispatch_cache_flush(payload)
+
+    def _notify_if_conflict(self, outcome: SaveOutcome) -> None:
+        """A save made on the UI thread that found its file changed on disk: ask about it
+        (_handle_disk_conflict), as CacheFlushRunnable does for a background save."""
+        if outcome.status == SAVE_CONFLICT:
+            self._cache_flush_notifier.conflict.emit(str(outcome.cache_path), str(outcome.conflict_path or ""))
+
+    def _open_cache_files(self) -> List[Path]:
+        """The dataset cache files of what is open: the dataset's, or each collection child's."""
+        name = config.dataset_cache_filename
+        if self.session.loaded_kind == "collection" and self.session.collection is not None:
+            return [child / name for child in self.session.collection.child_dirs.values()]
+        if self.session.dataset_path:
+            return [Path(self.session.dataset_path) / name]
+        return []
+
+    def _conflicted_cache_files(self) -> Dict[Path, Optional[Path]]:
+        """Cache files of what is open whose saves are refused after a conflict -> their
+        conflict copy (None: it could not be written). Never waits for a save in progress.
+
+        The state belongs to what holds the entries here (cache_service.SaveBase): only
+        reading the files again (a reload) clears it.
+        """
+        if self.session.loaded_kind == "collection" and self.session.collection is not None:
+            return self.session.collection.not_saving()
+        if self.session.dataset_path:
+            return self.session.cache_service.not_saving()
+        return {}
+
+    def _not_saving_title_suffix(self) -> str:
+        return f" · {TITLE_NOT_SAVING}" if self._conflicted_cache_files() else ""
+
+    def _handle_disk_conflict(self, cache_path: str, conflict_path: str) -> None:
+        """A save found a dataset cache file changed by another program (save_dataset_cache_file).
+
+        conflict_path is "" when the conflict copy could not be written. The title says nothing
+        is saved. The dialog waits for the event loop: a flush made while switching datasets
+        must not ask to reload in the middle of the switch, and the conflicts of one flush (the
+        children of a collection) are shown in one dialog. While closing, no dialog is shown:
+        closeEvent warns once about every dataset not saved (_warn_not_saved_on_close).
+        """
+        self._refresh_window_title()
+        if self._is_closing:
+            return
+        first = not self._pending_conflicts
+        self._pending_conflicts[Path(cache_path)] = Path(conflict_path) if conflict_path else None
+        if first:
+            QTimer.singleShot(0, self._ask_reload_after_conflicts)
+
+    def _ask_reload_after_conflicts(self) -> None:
+        """Offer to read again the dataset (or collection) whose cache files had a conflict."""
+        conflicts, self._pending_conflicts = self._pending_conflicts, {}
+        if not conflicts or self._is_closing:
+            return
+
+        def _concerns_open() -> bool:
+            open_dirs = [path.parent for path in self._open_cache_files()]
+            return any(same_folder(cache.parent, folder) for cache in conflicts for folder in open_dirs)
+
+        is_open = _concerns_open()
+        all_kept = all(copy is not None for copy in conflicts.values())
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(TITLE_DATASET_CHANGED_ON_DISK)
+        box.setText(disk_conflict_message(
+            [(cache.parent.name, copy.name if copy is not None else None) for cache, copy in conflicts.items()],
+            is_open=is_open))
+        if not is_open:
+            box.exec()
+            return
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        # Reloading discards what could not be kept in a conflict copy: not the default then.
+        box.setDefaultButton(QMessageBox.StandardButton.Yes if all_kept else QMessageBox.StandardButton.No)
+        box.button(QMessageBox.StandardButton.Yes).setText(BUTTON_RELOAD_NOW)
+        box.button(QMessageBox.StandardButton.No).setText(BUTTON_RELOAD_LATER)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        if not _concerns_open():
+            return  # another dataset was opened while asking
+        # The reload drops unsaved state: save it first (a refused save rewrites the conflict
+        # copy, so the copy holds everything done here), after the saves in flight.
+        self._flush_cache(wait=True)
+        held = _HeldDataset(Path(self.session.dataset_path), self.session.loaded_kind == "collection",
+                            self._current_base())
+        self._reload_held_dataset(held)
+        self._refresh_window_title()
+
+    def _warn_not_saved_on_close(self) -> None:
+        """Closing while datasets are refused after a conflict: say where the changes made here
+        are (the last save refreshed each conflict copy), once, without offering to reload."""
+        conflicts = self._conflicted_cache_files()
+        if not conflicts:
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(TITLE_DATASET_CHANGED_ON_DISK)
+        box.setText(not_saved_on_close_message(
+            [(cache.parent.name, copy.name if copy is not None else None) for cache, copy in conflicts.items()]))
+        box.exec()
+
+    def _refresh_window_title(self) -> None:
+        if hasattr(self.ui, "tab_widget") and self.ui.tab_widget.currentWidget() == getattr(self.ui, "tab_workspace", None):
+            self._update_workspace_title()
+            return
+        base = self._current_base()
+        if base is not None:
+            self.update_status(base)
+        else:
+            self._update_dataset_window_title()
 
     def _dispatch_cache_flush(self, payload: CachePersistPayload) -> None:
         # Use coordinator for thread-safe handling of concurrent flush requests
@@ -3781,8 +2955,10 @@ class ImageViewer(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             log_warning(f"Workspace cache flush on save failed: {exc}", "VIEWER")
 
-        # Show notification that workspace was saved
-        self._safe_status_message("Workspace saved", 2000)
+        # Show notification that workspace was saved (not while the open dataset is not saving:
+        # the flush ended in a conflict or was refused, and the title says so)
+        if not self._conflicted_cache_files():
+            self._safe_status_message("Workspace saved", 2000)
         # Check if there's pending work and start it
         pending = self._cache_flush_coordinator.mark_completed()
         if pending is not None:
@@ -3816,27 +2992,10 @@ class ImageViewer(QMainWindow):
         Note: Returns 7-tuple: (display, x, y, w, h, color, is_auto).
         The OverlayOrchestrator adds the is_projected flag.
         """
-        if not self.label_service:
-            return []
-        overlay_boxes = self.label_service.get_overlay_boxes(base, channel)
+        overlay_boxes = self.label_service.overlay_boxes(base, channel)
         # Convert (r,g,b) tuple to QColor, keep is_auto
         return [(display, x, y, w, h, QColor(r, g, b), is_auto)
                 for display, x, y, w, h, (r, g, b), is_auto in overlay_boxes]
-
-    def _label_signature(
-        self,
-        base: str,
-        channel: str,
-        boxes: List[Tuple[str, float, float, float, float, QColor, bool]],  # noqa: ARG002
-    ) -> Optional[Tuple[Any, ...]]:
-        if not self.label_service:
-            return None
-        return self.label_service.label_signature(base, channel)
-
-    def _label_path(self, base: str, channel: str) -> Optional[Path]:
-        if not self.session.dataset_path or not self.label_service:
-            return None
-        return self.label_service.label_file_path(base, channel)
 
     # ============================================================================
     # CACHE & STATE MANAGEMENT
@@ -3896,107 +3055,62 @@ class ImageViewer(QMainWindow):
         lwir_sig: Optional[bytes],
         vis_sig: Optional[bytes],
     ) -> None:
-        if not self.session.loader:  # Keep original - silent check in callback
+        if not self.session.has_images():  # dataset closed while the scan ran
             return
         total = self.session.total_pairs()
         if index >= total or index < 0:
             return
-        cache_changed, reason_changed = self.session.apply_signatures(index, lwir_sig, vis_sig)
-        if cache_changed:
-            self._mark_cache_dirty()
-        if not reason_changed:
+        changed, duplicates = self.session.apply_signatures(
+            index, lwir_sig, vis_sig, self.signature_manager.mark_stamp())
+        if not changed:
             return
-        self.invalidate_overlay_cache(base)
+        # Signatures alone are runtime state: only a new duplicate mark (apply_signatures
+        # then marks the session dirty) needs a save, so browsing rewrites nothing.
+        if self.session.cache_dirty:
+            self._mark_cache_dirty()
+        if not duplicates:
+            return
+        for duplicate in duplicates:
+            self.invalidate_overlay_cache(duplicate)
         self._update_delete_button()
         current_base = self._current_base()
-        if current_base == base:
-            self.load_image_pair(base)
+        if current_base in duplicates:
+            self.load_image_pair(current_base)
             self._update_stats_panel()
 
     def _handle_signature_failed(self, base: str, message: str) -> None:
         self._safe_status_message(f"Duplicate analysis failed for {base}: {message}", 4000)
 
     def _handle_signature_sweep_completed(self) -> None:
-        """Mark duplicate sweep as completed and update workspace."""
+        """Record the completed duplicate sweep and refresh the workspace summary.
+
+        Only a sweep in which every image got its signatures arrives here (a cancelled or
+        partly failed one reports sweepFailed). With a collection open, the flush
+        distributes the flag to every child cache.
+        """
         log_info("Duplicate sweep completed successfully", "VIEWER")
-        self.session.state.cache_data["sweep_flags"]["duplicates"] = True
-        self._mark_cache_dirty()
+        self.session.mark_sweep_done('duplicates')
+        self._persist_and_refresh_workspace()
 
-        # Force immediate save of session with sweep flag
-        if self.session.cache_dirty:
-            payload = self.session.snapshot_cache_payload()
-            if payload:
-                write_cache_payload(payload)
-                log_info("Sweep flag saved to dataset cache", "VIEWER")
-
-        # If this is a collection, propagate sweep flag to all children
-        if self.session.loaded_kind == "collection":
-            log_info("Propagating sweep completion to collection children", "VIEWER")
-
-            # Save current dataset path before flushing children
-            current_dataset = self.session.cache_service._cache.get("last_dataset")
-
-            collection = self.session.collection
-            if isinstance(collection, Collection):
-                registry = get_handler_registry()
-                for child_key, child_dir in collection._child_dirs.items():
-                    try:
-                        child_handler = registry.get_or_create(child_dir)
-                        if child_handler:
-                            # Load child session to mark sweep flag
-                            child_session = child_handler.load_session()
-                            if child_session:
-                                child_session.state.cache_data["sweep_flags"]["duplicates"] = True
-                                child_session.cache_dirty = True
-                                # Save child session with sweep flag
-                                payload = child_session.snapshot_cache_payload()
-                                if payload:
-                                    write_cache_payload(payload)
-                                log_info(f"Marked sweep done for child: {child_key}", "VIEWER")
-
-                                # CRITICAL: Update handler's session if it's already loaded
-                                # Otherwise the handler's old session will overwrite our changes on next flush
-                                if child_handler.session is not None and child_handler.session is not child_session:
-                                    child_handler.session.state.cache_data["sweep_flags"]["duplicates"] = True
-                                    child_handler.session.cache_dirty = False  # Already saved above
-
-                            # Also update summary for workspace table
-                            if child_handler.summary:
-                                child_handler.summary.set_sweep_duplicates_done(True)
-                                child_handler.mark_dirty()
-                                child_handler.force_flush()
-                    except Exception as e:
-                        log_error(f"Failed to update child {child_key}: {e}", "VIEWER")
-
-            # Restore last_dataset to the collection (not last child)
-            if current_dataset:
-                self.session.cache_service._cache["last_dataset"] = current_dataset
-                self.session.cache_service.save()  # Persist last_dataset to disk
-                log_info(f"Restored last_dataset to collection: {current_dataset}", "VIEWER")
-
-        # Regular dataset: parity with the collection-children path above. The sweep flag
-        # was just written to the session cache (write_cache_payload, synchronous), which
-        # marked this dataset's handler dirty via notify_cache_changed. Flush it now so the
-        # workspace summary reflects the completed sweep immediately instead of waiting for
-        # the next save/close. force_flush re-derives the summary from the session (or the
-        # just-written disk cache), both of which already carry the flag.
-        else:
-            handler = get_handler_registry().get(self.session.dataset_path)
-            if handler:
-                handler.force_flush()
+    def _handle_sweep_failed(self, summary: str) -> None:
+        """A cancelled or partly failed duplicate or quality sweep is not recorded as done."""
+        log_warning(summary, "VIEWER")
+        self._safe_status_message(summary, 6000)
 
     def _handle_calibration_detection_error(self, base: str, message: str) -> None:
         """Count detection errors during an auto-search so the summary can report them."""
-        if getattr(self, "_calib_search_task_id", None):
-            self._calib_search_errors += 1
+        if getattr(self, "_calib_search_task_id", None) and base in self._calib_search_pending:
+            self._calib_search_errors.add(base)
 
     def _handle_calibration_detection_completed(self, base: str, has_detection: bool) -> None:
         """Handle calibration detection completed signal for auto-search progress tracking."""
         # Check if we have an active auto-search in progress
         if not hasattr(self, "_calib_search_task_id") or not self._calib_search_task_id:
             return
-
-        self._calib_search_completed += 1
+        if base not in self._calib_search_pending:
+            return  # not a base of this search, or already counted
+        self._calib_search_pending.discard(base)
+        completed = self._calib_search_total - len(self._calib_search_pending)
         if has_detection:
             self._calib_search_found += 1
 
@@ -4007,11 +3121,11 @@ class ImageViewer(QMainWindow):
         # Update GUI progress tracker (value only, label was set in start())
         self.progress_tracker.update(
             self._calib_search_task_id,
-            self._calib_search_completed,
+            completed,
         )
 
         # Check if search is complete
-        if self._calib_search_completed >= self._calib_search_total:
+        if not self._calib_search_pending:
             # Close tqdm bar
             if hasattr(self, "_calib_search_tqdm") and self._calib_search_tqdm is not None:
                 self._calib_search_tqdm.close()
@@ -4024,7 +3138,7 @@ class ImageViewer(QMainWindow):
             # Show summary
             msg = f"Auto-search complete: found {self._calib_search_found} calibration candidates in {self._calib_search_total} images"
             if self._calib_search_errors:
-                msg += f" ({self._calib_search_errors} with detection errors, see log)"
+                msg += f" ({len(self._calib_search_errors)} with detection errors, see log)"
                 log_warning(msg, "AUTO_CALIB")
             else:
                 log_info(msg, "AUTO_CALIB")
@@ -4062,20 +3176,15 @@ class ImageViewer(QMainWindow):
         removed = self.session.clear_child_calibration_files()
         if removed:
             self._safe_status_message(f"Cleared {removed} stale child calibration file(s).", 4000)
+        # Matrices and errors come from the files the solver wrote, as after a reopen (an
+        # inheriting dataset now has its own intrinsics and no extrinsic).
+        self.session.reload_calibration()
         auto_rejected: Dict[str, Set[str]] = {"lwir": set(), "visible": set(), "stereo": set()}
         for channel, data in channels.items():
             if not isinstance(data, dict):
                 continue
-            self.state.cache_data["_matrices"][channel] = data
-            per_view = data.get("per_view_errors") if isinstance(data, dict) else None
-            if isinstance(per_view, dict):
-                self.state.cache_data["reproj_errors"][channel] = {
-                    base: float(err)
-                    for base, err in per_view.items()
-                    if isinstance(base, str) and isinstance(err, (int, float))
-                }
             rejected = data.get("rejected_views")
-            if channel in ("lwir", "visible") and isinstance(rejected, list):
+            if channel in CHANNEL_DIR_NAMES and isinstance(rejected, list):
                 auto_rejected[channel].update(b for b in rejected if isinstance(b, str))
         # Surface solver-side auto-rejected views as intrinsic outliers so the outlier
         # dialog shows them excluded (and the user can re-include them with "Add all").
@@ -4084,11 +3193,11 @@ class ImageViewer(QMainWindow):
             self._apply_outlier_selection(
                 {"lwir": set(), "visible": set(), "stereo": set()},
                 auto_rejected,
+                origin=ORIGIN_SWEEP_INTRINSIC,
                 show_status=False,
             )
         self._mark_cache_dirty()
-        if self.view_rectified and self.session.has_images():
-            self.load_current()
+        self._on_calibration_changed()
         file_path = payload.get("file_path") if isinstance(payload, dict) else None
         if file_path:
             message = f"Calibration saved to {Path(file_path).name}"
@@ -4099,8 +3208,6 @@ class ImageViewer(QMainWindow):
         self._safe_status_message(message, 6000)
         self._update_stats_panel()
         self._refresh_outlier_dialog_rows()
-        self._refresh_calibration_report_if_open()
-        self._sync_parallax_with_calibration()
         self._warn_if_unreliable(
             "Intrinsic calibration",
             [(ch.upper(), data) for ch, data in channels.items() if isinstance(data, dict)],
@@ -4181,30 +3288,22 @@ class ImageViewer(QMainWindow):
         dialog.show()
 
     def _build_calibration_info(self) -> Dict[str, Any]:
-        """Build calibration info dict for the outliers dialog."""
-
+        """Calibration info for the outliers dialog: the files the session applied and when they were solved."""
         info: Dict[str, Any] = {}
         if not self.session.dataset_path:
             return info
-
-        intrinsic_path = self.session.dataset_path / config.calibration_intrinsic_filename
-        if intrinsic_path.exists():
-            info["intrinsic_path"] = intrinsic_path.name
-            try:
-                mtime = os.path.getmtime(intrinsic_path)
-                info["intrinsic_date"] = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-            except OSError:
-                pass
-
-        extrinsic_path = self.session.dataset_path / config.calibration_extrinsic_filename
-        if extrinsic_path.exists():
-            info["extrinsic_path"] = extrinsic_path.name
-            try:
-                mtime = os.path.getmtime(extrinsic_path)
-                info["extrinsic_date"] = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-            except OSError:
-                pass
-
+        resolution = self.session.loaded_calibration.resolution
+        origin = ""
+        if resolution.inherited:
+            origin = " ({})".format(calibration_source_text(
+                resolution.source.value, resolution.source_dataset, source_dir=resolution.source_dir,
+                broken=resolution.broken))
+        for kind, ref in (("intrinsic", resolution.intrinsic), ("extrinsic", resolution.extrinsic)):
+            if ref is None:
+                continue
+            info[f"{kind}_path"] = ref.path.name + origin
+            if ref.solved_at is not None:
+                info[f"{kind}_date"] = ref.solved_at.astimezone().strftime("%Y-%m-%d %H:%M")
         return info
 
     def _apply_outlier_selection(
@@ -4212,45 +3311,33 @@ class ImageViewer(QMainWindow):
         include: Dict[str, Set[str]],
         exclude: Dict[str, Set[str]],
         *,
+        origin: str,
         show_status: bool,
     ) -> None:
-        # Support both datasets (loader) and collections
-        if self.session.loader:
-            valid = set(self.session.loader.image_bases)
-        elif self.session.collection:
-            valid = set(self.session.collection.image_bases)
-        else:
+        """Include/exclude candidates per channel; ``origin`` stamps the flags that change
+        (manual from the outliers dialog, sweep:intrinsic/stereo for solver rejections)."""
+        source = self.session.image_source
+        if source is None:
             log_debug("No loader or collection available for outlier selection", "OUTLIERS")
             return
+        valid = set(source.image_bases)
 
-        include = {k: {b for b in include.get(k, set()) if b in valid} for k in ("lwir", "visible", "stereo")}
-        exclude = {k: {b for b in exclude.get(k, set()) if b in valid} for k in ("lwir", "visible", "stereo")}
+        include = {k: {b for b in include.get(k, set()) if b in valid} for k in OUTLIER_CHANNELS}
+        exclude = {k: {b for b in exclude.get(k, set()) if b in valid} for k in OUTLIER_CHANNELS}
 
         # Log outlier changes for debugging
         total_include = sum(len(v) for v in include.values())
         total_exclude = sum(len(v) for v in exclude.values())
         log_debug(f"Applying outlier selection: include={total_include} exclude={total_exclude}", "OUTLIERS")
 
-        # Directly modify cache_data to persist outlier flags (new nested format)
-        calib = self.state.cache_data.setdefault("calibration", {})
-
-        for channel in ("lwir", "visible", "stereo"):
-            # Include = remove outlier flag (include in calibration)
-            for base in include.get(channel, set()):
-                if base in calib and isinstance(calib[base], dict):
-                    if "outlier" not in calib[base]:
-                        calib[base]["outlier"] = {"lwir": False, "visible": False, "stereo": False}
-                    calib[base]["outlier"][channel] = False
-            # Exclude = set outlier flag (exclude from calibration)
-            for base in exclude.get(channel, set()):
-                if base not in calib:
-                    calib[base] = {"auto": False, "outlier": {"lwir": False, "visible": False, "stereo": False}, "results": {}}
-                if isinstance(calib[base], dict):
-                    if "outlier" not in calib[base]:
-                        calib[base]["outlier"] = {"lwir": False, "visible": False, "stereo": False}
-                    calib[base]["outlier"][channel] = True
-
-        self.state.rebuild_calibration_summary()
+        # Include = clear the outlier flag, exclude = set it; only candidates are touched
+        self.state.set_calibration_outliers(
+            {
+                channel: {**dict.fromkeys(include[channel], False), **dict.fromkeys(exclude[channel], True)}
+                for channel in OUTLIER_CHANNELS
+            },
+            origin=origin,
+        )
         self._mark_cache_dirty()
         self._update_stats_panel()
         changed = (
@@ -4274,11 +3361,11 @@ class ImageViewer(QMainWindow):
             self._safe_status_message(f"Calibration outliers updated ({summary})", 6000)
 
     def _refresh_outlier_selection_and_intrinsic(self, include: Dict[str, Set[str]], exclude: Dict[str, Set[str]]) -> None:
-        self._apply_outlier_selection(include, exclude, show_status=False)
+        self._apply_outlier_selection(include, exclude, origin=ORIGIN_MANUAL, show_status=False)
         self._handle_compute_calibration_action()
 
     def _refresh_outlier_selection_and_extrinsic(self, include: Dict[str, Set[str]], exclude: Dict[str, Set[str]]) -> None:
-        self._apply_outlier_selection(include, exclude, show_status=False)
+        self._apply_outlier_selection(include, exclude, origin=ORIGIN_MANUAL, show_status=False)
         self._handle_compute_extrinsic_action()
 
     def _refresh_outlier_dialog_rows(self) -> None:
@@ -4299,7 +3386,7 @@ class ImageViewer(QMainWindow):
         if not dialog:
             return
         include, exclude = dialog.selected_channel_sets()
-        self._apply_outlier_selection(include, exclude, show_status=True)
+        self._apply_outlier_selection(include, exclude, origin=ORIGIN_MANUAL, show_status=True)
 
     def _handle_calibration_solver_failed(self, message: str) -> None:
         self.progress_tracker.finish(config.progress_task_solver)
@@ -4317,31 +3404,28 @@ class ImageViewer(QMainWindow):
         self._update_cancel_button()
         # Same as intrinsic: collection extrinsic lives at the root, so drop stale per-child files.
         self.session.clear_child_calibration_files()
+        # The extrinsic and the per-pair errors come from the files the solver wrote.
+        self.session.reload_calibration()
         snapshot = dict(payload)
         file_path = snapshot.pop("file_path", None)
         per_pair = snapshot.pop("per_pair_errors", None)
         auto_rejected: Set[str] = set()
         if isinstance(per_pair, list):
-            errors: Dict[str, float] = {}
-            for entry in per_pair:
-                if not (isinstance(entry, dict) and isinstance(entry.get("base"), str)):
-                    continue
-                reproj = entry.get("stereo_reproj_error")
-                if isinstance(reproj, (int, float)):
-                    errors[entry["base"]] = float(reproj)
-                if entry.get("rejected"):
-                    auto_rejected.add(entry["base"])
-            self.state.cache_data["extrinsic_errors"] = errors
-        self.state.cache_data["_extrinsic"] = snapshot
+            auto_rejected = {
+                entry["base"] for entry in per_pair
+                if isinstance(entry, dict) and isinstance(entry.get("base"), str) and entry.get("rejected")
+            }
         # Surface solver-side auto-rejected pairs as stereo outliers so the outlier
         # dialog shows them excluded (and the user can re-include them with "Add all").
         if auto_rejected:
             self._apply_outlier_selection(
                 {"lwir": set(), "visible": set(), "stereo": set()},
                 {"lwir": set(), "visible": set(), "stereo": auto_rejected},
+                origin=ORIGIN_SWEEP_STEREO,
                 show_status=False,
             )
         self._mark_cache_dirty()
+        self._on_calibration_changed()
         message = "Stereo calibration updated"
         if file_path:
             message = f"Stereo calibration saved to {Path(file_path).name}"
@@ -4350,8 +3434,6 @@ class ImageViewer(QMainWindow):
         self._safe_status_message(message, 6000)
         self._update_stats_panel()
         self._refresh_outlier_dialog_rows()
-        self._refresh_calibration_report_if_open()
-        self._sync_parallax_with_calibration()
         self._warn_if_unreliable("Stereo calibration", [("Stereo", snapshot)])
 
     def _warn_if_unreliable(self, title: str, results: List[Tuple[str, Dict[str, Any]]]) -> None:
@@ -4384,8 +3466,8 @@ class ImageViewer(QMainWindow):
         base = self._current_base()
         if not base:
             return
-        enable = base not in self.state.calibration_marked
-        if not self.dataset_actions.set_calibration_mark(base, enable):
+        enable = not self.state.is_calibration_marked(base)
+        if not self.dataset_actions.set_calibration_candidate(base, enable):
             return
         self.invalidate_overlay_cache(base)
         self.load_image_pair(base)
@@ -4405,7 +3487,7 @@ class ImageViewer(QMainWindow):
                 "Load a dataset and select an image before exporting debug overlays.",
             )
             return
-        results = self.state.calibration_results.get(base)
+        results = self.state.get_calibration_results(base)
         corners = self.session.get_corners(base)  # Lazy load from disk
         if not results:
             QMessageBox.information(
@@ -4420,21 +3502,25 @@ class ImageViewer(QMainWindow):
         log_info("closeEvent triggered - beginning shutdown sequence", "VIEWER")
 
         self._is_closing = True
+        self._cancel_locked_open()  # nothing opens while closing (the waits below process events)
 
         log_info("Flushing pending handler changes...", "VIEWER")
         # Flush any pending handler changes before shutdown
         get_handler_registry().flush_all()
 
-        log_info("Saving label service data...", "VIEWER")
-        # Save any pending label changes
-        if self.label_service:
-            self.label_service.shutdown()
+        log_info("Shutting down label service...", "VIEWER")
+        self.labelling_workflow.shutdown()
 
         log_info("Shutting down background tasks...", "VIEWER")
         self._shutdown_background_tasks()
 
         log_info("Flushing cache...", "VIEWER")
         self._flush_cache(wait=True)
+        self._warn_not_saved_on_close()
+
+        # Saved: release the dataset locks, so a CLI can take the datasets at once.
+        self._replace_workspace_reopen(None)
+        self.session.reset_state()
 
         # Save recent datasets cache
         log_info("Saving recent datasets cache...", "VIEWER")
@@ -4463,45 +3549,45 @@ class ImageViewer(QMainWindow):
         self.calibration_solver.cancel()
         self.calibration_extrinsic_solver.cancel()
         self.dataset_actions.cancel_background_jobs()
+        self._cancel_background_jobs()
         # Shut down pending progress/cancel state
         self.cancel_controller.clear()
         self.progress_tracker.clear()
-        # Wait briefly for pools to finish work without blocking shutdown too long
-        try:
-            self.calibration_thread_pool.waitForDone(500)
-            self.thread_pool.waitForDone(500)
-        except Exception:
-            pass
+        # Wait for the pools with no time cap: a task still running when Python exits would hit
+        # a shut-down interpreter ("cannot schedule new futures after shutdown"). The tasks were
+        # cancelled above and check it between stages (or images), so the wait is the step each
+        # one is in. The workspace scan (_background_workspace_scan) has no cancel: it is waited for.
+        self.calibration_thread_pool.waitForDone()
+        self.thread_pool.waitForDone()
+
+    def _cancel_background_jobs(self) -> None:
+        """Cancel the viewer's own runnables (_background_jobs) that can be cancelled. The
+        cancel_controller is not enough: its clear() (after a delete or restore) drops the
+        handler of a sweep that keeps running."""
+        for job in list(self._background_jobs):
+            if isinstance(job, PatternSweepRunnable):  # the workspace scan only reads and cannot be cancelled
+                job.cancel()
 
     def _handle_auto_calibration_search(self) -> None:
         """Auto-search for calibration candidates by detecting chessboards in all non-deleted images."""
         if not require_dataset(self, "Auto calibration search"):
             return
 
-        # Get all image bases
-        if self.session.collection:
-            all_bases = self.session.collection.image_bases
-        elif self.session.loader:
-            all_bases = self.session.loader.image_bases
-        else:
+        source = self.session.image_source
+        if source is None:
             return
-
-        marks = self.state.cache_data.get("marks", {})
-        calibration = self.state.cache_data.get("calibration", {})
-
-        new_candidates = []
-        already_marked = []
-        for base in all_bases:
-            if base in marks:
-                continue
-            if isinstance(calibration.get(base), dict):
-                already_marked.append(base)
-            else:
-                new_candidates.append(base)
+        # Bases tagged for delete or without both channels are not scanned
+        new_candidates, already_marked = chessboard_search_targets(
+            source.image_bases,
+            self.state.cache_data["marks"],
+            self.state.cache_data["calibration"],
+            source.channel_map,
+        )
 
         if not new_candidates and not already_marked:
             QMessageBox.information(self, "Auto calibration search",
-                                    "No candidate images found.\n\nAll images are tagged for delete.")
+                                    "No candidate images found.\n\n"
+                                    "All images are tagged for delete or miss a channel.")
             return
 
         # Build confirmation dialog with re-detect checkbox
@@ -4538,14 +3624,9 @@ class ImageViewer(QMainWindow):
         candidates = list(new_candidates)
         if redetect:
             candidates = list(already_marked) + candidates
-            # Clear stale outlier flags for re-detected images so calibration
-            # re-evaluates them from scratch with the new corner data.
-            calib = self.state.cache_data.get("calibration", {})
-            for base in already_marked:
-                entry = calib.get(base)
-                if isinstance(entry, dict) and isinstance(entry.get("outlier"), dict):
-                    entry["outlier"] = {"lwir": False, "visible": False, "stereo": False}
-            if already_marked:
+            # Clear stale automatic outlier flags of re-detected images so calibration
+            # re-evaluates them with the new corner data; manual exclusions stay.
+            if self.state.reset_auto_outliers(OUTLIER_CHANNELS, already_marked):
                 self._mark_cache_dirty()
 
         if not candidates:
@@ -4558,21 +3639,18 @@ class ImageViewer(QMainWindow):
         self.progress_tracker.start(task_id, f"Searching calibration patterns (0/{total})", total)
 
         self._calib_search_total = total
-        self._calib_search_completed = 0
+        self._calib_search_pending = set(candidates)
         self._calib_search_found = 0
-        self._calib_search_errors = 0
+        self._calib_search_errors = set()
         self._calib_search_task_id = task_id
 
-        try:
-            self._calib_search_tqdm = tqdm(
-                total=total,
-                desc="Auto-search calibration",
-                unit="img",
-                leave=False,
-                ncols=100,
-            )
-        except ImportError:
-            self._calib_search_tqdm = None
+        self._calib_search_tqdm = tqdm(
+            total=total,
+            desc="Auto-search calibration",
+            unit="img",
+            leave=False,
+            ncols=100,
+        )
 
         queued = self.calibration_controller.prefetch(candidates, force=redetect)
         if queued > 0:
@@ -4639,6 +3717,12 @@ class ImageViewer(QMainWindow):
             "and board pose.\n\n"
             "Outliers are still removed iteratively after the solve (robust median + MAD)."
         )
+        resolution = self.session.loaded_calibration.resolution
+        if resolution.inherited:
+            warning = intrinsic_solve_inherited_warning(
+                resolution.source.value, resolution.source_dataset, resolution.problem,
+                source_dir=resolution.source_dir, broken=resolution.broken)
+            detail = f"{warning}\n\n{detail}"
         return self._ask_view_cap(
             available,
             config.intrinsic_max_views_default,
@@ -4678,13 +3762,13 @@ class ImageViewer(QMainWindow):
         if not ok:
             return
 
-        # Clear stale intrinsic outlier flags — the new solve will re-determine them.
-        calib = self.state.cache_data.get("calibration", {})
-        for entry in calib.values():
-            if isinstance(entry, dict) and isinstance(entry.get("outlier"), dict):
-                entry["outlier"]["lwir"] = False
-                entry["outlier"]["visible"] = False
+        # Clear stale automatic intrinsic outlier flags — the new solve will re-determine
+        # them; views a person excluded stay excluded.
+        self.state.reset_auto_outliers(INTRINSIC_OUTLIER_CHANNELS)
         self._mark_cache_dirty()
+        # An open outliers dialog shows them included again: closing it must not re-apply
+        # the old rejections as the user's own.
+        self._refresh_outlier_dialog_rows()
 
         # NOW load corners and collect samples (capped per channel by the chosen view count)
         samples = self.calibration_workflow.collect_calibration_samples(max_views=max_views)
@@ -4754,12 +3838,13 @@ class ImageViewer(QMainWindow):
         if not ok:
             return
 
-        # Clear stale extrinsic outlier flags — the new solve will re-determine them.
-        calib = self.state.cache_data.get("calibration", {})
-        for entry in calib.values():
-            if isinstance(entry, dict) and isinstance(entry.get("outlier"), dict):
-                entry["outlier"]["stereo"] = False
+        # Clear stale automatic stereo outlier flags — the new solve will re-determine
+        # them; pairs a person excluded stay excluded.
+        self.state.reset_auto_outliers(STEREO_OUTLIER_CHANNELS)
         self._mark_cache_dirty()
+        # An open outliers dialog shows them included again: closing it must not re-apply
+        # the old rejections as the user's own.
+        self._refresh_outlier_dialog_rows()
 
         # NOW load corners (capped by the chosen pair count)
         samples = self.calibration_workflow.collect_extrinsic_samples(max_views=max_views)
@@ -4780,68 +3865,10 @@ class ImageViewer(QMainWindow):
             self._update_cancel_button()
             self._safe_status_message("Computing stereo calibration…", 4000)
 
-    def _calibration_intrinsic_path(self) -> Optional[Path]:
-        config = get_config()
-        if self.session.dataset_path:
-            local = self.session.dataset_path / config.calibration_intrinsic_filename
-            if local.exists():
-                return local
-        default_calib = get_workspace_config_service().get_default_calibration()
-        if default_calib and default_calib.intrinsic_path:
-            return default_calib.intrinsic_path
-        return self.session.dataset_path / config.calibration_intrinsic_filename if self.session.dataset_path else None
-
-    def _calibration_extrinsic_path(self) -> Optional[Path]:
-        config = get_config()
-        if self.session.dataset_path:
-            local = self.session.dataset_path / config.calibration_extrinsic_filename
-            if local.exists():
-                return local
-        default_calib = get_workspace_config_service().get_default_calibration()
-        if default_calib and default_calib.extrinsic_path:
-            return default_calib.extrinsic_path
-        return self.session.dataset_path / config.calibration_extrinsic_filename if self.session.dataset_path else None
-
-    def _calibration_coverage_dataset_path(self) -> Optional[Path]:
-        """Return dataset path where chessboard corner files are stored.
-
-        Prefers local calibration; falls back to workspace default's source dataset.
-        """
-        config = get_config()
-        if self.session.dataset_path:
-            local = self.session.dataset_path / config.calibration_intrinsic_filename
-            if local.exists():
-                return self.session.dataset_path
-        default_calib = get_workspace_config_service().get_default_calibration()
-        if default_calib and default_calib.intrinsic_path and default_calib.intrinsic_path.exists():
-            return default_calib.intrinsic_path.parent
-        return self.session.dataset_path
-
-    def _get_dataset_paths_for_calibration_dialog(self) -> Optional[List[str]]:
-        """Get dataset paths for calibration dialog, showing children for collections."""
-        if not self.session.dataset_path:
-            return None
-        # For collections, show collection name with child datasets
-        if self.session.collection:
-            child_names = sorted(self.session.collection._child_dirs.keys())
-            if child_names:
-                collection_name = self.session.dataset_path.name
-                return [f"{collection_name} ({', '.join(child_names)})"]
-        # For standalone dataset, just show path
-        return [str(self.session.dataset_path)]
-
     def _handle_show_calibration_dialog(self) -> None:
         if not require_dataset(self, "Calibration"):
             return
-        dialog = CalibrationCheckDialog(
-            self,
-            self.state.cache_data["_matrices"],
-            self.state.cache_data["_extrinsic"],
-            intrinsic_path=self._calibration_intrinsic_path(),
-            extrinsic_path=self._calibration_extrinsic_path(),
-            dataset_paths=self._get_dataset_paths_for_calibration_dialog(),
-            dataset_path=self._calibration_coverage_dataset_path(),
-        )
+        dialog = CalibrationCheckDialog(self, self.session.loaded_calibration)
         dialog.setModal(False)
         dialog.setWindowModality(Qt.WindowModality.NonModal)
         dialog.show()
@@ -4854,128 +3881,7 @@ class ImageViewer(QMainWindow):
         dialog = self._calibration_report_dialog
         if not dialog or not dialog.isVisible():
             return
-        dialog.refresh_data(
-            self.state.cache_data["_matrices"],
-            self.state.cache_data["_extrinsic"],
-            intrinsic_path=self._calibration_intrinsic_path(),
-            extrinsic_path=self._calibration_extrinsic_path(),
-            dataset_paths=self._get_dataset_paths_for_calibration_dialog(),
-            dataset_path=self._calibration_coverage_dataset_path(),
-        )
-
-    # ------------------------------------------------------------------
-    # Label report
-    # ------------------------------------------------------------------
-
-    def _handle_label_report(self) -> None:
-        """Open a label report dialog for the current dataset/collection."""
-        if not require_dataset(self, "Label report"):
-            return
-        summary = self._build_label_summary(force=False)
-        title = f"Label report: {self.session.dataset_path.name}" if self.session.dataset_path else "Label report"
-        dialog = LabelReportDialog(self, summary=summary, title=title)
-        dialog._refresh_callback = lambda: self._refresh_label_report(dialog)
-        dialog.setModal(False)
-        dialog.setWindowModality(Qt.WindowModality.NonModal)
-        dialog.show()
-        self._label_report_dialog = dialog
-        dialog.destroyed.connect(lambda _obj=None: setattr(self, "_label_report_dialog", None))
-
-    def _handle_workspace_label_report(self) -> None:
-        """Open a label report aggregated across all workspace datasets."""
-        if not self.workspace_dir:
-            QMessageBox.information(self, "Label report", "Open a workspace first.")
-            return
-        from backend.services.labels.label_summary_derivation import (
-            derive_labels_summary_from_disk,
-            load_labels_summary_cache,
-            merge_labels_summaries,
-            save_labels_summary_cache,
-        )
-        from backend.services.workspace_inspector import _is_dataset_dir
-        workspace_path = Path(self.workspace_dir)
-        summaries = []
-        for entry in sorted(workspace_path.iterdir()):
-            if not entry.is_dir():
-                continue
-            # Check child datasets (collections)
-            children = [p for p in entry.iterdir() if p.is_dir() and _is_dataset_dir(p)]
-            if children:
-                for child in children:
-                    summaries.append(self._get_or_derive_label_summary(child))
-            elif _is_dataset_dir(entry):
-                summaries.append(self._get_or_derive_label_summary(entry))
-
-        merged = merge_labels_summaries(summaries) if summaries else {}
-        title = f"Label report: Workspace ({workspace_path.name})"
-        dialog = LabelReportDialog(self, summary=merged, title=title)
-        dialog._refresh_callback = lambda: self._refresh_workspace_label_report(dialog, workspace_path)
-        dialog.setModal(False)
-        dialog.setWindowModality(Qt.WindowModality.NonModal)
-        dialog.show()
-
-    def _get_or_derive_label_summary(self, dataset_path: Path) -> Dict[str, Any]:
-        """Load cached or derive label summary for a dataset path."""
-        from backend.services.labels.label_summary_derivation import (
-            derive_labels_summary_from_disk,
-            load_labels_summary_cache,
-            save_labels_summary_cache,
-        )
-        cached = load_labels_summary_cache(dataset_path)
-        if cached is not None:
-            return cached
-        ws_cfg = self._workspace_label_config_path()
-        summary = derive_labels_summary_from_disk(dataset_path, config_path=ws_cfg)
-        if summary.get("total_annotations", 0) > 0:
-            save_labels_summary_cache(dataset_path, summary)
-        return summary
-
-    def _build_label_summary(self, force: bool = False) -> Dict[str, Any]:
-        """Build label summary for the active dataset/collection."""
-        if self.label_service:
-            return self.label_service.get_labels_summary(force_rebuild=force)
-        # Fallback: derive directly from disk
-        if self.session.dataset_path:
-            from backend.services.labels.label_summary_derivation import (
-                derive_labels_summary_from_disk,
-            )
-            # For collections, merge child summaries
-            ws_cfg = self._workspace_label_config_path()
-            if self.session.collection:
-                from backend.services.labels.label_summary_derivation import merge_labels_summaries
-                child_summaries = []
-                for child_path in self.session.collection._child_dirs.values():
-                    child_summaries.append(derive_labels_summary_from_disk(child_path, config_path=ws_cfg))
-                return merge_labels_summaries(child_summaries)
-            return derive_labels_summary_from_disk(self.session.dataset_path, config_path=ws_cfg)
-        return {}
-
-    def _refresh_label_report(self, dialog: LabelReportDialog) -> None:
-        """Refresh an existing dataset label report dialog."""
-        summary = self._build_label_summary(force=True)
-        dialog.refresh(summary)
-
-    def _refresh_workspace_label_report(self, dialog: LabelReportDialog, workspace_path: Path) -> None:
-        """Refresh an existing workspace label report dialog."""
-        from backend.services.labels.label_summary_derivation import (
-            derive_labels_summary_from_disk,
-            merge_labels_summaries,
-        )
-        from backend.services.workspace_inspector import _is_dataset_dir
-        ws_cfg = self._workspace_label_config_path()
-        summaries = []
-        for entry in sorted(workspace_path.iterdir()):
-            if not entry.is_dir():
-                continue
-            children = [p for p in entry.iterdir() if p.is_dir() and _is_dataset_dir(p)]
-            if children:
-                for child in children:
-                    summaries.append(derive_labels_summary_from_disk(child, config_path=ws_cfg))
-            elif _is_dataset_dir(entry):
-                summaries.append(derive_labels_summary_from_disk(entry, config_path=ws_cfg))
-        merged = merge_labels_summaries(summaries) if summaries else {}
-        title = f"Label report: Workspace ({workspace_path.name})"
-        dialog.refresh(merged, title=title)
+        dialog.refresh_data(self.session.loaded_calibration)
 
     def _handle_rectified_toggle(self, enabled: bool) -> None:
         success = self.view_state.toggle_rectified(enabled)
@@ -5019,7 +3925,7 @@ class ImageViewer(QMainWindow):
             return
         # Check if extrinsic calibration is available for non-disabled modes
         if mode != "disabled":
-            extrinsic = self.state.cache_data.get("_extrinsic")
+            extrinsic = self.session.calibration_extrinsic
             if not extrinsic:
                 self._safe_status_message("No extrinsic calibration available. Run stereo calibration first.", 5000)
                 # Force revert to disabled using the action group
@@ -5084,6 +3990,7 @@ class ImageViewer(QMainWindow):
         self.overlay_orchestrator.set_parallax_correction(self._parallax_h, self._parallax_v)
         self.session.cache_service.set_preference("parallax_h", self._parallax_h)
         self.session.cache_service.set_preference("parallax_v", self._parallax_v)
+        self.session.cache_service.set_preference("parallax_source", PARALLAX_SOURCE_GUI_FINETUNED)
         self._remember_parallax_calibration()  # the fine-tuning belongs to this calibration
         self.invalidate_overlay_cache()
 
@@ -5105,6 +4012,7 @@ class ImageViewer(QMainWindow):
         self.overlay_orchestrator.set_parallax_correction(0.0, 0.0)
         self.session.cache_service.set_preference("parallax_h", 0.0)
         self.session.cache_service.set_preference("parallax_v", 0.0)
+        self.session.cache_service.set_preference("parallax_source", PARALLAX_SOURCE_AUTO)
         self.invalidate_overlay_cache()
 
         # Re-run auto-parallax if alignment is active (auto path also re-exports)
@@ -5121,23 +4029,18 @@ class ImageViewer(QMainWindow):
             self._safe_status_message("Parallax reset to 0", 2000)
 
     def _resolve_square_size_mm(self, *, ask: bool) -> Optional[float]:
-        """Chessboard square side in mm, in the same order as the export.
+        """Chessboard square side in mm of the applied calibration (effective_square_size_mm).
 
-        The intrinsic calibration file (the value it was computed with) comes first, then the
-        workspace config, then the app default. Only if none is set (and `ask`), the user is asked
-        and the value is saved in the workspace config.
+        Only if none is set (and `ask`), the user is asked and the value is saved in the
+        workspace config. None, with the problem shown, when the workspace settings are malformed.
         """
-        from backend.services.workspace_config import get_workspace_config_service
-        from config import get_config as _get_config
-
-        from_calibration = self.state.cache_data.get("_square_size_mm")
-        if from_calibration:
-            return float(from_calibration)
-        ws = get_workspace_config_service()
-        if ws.config.calibration.square_size_mm:
-            return float(ws.config.calibration.square_size_mm)
-        if _get_config().chessboard_square_size_mm > 0:
-            return float(_get_config().chessboard_square_size_mm)
+        try:
+            square_size_mm, _origin = effective_square_size_mm(self.session.loaded_calibration)
+        except CalibrationReadError as exc:
+            self._safe_status_message(f"Chessboard square size unknown: {exc}", 6000)
+            return None
+        if square_size_mm is not None:
+            return square_size_mm
         if not ask:
             return None
         from PyQt6.QtWidgets import QInputDialog
@@ -5151,6 +4054,7 @@ class ImageViewer(QMainWindow):
         )
         if not ok:
             return None
+        ws = get_workspace_config_service()
         ws.config.calibration.square_size_mm = val
         ws.save()
         return val
@@ -5158,12 +4062,12 @@ class ImageViewer(QMainWindow):
     def _parallax_calibration_key(self) -> Optional[str]:
         """Fingerprint of what the parallax depends on (stereo translation, visible camera
         matrix and square size), or None when there is no stereo calibration."""
-        extrinsic = self.state.cache_data.get("_extrinsic") or {}
-        visible = (self.state.cache_data.get("_matrices") or {}).get("visible") or {}
-        translation = extrinsic.get("translation") or extrinsic.get("T") if isinstance(extrinsic, dict) else None
+        extrinsic = self.session.calibration_extrinsic
+        visible = self.session.calibration_matrices("visible") or {}
         matrix = visible.get("camera_matrix") if isinstance(visible, dict) else None
-        if not translation or not matrix:
+        if extrinsic is None or not matrix:
             return None
+        translation = extrinsic["translation"]
 
         def _flat(value: Any) -> List[float]:
             if isinstance(value, (list, tuple)):
@@ -5193,6 +4097,7 @@ class ImageViewer(QMainWindow):
         self.overlay_orchestrator.set_parallax_correction(0.0, 0.0)
         self.session.cache_service.set_preference("parallax_h", 0.0)
         self.session.cache_service.set_preference("parallax_v", 0.0)
+        self.session.cache_service.set_preference("parallax_source", PARALLAX_SOURCE_AUTO)
         if self._align_mode != "disabled":
             self._try_auto_parallax()
         self.session.cache_service.set_preference("parallax_calibration_key", key)
@@ -5232,22 +4137,18 @@ class ImageViewer(QMainWindow):
         """Auto-compute parallax correction from calibration data.
 
         Requires:
-          - Extrinsic calibration (T vector) in cache_data["_extrinsic"]
-          - Visible camera matrix in cache_data["_matrices"]["visible"]
+          - Extrinsic calibration (T vector) of the calibration in use
+          - Visible camera matrix of the calibration in use
           - Chessboard square size (see _resolve_square_size_mm)
 
         Computes parallax for the default depth (config) and applies it.
         """
-        from backend.utils.stereo_alignment import compute_auto_parallax
-
-        extrinsic = self.state.cache_data.get("_extrinsic")
-        vis_matrices = self.state.cache_data.get("_matrices", {}).get("visible")
+        extrinsic = self.session.calibration_extrinsic
+        vis_matrices = self.session.calibration_matrices("visible")
         if not extrinsic or not vis_matrices:
             return
 
-        translation = extrinsic.get("translation") or extrinsic.get("T")
-        if not translation:
-            return
+        translation = extrinsic["translation"]
 
         square_size_mm = self._resolve_square_size_mm(ask=True)
         if square_size_mm is None:
@@ -5269,6 +4170,7 @@ class ImageViewer(QMainWindow):
             self.overlay_orchestrator.set_parallax_correction(self._parallax_h, self._parallax_v)
             self.session.cache_service.set_preference("parallax_h", self._parallax_h)
             self.session.cache_service.set_preference("parallax_v", self._parallax_v)
+            self.session.cache_service.set_preference("parallax_source", PARALLAX_SOURCE_AUTO)
             self._safe_status_message(
                 f"Auto-parallax: h={self._parallax_h:+.1f} v={self._parallax_v:+.1f} px "
                 f"(~{default_depth_m:.0f} m, {square_size_mm:.0f} mm). "
@@ -5282,32 +4184,30 @@ class ImageViewer(QMainWindow):
     def _export_stereo_alignment_snapshot(self) -> None:
         """Dump current stereo alignment to .stereo_alignment.yaml (write-only).
 
-        Pulls calibration + parallax from the active session and overwrites
-        the dataset-level export. Skips silently if calibration is missing
-        or no dataset is loaded. The GUI never reads this file back.
+        Pulls the applied calibration + parallax from the active session and refreshes the
+        dataset-level export (rewritten only when the alignment changed). Skips
+        silently if calibration is missing or no dataset is loaded; at a collection root, a
+        child using another calibration keeps the file from being written, and an imported
+        (session-only) calibration leaves the file on disk untouched. The GUI never reads
+        this file back.
         """
         dataset_path = self.session.dataset_path
-        if not dataset_path:
+        if not dataset_path or self.session.loaded_calibration is None:
             return
 
-        from backend.services.stereo_alignment_export import export_stereo_alignment
         from config import get_config as _get_config
 
-        cd = self.state.cache_data
-        app_cfg = _get_config()
-        square_size = cd.get("_square_size_mm") or app_cfg.chessboard_square_size_mm
-
+        collection = self.session.collection
         export_stereo_alignment(
             dataset_path,
+            self.session.loaded_calibration,
             parallax_h=self._parallax_h,
             parallax_v=self._parallax_v,
+            parallax_source=self.session.cache_service.get_preference("parallax_source", PARALLAX_SOURCE_AUTO),
             apply_parallax=self._apply_parallax_correction,
-            reference_depth_m=app_cfg.default_parallax_depth_m,
-            square_size_mm=square_size,
-            lwir_matrices=cd.get("_matrices", {}).get("lwir"),
-            vis_matrices=cd.get("_matrices", {}).get("visible"),
-            extrinsic=cd.get("_extrinsic"),
-            source_dataset=dataset_path.name,
+            reference_depth_m=_get_config().default_parallax_depth_m,
+            square_size_mm=self._resolve_square_size_mm(ask=False),
+            child_dirs=collection.child_dirs.values() if collection is not None else (),
         )
 
     def _handle_show_labels_toggle(self, enabled: bool) -> None:
@@ -5364,29 +4264,24 @@ class ImageViewer(QMainWindow):
             self._safe_status_message("No dataset loaded", 3000)
             return
 
-        marks = self.state.cache_data.get("marks", {})
-        if reason is None:
-            # Untag all - only this clears everything
-            count = len(marks)
-            if count == 0:
-                self._safe_status_message("No images tagged for deletion", 3000)
-                return
-            self.state.cache_data["marks"] = {}
-        else:
-            # Untag specific reason - only affects that specific reason (new unified format)
-            to_untag = [
-                base for base, entry in marks.items()
-                if isinstance(entry, dict) and reason_matches(entry.get("reason"), reason)
-            ]
-            if not to_untag:
-                self._safe_status_message(f"No images tagged as {reason_label}", 3000)
-                return
-            count = len(to_untag)
-            for base in to_untag:
-                marks.pop(base, None)
+        count = len(self.state.marked_bases(reason))
+        if not count:
+            self._safe_status_message(
+                "No images tagged for deletion" if reason is None else f"No images tagged as {reason_label}", 3000
+            )
+            return
+        what = f"'{reason_label}'" if reason else "all"
+        reply = QMessageBox.question(
+            self,
+            f"Untag {reason_label}",
+            f"Remove {what} delete tags ({count} images)?\n\n{MSG_UNTAG_IS_RESET}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
 
-        self.state.rebuild_reason_counts()
-        self.session.mark_cache_dirty()
+        count = len(self.session.untag_by_reason(reason))
         self._update_stats_panel()
         self._safe_status_message(f"Untagged {count} {reason_label} images", 3000)
 
@@ -5435,7 +4330,6 @@ class ImageViewer(QMainWindow):
 
     def _create_and_show_report(self, reason: str):
         """Build a diagnostic bundle and tell the user where it is and where to send it."""
-        import subprocess
         from pathlib import Path
 
         from PyQt6.QtCore import QUrl
@@ -5443,16 +4337,11 @@ class ImageViewer(QMainWindow):
         from PyQt6.QtWidgets import QMessageBox
 
         from common.crash_reporter import build_report_bundle
+        from common.version_info import app_commit
         from config import APP_VERSION, SUPPORT_EMAIL
 
         project_root = Path(__file__).resolve().parents[2]
-        try:
-            commit = subprocess.check_output(
-                ["git", "rev-parse", "--short", "HEAD"],
-                cwd=str(project_root / "src"), text=True, stderr=subprocess.DEVNULL,
-            ).strip()
-        except Exception:
-            commit = ""
+        commit = app_commit(project_root)
 
         try:
             bundle = build_report_bundle(project_root, APP_VERSION, commit, reason=reason)
@@ -5486,12 +4375,6 @@ class ImageViewer(QMainWindow):
         self.ui.btn_goto.setEnabled(False)
         self.setWindowTitle("Image Viewer")
         self.state.signatures = {}
-        self.state.calibration_marked.clear()
-        self.state.calibration_results.clear()
-        # Clear all corners from cache_data["calibration"]
-        for base_data in self.state.cache_data.get("calibration", {}).values():
-            if isinstance(base_data, dict):
-                base_data.pop("corners", None)
         self.signature_manager.cancel_all()
         self._reset_calibration_jobs()
         self._clear_pending_calibration_marks()
@@ -5499,22 +4382,12 @@ class ImageViewer(QMainWindow):
         self.invalidate_overlay_cache()
         self.progress_tracker.clear()
         self._reset_queue_progress_state()
-        if self.label_service:
-            self.label_service.clear_cache()
-        self._manual_label_mode = False
-        self._update_labeling_views()
+        self.labelling_workflow.leave_manual_mode()
         self._sync_action_states()
         self._update_delete_button()
         self._update_restore_menu()
         self._update_stats_panel()
         self.progress_tracker.clear()
-
-    def _on_class_map_updated(self) -> None:
-        if self.label_service:
-            self.label_service.clear_cache()
-        self.invalidate_overlay_cache()
-        if self.session.has_images():
-            self.load_current()
 
     def _update_delete_button(self):
         self.ui_helper.update_delete_button()

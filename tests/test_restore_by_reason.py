@@ -10,27 +10,18 @@ must not break the summary.
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
-
-cv2 = pytest.importorskip("cv2")
 
 from backend.dataset_loader import DatasetLoader
 from backend.services.cache_writer import write_cache_payload
 from backend.services.dataset_session import DatasetSession
 from backend.services.summary_derivation import derive_summary_from_entry
 from backend.services.workspace_inspector import scan_workspace
+from common.provenance import sweep_origin
 from common.reasons import (REASON_BLURRY, REASON_DUPLICATE, REASON_PATTERN,
                             reason_matches)
-
-
-@pytest.fixture(autouse=True)
-def _isolated_global_cache(tmp_path, monkeypatch):
-    """session.load() and write_cache_payload() write the global app cache: keep it in tmp."""
-    import backend.utils.cache as cache_mod
-    cache_dir = tmp_path / "global_cache"
-    monkeypatch.setattr(cache_mod, "CACHE_DIR", cache_dir)
-    monkeypatch.setattr(cache_mod, "CACHE_FILE", cache_dir / "cache.yaml")
 
 
 def _make_dataset(root: Path, bases):
@@ -61,7 +52,7 @@ def _trash_with_marks(ds: Path, marks):
     session = DatasetSession()
     assert session.load(ds)
     for base, reason in marks.items():
-        session.state.set_mark_reason(base, reason, reason, auto=True)
+        session.state.set_mark_reason(base, reason, reason, origin=sweep_origin("quality"))
     assert session.delete_marked_entries().moved == len(marks)
     write_cache_payload(session.snapshot_cache_payload())
 
@@ -99,9 +90,9 @@ def test_loader_restores_only_the_matching_reason(tmp_path):
     ds = tmp_path / "ds"
     _make_dataset(ds, ["b1", "b2", "b3", "b4"])
     loader = _loader_for(ds)
-    assert loader.delete_entry("b1", REASON_BLURRY, auto=True)
-    assert loader.delete_entry("b2", REASON_BLURRY, auto=True)
-    assert loader.delete_entry("b3", REASON_DUPLICATE, auto=True)
+    assert loader.delete_entry("b1", {"reason": REASON_BLURRY, "auto": True})
+    assert loader.delete_entry("b2", {"reason": REASON_BLURRY, "auto": True})
+    assert loader.delete_entry("b3", {"reason": REASON_DUPLICATE, "auto": True})
 
     assert loader.restore_from_trash_by_reason(REASON_BLURRY) == 2
     assert loader.image_bases == ["b1", "b2", "b4"]
@@ -126,7 +117,7 @@ def test_named_pattern_delete_is_restored_as_pattern_match(tmp_path):
     ds = tmp_path / "ds"
     _make_dataset(ds, ["b1", "b2"])
     loader = _loader_for(ds)
-    assert loader.delete_entry("b1", "pattern:logo", auto=True)
+    assert loader.delete_entry("b1", {"reason": "pattern:logo", "auto": True})
     assert loader.restore_from_trash_by_reason(REASON_PATTERN) == 1
     assert loader.image_bases == ["b1", "b2"]
 
@@ -137,9 +128,9 @@ def test_stale_record_does_not_claim_a_later_delete(tmp_path):
     ds = tmp_path / "ds"
     _make_dataset(ds, ["b1", "b2"])
     loader = _loader_for(ds)
-    assert loader.delete_entry("b1", REASON_BLURRY)
+    assert loader.delete_entry("b1", {"reason": REASON_BLURRY, "auto": False})
     assert loader.restore_from_trash() == 1
-    assert loader.delete_entry("b1", REASON_DUPLICATE)
+    assert loader.delete_entry("b1", {"reason": REASON_DUPLICATE, "auto": False})
 
     assert loader.restore_from_trash_by_reason(REASON_BLURRY) == 0
     assert not (ds / "lwir" / "b1.png").exists()
@@ -152,9 +143,9 @@ def test_session_reinstates_only_the_restored_pairs(tmp_path):
     _make_dataset(ds, ["b1", "b2", "b3", "b4"])
     session = _session_for(ds)
     state = session.state
-    state.set_mark_reason("b1", REASON_BLURRY, REASON_BLURRY, auto=True)
-    state.set_mark_reason("b2", REASON_DUPLICATE, REASON_DUPLICATE, auto=True)
-    state.set_mark_reason("b3", "pattern:logo", REASON_PATTERN, auto=True)
+    state.set_mark_reason("b1", REASON_BLURRY, REASON_BLURRY, origin=sweep_origin("quality"))
+    state.set_mark_reason("b2", REASON_DUPLICATE, REASON_DUPLICATE, origin=sweep_origin("duplicates"))
+    state.set_mark_reason("b3", "pattern:logo", REASON_PATTERN, origin=sweep_origin("patterns"))
     assert session.delete_marked_entries().moved == 3
     session.cache_dirty = False
 
@@ -172,16 +163,16 @@ def test_session_reinstates_only_the_restored_pairs(tmp_path):
 
 
 def test_archive_snapshot_holds_the_latest_mark(tmp_path):
-    # get_image_entry caches its entry. Without refreshing it, the second delete archived
-    # the mark of the first one, and the restore brought back the wrong reason.
+    # Each delete archives the mark the pair has at that moment: the second delete must not
+    # archive the mark of the first one, or the restore brings back the wrong reason.
     ds = tmp_path / "ds"
     _make_dataset(ds, ["b1", "b2"])
     session = _session_for(ds)
     state = session.state
-    state.set_mark_reason("b2", REASON_BLURRY, REASON_BLURRY, auto=True)
+    state.set_mark_reason("b2", REASON_BLURRY, REASON_BLURRY, origin=sweep_origin("quality"))
     session.delete_marked_entries()
     session.restore_from_trash()
-    state.set_mark_reason("b2", REASON_DUPLICATE, REASON_DUPLICATE, auto=True)
+    state.set_mark_reason("b2", REASON_DUPLICATE, REASON_DUPLICATE)  # replaces the restored mark
     session.delete_marked_entries()
 
     assert session._archived_entries["b2"]["mark_reason"]["reason"] == REASON_DUPLICATE
@@ -244,9 +235,10 @@ def test_workspace_delete_by_reason_keeps_the_other_marks(tmp_path, monkeypatch)
     _make_dataset(ds, ["b1", "b2", "b3", "b4"])
     session = DatasetSession()
     assert session.load(ds)
-    session.state.set_mark_reason("b1", REASON_DUPLICATE, REASON_DUPLICATE, auto=True)
-    session.state.set_mark_reason("b2", REASON_BLURRY, REASON_BLURRY, auto=True)
-    session.state.set_mark_reason("b3", "pattern:logo", REASON_PATTERN, auto=True)
+    session.state.set_mark_reason("b1", REASON_DUPLICATE, REASON_DUPLICATE, origin=sweep_origin("duplicates"))
+    session.state.set_mark_reason("b2", REASON_BLURRY, REASON_BLURRY, origin=sweep_origin("quality"))
+    session.state.set_mark_reason("b3", "pattern:logo", REASON_PATTERN, origin=sweep_origin("patterns"))
+    session.mark_cache_dirty()
     write_cache_payload(session.snapshot_cache_payload())
     _answer_yes(monkeypatch)
 
@@ -278,7 +270,7 @@ def test_nested_base_goes_back_to_its_subfolder(tmp_path, by_reason):
     _make_nested_dataset(ds)
     session = _session_for(ds)
     assert session.loader.image_bases == ["b2", "seq1/b1"]
-    session.state.set_mark_reason("seq1/b1", REASON_BLURRY, REASON_BLURRY, auto=True)
+    session.state.set_mark_reason("seq1/b1", REASON_BLURRY, REASON_BLURRY, origin=sweep_origin("quality"))
     assert session.delete_marked_entries().moved == 1
 
     restored = (

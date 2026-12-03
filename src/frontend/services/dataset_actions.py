@@ -7,19 +7,26 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
-from common.yaml_utils import load_yaml, save_yaml
 from PyQt6.QtCore import Qt, QRunnable, QThreadPool, pyqtSignal, QObject
 from PyQt6.QtWidgets import QFileDialog, QMessageBox, QInputDialog
 
+from backend.dataset_layout import has_channel_dir, is_reserved_dir_name
 from backend.dataset_loader import DatasetLoader
-from backend.services.cache_service import is_distortion_vector, is_matrix3x3, is_vector3
-from backend.services.cache_writer import write_cache_payload
-from backend.services.dataset_session import DatasetSession
+from backend.services import dataset_lock
+from backend.services.calibration.calibration_resolver import (IMPORT_EXTRINSIC_KEY, INTRINSIC_CHANNELS_KEY,
+                                                               CalibrationReadError)
+from backend.services.dataset_lock import LockState, LockUnavailableError
+from backend.services.dataset_session import DatasetSession, same_folder, write_datasets
+from common.provenance import ORIGIN_MANUAL
 from common.ui_messages import (
+    MSG_DATASET_CHANGED_WHILE_ASKING,
     MSG_LOAD_DATASET_FIRST,
+    MSG_RESET_IS_PER_DATASET,
+    calibration_import_refused_message,
     calibration_removed_message,
+    dataset_display_name,
     format_move_confirmation,
     format_move_failure,
     format_move_success,
@@ -27,14 +34,10 @@ from common.ui_messages import (
     reset_warning_message,
     restore_prompt_message,
     restored_pairs_message,
+    with_skipped_datasets,
 )
-from common.reasons import (
-    REASON_BLURRY,
-    REASON_DUPLICATE,
-    REASON_MOTION,
-    REASON_SYNC,
-    reason_matches,
-)
+from common.reasons import reason_matches
+from config import get_config
 
 if TYPE_CHECKING:  # pragma: no cover - import guard
     from image_viewer import ImageViewer
@@ -46,12 +49,13 @@ class _DeleteByReasonSignals(QObject):
 
 
 class _DeleteByReasonWorker(QRunnable):
-    def __init__(self, loader: Any, bases: List[str], reason: str, auto: bool = False) -> None:
+    """Move the ``marks`` ({base: mark entry}) to the trash, each recorded with its own mark."""
+
+    def __init__(self, loader: Any, marks: Dict[str, Dict[str, Any]], reason: str) -> None:
         super().__init__()
         self.loader = loader
-        self.bases = bases
+        self.marks = marks
         self.reason = reason
-        self.auto = auto
         self.signals = _DeleteByReasonSignals()
         self._cancelled = False
 
@@ -61,12 +65,12 @@ class _DeleteByReasonWorker(QRunnable):
     def run(self) -> None:  # pragma: no cover - thread worker
         moved: List[str] = []
         failed: List[str] = []
-        total = len(self.bases)
-        for idx, base in enumerate(self.bases, start=1):
+        total = len(self.marks)
+        for idx, (base, mark) in enumerate(self.marks.items(), start=1):
             if self._cancelled:
                 break
             try:
-                if self.loader.delete_entry(base, self.reason, auto=self.auto):
+                if self.loader.delete_entry(base, mark):
                     moved.append(base)
                 else:
                     failed.append(base)
@@ -91,10 +95,15 @@ class DatasetActions:
     # ------------------------------------------------------------------
     # Public entry points wired from ImageViewer
     # ------------------------------------------------------------------
+    @property
+    def delete_job_active(self) -> bool:
+        """True while "Delete by reason" moves the open dataset's files on a pool thread."""
+        return self._delete_job_active
+
     def import_calibration_data(self) -> None:
         viewer = self.viewer
         session = viewer.session
-        if not session.loader:
+        if session.image_source is None:
             QMessageBox.information(viewer, "Calibration data", MSG_LOAD_DATASET_FIRST)
             return
         file_path, _ = QFileDialog.getOpenFileName(
@@ -105,24 +114,15 @@ class DatasetActions:
         )
         if not file_path:
             return
-        payload = load_yaml(file_path)
-        if payload == {}:
-            QMessageBox.warning(viewer, "Calibration data", f"Could not read file, empty payload: {file_path}")
+        try:
+            session.import_calibration(Path(file_path))
+        except CalibrationReadError as exc:
+            QMessageBox.warning(viewer, "Calibration data", calibration_import_refused_message(
+                str(exc), INTRINSIC_CHANNELS_KEY, IMPORT_EXTRINSIC_KEY))
             return
-        matrices, extrinsic = self._parse_calibration_payload(payload)
-        if not any(matrices.values()):
-            QMessageBox.warning(viewer, "Calibration data", "No valid matrices found in file.")
-            return
-        for key, data in matrices.items():
-            if data:
-                viewer.state.cache_data["_matrices"][key] = data
-        if extrinsic:
-            viewer.state.calibration_extrinsic = extrinsic
-        viewer.invalidate_overlay_cache()
+        viewer._on_calibration_changed()
         viewer.statusBar().showMessage("Calibration parameters imported", 4000)
         viewer._mark_cache_dirty()
-        if viewer.view_rectified and session.has_images():
-            viewer.load_current()
 
     def clear_empty_datasets(self) -> None:
         viewer = self.viewer
@@ -142,13 +142,7 @@ class DatasetActions:
             QMessageBox.information(viewer, "Cleanup", "No empty dataset folders found.")
             return
 
-        def _relative_label(path: Path) -> str:
-            try:
-                return str(path.relative_to(root_path))
-            except ValueError:
-                return str(path)
-
-        preview_lines = [f"- {_relative_label(path)}" for path in empty_dirs[:10]]
+        preview_lines = [f"- {dataset_display_name(path, root_path)}" for path in empty_dirs[:10]]
         if len(empty_dirs) > 10:
             preview_lines.append(f"... and {len(empty_dirs) - 10} more")
         message = "\n".join(
@@ -170,28 +164,53 @@ class DatasetActions:
             return
         removed: List[Path] = []
         failures: List[str] = []
+        in_use: List[str] = []
+        foreign: List[str] = []
+        open_here: List[str] = []
         for dataset_dir in empty_dirs:
+            # A folder some process holds (this viewer included) is left alone.
             try:
+                lock_state = dataset_lock.probe(dataset_dir)[0]
+                skipped = {LockState.HELD_HERE: open_here, LockState.IN_USE: in_use,
+                           LockState.FOREIGN: foreign}.get(lock_state)
+                if skipped is not None:
+                    skipped.append(dataset_display_name(dataset_dir, root_path))
+                    continue
                 shutil.rmtree(dataset_dir)
                 removed.append(dataset_dir)
-                if viewer.session.dataset_path and dataset_dir == viewer.session.dataset_path:
-                    viewer.session.loader = None
-                    viewer.session.dataset_path = None
-                    viewer._reset_runtime_state()
-                    viewer._show_empty_state()
-            except OSError as exc:
+            except (OSError, LockUnavailableError) as exc:
                 failures.append(f"{dataset_dir.name}: {exc}")
-        summary = f"Removed {len(removed)} empty dataset folder(s)."
+        summary = with_skipped_datasets(f"Removed {len(removed)} empty dataset folder(s)", in_use,
+                                        foreign=foreign, open_here=open_here) + "."
         if failures:
             summary += f" Failed to remove {len(failures)} folder(s)."
-            QMessageBox.warning(viewer, "Cleanup", summary + "\n" + "\n".join(failures[:5]))
-        else:
-            QMessageBox.information(viewer, "Cleanup", summary)
+        show = QMessageBox.warning if failures or in_use or foreign or open_here else QMessageBox.information
+        show(viewer, "Cleanup", "\n".join([summary, *failures[:5]]))
         viewer.statusBar().showMessage(summary, 6000)
+
+    def _still_open(self, dataset_path: Optional[Path], title: str) -> bool:
+        """After a confirmation: False (and say so) if another dataset was opened meanwhile.
+
+        The "Open when it is free" poll already waits while a dialog is open
+        (ImageViewer._busy_with_open_dataset); this check also covers any other load that
+        runs while the question is asked, so a confirmed reset never acts on another dataset.
+        """
+        current = self.viewer.session.dataset_path
+        if current is not None and dataset_path is not None and same_folder(current, dataset_path):
+            return True
+        QMessageBox.information(self.viewer, title,
+                                MSG_DATASET_CHANGED_WHILE_ASKING)
+        return False
 
     def reset_dataset(self) -> None:
         viewer = self.viewer
         session = viewer.session
+        if session.collection is not None:
+            # A dataset only: the reset clears one dataset folder (trash, cache, calibration files)
+            # through its loader, so a collection's datasets are reset one by one, each opened on
+            # its own or from the workspace dialog.
+            QMessageBox.information(viewer, "Reset dataset", MSG_RESET_IS_PER_DATASET)
+            return
         if not session.loader or not session.dataset_path:
             QMessageBox.information(viewer, "Reset dataset", MSG_LOAD_DATASET_FIRST)
             return
@@ -214,6 +233,8 @@ class DatasetActions:
         if not ok or text.strip() != dataset_name:
             QMessageBox.information(viewer, "Reset dataset", "Confirmation text did not match. Reset cancelled.")
             return
+        if not self._still_open(dataset_path, "Reset dataset"):
+            return
         if not session.reset_dataset_pristine():
             QMessageBox.warning(viewer, "Reset dataset", "Could not reset dataset.")
             return
@@ -225,7 +246,8 @@ class DatasetActions:
         session = viewer.session
         state = viewer.state
         if not session.loader or not state.cache_data["marks"]:
-            return
+            return  # a dataset only (DatasetSession.delete_entries)
+        dataset_path = session.dataset_path
         count = len(state.cache_data["marks"])
         reply = QMessageBox.question(
             viewer,
@@ -235,6 +257,8 @@ class DatasetActions:
             QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
+            return
+        if not self._still_open(dataset_path, "Move to to_delete"):
             return
         task_id = "delete-selected"
         total = len(state.cache_data["marks"])
@@ -264,7 +288,7 @@ class DatasetActions:
                 format_move_failure(outcome.failed),
             )
         elif outcome.moved:
-            destination = session.loader.to_delete_dir if session.loader else "to_delete"
+            destination = session.loader.to_delete_dir if session.loader else get_config().to_delete_dir
             QMessageBox.information(
                 viewer,
                 "Moved successfully",
@@ -281,7 +305,7 @@ class DatasetActions:
             viewer.statusBar().showMessage("Deletion already in progress", 3000)
             return
         if not session.loader:
-            return
+            return  # a dataset only: the worker moves files through the dataset's loader
         marks = state.cache_data["marks"]
         targets = []
         for base, entry in marks.items():
@@ -300,17 +324,14 @@ class DatasetActions:
         if reply != QMessageBox.StandardButton.Yes:
             return
         total = len(targets)
-        # Check if any of these marks are auto (unified format)
-        is_auto = any(
-            isinstance(marks.get(base), dict) and marks[base].get("auto", False)
-            for base in targets
-        )
+        # Copies: the worker reads them off the GUI thread.
+        target_marks = {base: dict(marks[base]) for base in targets}
         self._ignore_delete_results = False
         self._delete_job_active = True
         viewer.setCursor(Qt.CursorShape.BusyCursor)
         viewer.statusBar().showMessage(f"Deleting {total} marked image(s)...", 0)
         updater = viewer.progress_tracker.start_task(self._delete_task_id, f"Deleting {total} images ({reason})", total)
-        worker = _DeleteByReasonWorker(session.loader, targets, reason, auto=is_auto)
+        worker = _DeleteByReasonWorker(session.loader, target_marks, reason)
         worker.signals.finished.connect(self._handle_delete_by_reason_finished)
         worker.signals.progress.connect(lambda done, overall: updater(done, overall))
         self._active_delete_worker = worker
@@ -347,7 +368,7 @@ class DatasetActions:
             QMessageBox.warning(viewer, "Move failed", format_move_failure(failed))
             viewer.statusBar().showMessage(f"Moved {len(moved)}; failed {len(failed)}", 8000)
         elif moved:
-            destination = session.loader.to_delete_dir if session.loader else "to_delete"
+            destination = session.loader.to_delete_dir if session.loader else get_config().to_delete_dir
             QMessageBox.information(viewer, "Moved successfully", format_move_success(len(moved), str(destination)))
             viewer.statusBar().showMessage(f"Moved {len(moved)} marked image(s) to {destination}", 5000)
         else:
@@ -415,64 +436,43 @@ class DatasetActions:
         """
         viewer = self.viewer
         collection = viewer.session.collection
+
+        def restore(child: DatasetSession) -> int:
+            if reason is None:
+                return child.restore_from_trash()
+            return child.restore_from_trash_by_reason(reason)
+
         held = viewer._hold_open_dataset([collection.path])
         written: List[Path] = []
-        restored_pairs = 0
         try:
-            for child_dir in collection.child_dirs.values():
-                child = DatasetSession()
-                if not child.load(child_dir):
-                    continue
-                if reason is None:
-                    restored = child.restore_from_trash()
-                else:
-                    restored = child.restore_from_trash_by_reason(reason)
-                if not restored:
-                    continue
-                restored_pairs += restored
-                written.append(child_dir)
-                payload = child.snapshot_cache_payload()
-                if payload:
-                    write_cache_payload(payload)
+            outcome = write_datasets(collection.child_dirs.values(), restore)
+            written = outcome.written + outcome.not_saved  # both changed: reload
         finally:
             viewer._finish_workspace_write(held, written)
-        if restored_pairs == 0:
-            QMessageBox.information(viewer, "Restore", no_restore_items_message(reason_label))
-            return
-        QMessageBox.information(viewer, "Restore", restored_pairs_message(restored_pairs, reason_label))
+        if outcome.changed == 0:
+            message = no_restore_items_message(reason_label)
+        else:
+            message = restored_pairs_message(outcome.changed, reason_label)
+        message = outcome.with_skipped(message, collection.path, separator="\n\n")
+        QMessageBox.information(viewer, "Restore", message)
 
-    def set_calibration_mark(self, base: str, enabled: bool, *, auto: Optional[bool] = None) -> bool:
-        """Set or clear calibration mark for a base.
-
-        Args:
-            base: Image base name
-            enabled: True to mark, False to unmark
-            auto: True if marking from auto-detection sweep, False for manual,
-                  None to preserve existing auto flag (default for UI toggle)
-
-        Returns:
-            True if state changed, False otherwise
-        """
+    def set_calibration_candidate(self, base: str, enabled: bool) -> bool:
+        """Make ``base`` a manual calibration candidate (and schedule its detection), or stop
+        it being one (and delete its corner file); return whether the state changed."""
         viewer = self.viewer
         state = viewer.state
         if enabled:
-            if base in state.calibration_marked:
+            if not state.set_calibration_candidate(base, True, origin=ORIGIN_MANUAL):
                 return False
-            # Use the state method that modifies cache_data directly
-            # Pass auto=False for manual marking (new mark), None preserves existing
-            state.set_calibration_mark(base, marked=True, auto=auto if auto is not None else False)
             viewer.defer_calibration_analysis(base, force=True)
             viewer.invalidate_overlay_cache(base)
-            state.refresh_calibration_entry(base)
             return True
-        if base not in state.calibration_marked:
+        if not state.is_calibration_marked(base):
             return False
         viewer.cancel_deferred_calibration(base)
-        # Use the state method that modifies cache_data directly
-        state.set_calibration_mark(base, marked=False)
+        state.set_calibration_candidate(base, False, origin=ORIGIN_MANUAL)
         # Delete corner file from disk when unmarking
         viewer.session.delete_corners(base)
-        state.remove_calibration_entry(base)
         viewer.statusBar().showMessage(calibration_removed_message(base), 3000)
         viewer.invalidate_overlay_cache(base)
         return True
@@ -489,8 +489,7 @@ class DatasetActions:
             if current in visited or not current.exists():
                 continue
             visited.add(current)
-            has_structure = any((current / name).is_dir() for name in ("lwir", "visible"))
-            if has_structure:
+            if has_channel_dir(current):
                 loader = DatasetLoader(str(current))
                 # The loader ignores to_delete/. A dataset whose pairs are all in the trash is not
                 # empty: deleting it would also delete the trashed images, labels and calibration.
@@ -499,63 +498,9 @@ class DatasetActions:
                 continue
             try:
                 for child in current.iterdir():
-                    if child.is_dir():
+                    if child.is_dir() and not is_reserved_dir_name(child.name):
                         stack.append(child)
             except OSError:
                 continue
         empty_dirs.sort()
         return empty_dirs
-
-    def _parse_calibration_payload(self, payload: Any) -> Tuple[Dict[str, Optional[Dict[str, Any]]], Optional[Dict[str, Any]]]:
-        matrices = {"lwir": None, "visible": None}
-        extrinsic: Optional[Dict[str, Any]] = None
-        if not isinstance(payload, dict):
-            return matrices, extrinsic
-        for key in matrices.keys():
-            section = payload.get(key)
-            if not isinstance(section, dict):
-                continue
-            camera = section.get("camera_matrix")
-            distortion = section.get("distortion")
-            if not is_matrix3x3(camera) or not is_distortion_vector(distortion):
-                continue
-
-            # Validated, now check None explicitly
-            if camera is None or distortion is None:
-                continue
-
-            matrices[key] = {
-                "camera_matrix": [
-                    [float(num) for num in row]
-                    for row in camera
-                ],
-                "distortion": [float(num) for num in distortion],
-            }
-        extrinsic_section = payload.get("extrinsic")
-        if isinstance(extrinsic_section, dict):
-            rotation = extrinsic_section.get("rotation")
-            translation = extrinsic_section.get("translation")
-            if is_matrix3x3(rotation) and is_vector3(translation):
-                # Check None explicitly
-                if translation is None:
-                    pass
-                else:
-                    extrinsic_data: Dict[str, Any] = {
-                        "rotation": rotation,
-                        "translation": [float(num) for num in translation],
-                    }
-                for key in ("essential_matrix", "fundamental_matrix"):
-                    matrix = extrinsic_section.get(key)
-                    if is_matrix3x3(matrix) and extrinsic_data is not None:
-                        extrinsic_data[key] = matrix
-                baseline = extrinsic_section.get("baseline") or extrinsic_section.get("baseline_mm")
-                if isinstance(baseline, (int, float)) and extrinsic_data is not None:
-                    extrinsic_data["baseline"] = float(baseline)
-                samples = extrinsic_section.get("samples")
-                if isinstance(samples, int) and extrinsic_data is not None:
-                    extrinsic_data["samples"] = samples
-                reproj = extrinsic_section.get("reprojection_error")
-                if isinstance(reproj, (int, float)) and extrinsic_data is not None:
-                    extrinsic_data["reprojection_error"] = float(reproj)
-                extrinsic = extrinsic_data
-        return matrices, extrinsic

@@ -1,73 +1,70 @@
-"""I/O functions for storing/loading calibration corners in individual files."""
+"""I/O functions for storing/loading calibration corners in individual files.
+
+A corner file may carry the ``provenance`` stamp of the detection that wrote it (GUI
+auto-search: sweep:chessboard; the chessboard CLI: cli); files written before provenance
+existed have none.
+
+Every function works on ONE dataset: corner files live in
+<dataset>/calibration/<local base>.yaml, where the local base is the image base inside that
+dataset (it keeps the image subfolder, e.g. "seq1/IMG_001"). Collection bases are resolved to
+their child dataset by the caller (Collection.resolve) before reaching this module.
+"""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from common.log_utils import log_debug
+from backend.dataset_layout import CHANNEL_DIR_NAMES
+from backend.services.worker_limits import WorkerLimits
+from common.log_utils import log_debug, log_warning
 from common.yaml_utils import load_yaml, save_yaml
+from config import get_config
 
 
-CALIBRATION_DIR = "calibration"
+def get_calibration_dir(dataset_dir: Path) -> Path:
+    """Get the corner-file directory of a dataset."""
+    return dataset_dir / get_config().calibration_corners_dir
 
 
-def get_calibration_dir(dataset_path: Path) -> Path:
-    """Get the calibration directory for a dataset."""
-    return dataset_path / CALIBRATION_DIR
+def get_corners_file(dataset_dir: Path, local_base: str) -> Path:
+    """Get the corner file of an image: <dataset_dir>/calibration/<local_base>.yaml.
 
-
-def get_corners_file(dataset_path: Path, image_base: str) -> Path:
-    """Get the file path for storing corners of a specific image.
-
-    For collections, image_base format is "child_dataset/IMG_001".
-    This will create: dataset_path/child_dataset/calibration/IMG_001.yaml
-
-    For simple datasets, image_base is just "IMG_001".
-    This will create: dataset_path/calibration/IMG_001.yaml
+    A nested base ("seq1/IMG_001") keeps its subfolder under calibration/.
     """
-    # Handle collections: save to child dataset's calibration folder
-    if "/" in image_base:
-        # e.g., "25-12-22_11-18/000949" → dataset_path/25-12-22_11-18/calibration/000949.yaml
-        child_dataset, filename = image_base.rsplit("/", 1)
-        child_dataset_path = dataset_path / child_dataset
-        calib_dir = child_dataset_path / CALIBRATION_DIR
-        return calib_dir / f"{filename}.yaml"
-    else:
-        # Simple case: dataset/calibration/IMG_001.yaml
-        calib_dir = get_calibration_dir(dataset_path)
-        return calib_dir / f"{image_base}.yaml"
+    return get_calibration_dir(dataset_dir) / f"{local_base}.yaml"
 
-
-# Channels that can have corners (findChessboardCornersSB output is already subpixel)
-CORNER_CHANNELS = ("lwir", "visible")
 
 
 def save_corners(
-    dataset_path: Path,
-    image_base: str,
+    dataset_dir: Path,
+    local_base: str,
     corners: Dict[str, Optional[List[List[float]]]],
     image_sizes: Optional[Dict[str, Tuple[int, int]]] = None,
+    provenance: Optional[Dict[str, str]] = None,
 ) -> None:
     """Save corners for a specific image to its individual file.
 
     Args:
-        dataset_path: Path to the dataset (or collection root)
-        image_base: Image base name (e.g., "IMG_001" or "child_dataset/IMG_001" for collections)
+        dataset_dir: Path to the dataset
+        local_base: Image base inside that dataset (e.g., "IMG_001" or "seq1/IMG_001")
         corners: Dict with corner keys:
             - "lwir": LWIR corners (list of [x, y])
             - "visible": Visible corners
         image_sizes: Optional dict with image sizes per channel:
             - "lwir": (width, height) of LWIR image
             - "visible": (width, height) of visible image
+        provenance: Stamp of the detection that found the corners (common.provenance.stamp);
+            None writes none (load_corners returns it under "provenance")
     """
-    corners_file = get_corners_file(dataset_path, image_base)
+    corners_file = get_corners_file(dataset_dir, local_base)
 
     # Create parent directory (including calibration dir)
     corners_file.parent.mkdir(parents=True, exist_ok=True)
 
     # Serialize corners (convert tuples to lists for YAML)
     serialized: Dict[str, Any] = {}
-    for channel in CORNER_CHANNELS:
+    for channel in CHANNEL_DIR_NAMES:
         corner_list = corners.get(channel)
         if corner_list is not None:
             serialized[channel] = [[float(x), float(y)] for x, y in corner_list]
@@ -78,13 +75,15 @@ def save_corners(
     # Add image sizes if provided
     if image_sizes:
         sizes_dict: Dict[str, List[int]] = {}
-        for ch in ("lwir", "visible"):
+        for ch in CHANNEL_DIR_NAMES:
             if ch in image_sizes and image_sizes[ch]:
                 sizes_dict[ch] = list(image_sizes[ch])
         if sizes_dict:
             serialized["image_size"] = sizes_dict
+    if provenance:
+        serialized["provenance"] = dict(provenance)
 
-    log_debug(f"💾 Saving corners for {image_base} in {dataset_path.name} → {corners_file.relative_to(dataset_path)}", "CORNERS")
+    log_debug(f"💾 Saving corners for {local_base} in {dataset_dir.name} → {corners_file.relative_to(dataset_dir)}", "CORNERS")
     lwir_count = len(serialized.get('lwir', []) or [])
     vis_count = len(serialized.get('visible', []) or [])
     log_debug(f"   LWIR: {lwir_count} corners, VIS: {vis_count} corners", "CORNERS")
@@ -92,21 +91,21 @@ def save_corners(
     save_yaml(corners_file, serialized)
 
 
-def load_corners(dataset_path: Path, image_base: str) -> Optional[Dict[str, Any]]:
+def load_corners(dataset_dir: Path, local_base: str) -> Optional[Dict[str, Any]]:
     """Load corners for a specific image from its individual file.
 
     Args:
-        dataset_path: Path to the dataset
-        image_base: Image base name (e.g., "IMG_001")
+        dataset_dir: Path to the dataset
+        local_base: Image base inside that dataset (e.g., "IMG_001" or "seq1/IMG_001")
 
     Returns:
-        Dict with corner keys ("lwir", "visible", etc.) and optionally "image_size".
-        Returns None if file doesn't exist.
+        Dict with corner keys ("lwir", "visible", etc.) and optionally "image_size" and
+        "provenance" (the stamp save_corners wrote). Returns None if file doesn't exist.
     """
-    corners_file = get_corners_file(dataset_path, image_base)
+    corners_file = get_corners_file(dataset_dir, local_base)
 
     if not corners_file.exists():
-        log_debug(f"📂 No corners file for {image_base} in {dataset_path.name}", "CORNERS")
+        log_debug(f"📂 No corners file for {local_base} in {dataset_dir.name}", "CORNERS")
         return None
 
     try:
@@ -117,7 +116,7 @@ def load_corners(dataset_path: Path, image_base: str) -> Optional[Dict[str, Any]
 
         # Deserialize corners (convert lists back to tuples)
         corners: Dict[str, Any] = {}
-        for channel in CORNER_CHANNELS:
+        for channel in CHANNEL_DIR_NAMES:
             corner_data = data.get(channel)
             if corner_data is None:
                 continue  # Skip None/missing channels
@@ -131,154 +130,81 @@ def load_corners(dataset_path: Path, image_base: str) -> Optional[Dict[str, Any]
         image_size_data = data.get("image_size")
         if isinstance(image_size_data, dict):
             image_sizes: Dict[str, Tuple[int, int]] = {}
-            for ch in ("lwir", "visible"):
+            for ch in CHANNEL_DIR_NAMES:
                 ch_size = image_size_data.get(ch)
                 if isinstance(ch_size, (list, tuple)) and len(ch_size) >= 2:
                     image_sizes[ch] = (int(ch_size[0]), int(ch_size[1]))
             if image_sizes:
                 corners["image_size"] = image_sizes
 
-        log_debug(f"📖 Loaded corners for {image_base} from {dataset_path.name}", "CORNERS")
+        provenance = data.get("provenance")
+        if isinstance(provenance, dict):
+            corners["provenance"] = dict(provenance)
+
+        log_debug(f"📖 Loaded corners for {local_base} from {dataset_dir.name}", "CORNERS")
         lwir_count = len(corners.get('lwir', []) or [])
         vis_count = len(corners.get('visible', []) or [])
         log_debug(f"   LWIR: {lwir_count} corners, VIS: {vis_count} corners", "CORNERS")
         return corners
 
     except Exception as e:
-        log_debug(f"❌ Failed to load corners for {image_base}: {e}", "CORNERS")
+        log_debug(f"❌ Failed to load corners for {local_base}: {e}", "CORNERS")
         return None
 
 
-def load_corners_for_dataset(dataset_path: Path) -> Dict[str, Dict[str, Optional[List[List[float]]]]]:
-    """Load all corners for all images in a dataset or collection.
+def load_corners_for_dataset(dataset_dir: Path) -> Dict[str, Dict[str, Optional[List[List[float]]]]]:
+    """Load the corners of every image of one dataset.
 
     Uses parallel I/O to speed up loading when many corner files exist.
 
     Args:
-        dataset_path: Path to the dataset or collection root
+        dataset_dir: Path to the dataset
 
     Returns:
-        Dict mapping base names to corner dicts {"lwir": [...], "visible": [...]}
+        Dict mapping local bases to corner dicts {"lwir": [...], "visible": [...]}
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     result: Dict[str, Dict[str, Optional[List[List[float]]]]] = {}
-    bases = list_images_with_corners(dataset_path)
+    bases = list_images_with_corners(dataset_dir)
     if not bases:
         return result
 
     def _load_one(base: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-        return base, load_corners(dataset_path, base)
+        return base, load_corners(dataset_dir, base)
 
-    # Cap workers so we don't overwhelm the OS file descriptors
-    workers = min(8, len(bases))
+    # File reads are I/O bound: use the lightweight in-flight limit
+    workers = min(WorkerLimits.calculate().signature_scan_inflight, len(bases))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_load_one, b): b for b in bases}
         for future in as_completed(futures):
             try:
                 base, corners = future.result()
-                if corners:
-                    result[base] = corners
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log_warning(f"Failed to load corners for {futures[future]} in {dataset_dir.name}: {exc}", "CORNERS")
+                continue
+            if corners:
+                result[base] = corners
 
     return result
 
 
-def delete_corners(dataset_path: Path, image_base: str) -> None:
+def delete_corners(dataset_dir: Path, local_base: str) -> None:
     """Delete the corners file for a specific image."""
-    corners_file = get_corners_file(dataset_path, image_base)
+    corners_file = get_corners_file(dataset_dir, local_base)
     if corners_file.exists():
-        log_debug(f"🗑️  Deleting corners file for {image_base} in {dataset_path.name}", "CORNERS")
+        log_debug(f"🗑️  Deleting corners file for {local_base} in {dataset_dir.name}", "CORNERS")
         corners_file.unlink()
 
 
-def list_images_with_corners(dataset_path: Path) -> List[str]:
-    """List all image bases that have corners stored.
+def list_images_with_corners(dataset_dir: Path) -> List[str]:
+    """List the local bases of one dataset that have a corner file.
 
-    For collections, recursively checks child datasets and returns bases in "child/IMG" format.
-    For simple datasets, returns flat list of image bases.
-
-    Returns:
-        List of image base names (e.g., ["IMG_001", ...] or ["child/IMG_001", ...])
+    Nested bases come back with their subfolder in posix form ("seq1/IMG_001").
     """
-    bases = []
-
-    # Check if this is a collection (has child datasets)
-    child_dirs = []
-    if dataset_path.is_dir():
-        for child in dataset_path.iterdir():
-            if child.is_dir() and (child / "lwir").is_dir() and (child / "visible").is_dir():
-                child_dirs.append(child)
-
-    if child_dirs:
-        # Collection: check each child dataset
-        for child_dir in child_dirs:
-            calib_dir = child_dir / CALIBRATION_DIR
-            if calib_dir.exists():
-                for file in calib_dir.glob("*.yaml"):
-                    if file.stem:
-                        bases.append(f"{child_dir.name}/{file.stem}")
-    else:
-        # Simple dataset: check local calibration dir
-        calib_dir = get_calibration_dir(dataset_path)
-        if calib_dir.exists():
-            for file in calib_dir.glob("*.yaml"):
-                if file.stem:
-                    bases.append(file.stem)
-
-    return sorted(bases)
-
-
-def clear_all_corners(dataset_path: Path) -> int:
-    """Delete all corner files for a dataset or collection.
-
-    For collections, clears corners from all child datasets.
-
-    Returns:
-        Number of files deleted
-    """
-    count = 0
-
-    # Check if this is a collection (has child datasets)
-    child_dirs = []
-    if dataset_path.is_dir():
-        for child in dataset_path.iterdir():
-            if child.is_dir() and (child / "lwir").is_dir() and (child / "visible").is_dir():
-                child_dirs.append(child)
-
-    if child_dirs:
-        # Collection: clear each child dataset
-        for child_dir in child_dirs:
-            calib_dir = child_dir / CALIBRATION_DIR
-            if calib_dir.exists():
-                for file in calib_dir.glob("*.yaml"):
-                    try:
-                        file.unlink()
-                        count += 1
-                    except Exception:
-                        pass
-                # Try to remove directory if empty
-                try:
-                    if not any(calib_dir.iterdir()):
-                        calib_dir.rmdir()
-                except Exception:
-                    pass
-    else:
-        # Simple dataset: clear local calibration dir
-        calib_dir = get_calibration_dir(dataset_path)
-        if calib_dir.exists():
-            for file in calib_dir.glob("*.yaml"):
-                try:
-                    file.unlink()
-                    count += 1
-                except Exception:
-                    pass
-            # Try to remove directory if empty
-            try:
-                if not any(calib_dir.iterdir()):
-                    calib_dir.rmdir()
-            except Exception:
-                pass
-
-    return count
+    calib_dir = get_calibration_dir(dataset_dir)
+    if not calib_dir.is_dir():
+        return []
+    return sorted(
+        file.relative_to(calib_dir).with_suffix("").as_posix()
+        for file in calib_dir.rglob("*.yaml")
+        if file.is_file()
+    )

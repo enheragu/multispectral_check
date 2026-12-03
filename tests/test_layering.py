@@ -1,4 +1,4 @@
-"""Layering guard (ratchet): backend must not depend 'up' on the frontend.
+"""Layering guard (ratchet): backend must not depend 'up' on the frontend, and common on neither.
 
 `backend/services` should not import `frontend.*` nor `PyQt6.QtWidgets` (UI widgets/
 dialogs). Imaging-only Qt (`QtGui`/`QtCore`: QPixmap/QPainter/QColor) is an accepted
@@ -13,6 +13,7 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 BACKEND = SRC / "backend"
+COMMON = SRC / "common"
 
 BASELINE = set()  # No known violations: backend/services is free of frontend/QtWidgets imports.
 
@@ -46,3 +47,17 @@ def test_baseline_does_not_contain_already_fixed_entries():
     assert not stale, (
         "These no longer violate — remove them from BASELINE:\n  " + "\n  ".join(sorted(stale))
     )
+
+
+# Any import of backend/frontend in common/, indented ones included (TYPE_CHECKING, inside functions).
+_COMMON_PATTERN = re.compile(r"^\s*(?:from|import)\s+(?:backend|frontend)\b", re.MULTILINE)
+
+
+def test_common_imports_neither_backend_nor_frontend():
+    # DESIGN_PHILOSOPHY section 1: common/ is usable from any layer.
+    offenders = sorted(
+        py.relative_to(SRC).as_posix()
+        for py in COMMON.rglob("*.py")
+        if _COMMON_PATTERN.search(py.read_text(encoding="utf-8"))
+    )
+    assert not offenders, "common/ importing backend or frontend:\n  " + "\n  ".join(offenders)

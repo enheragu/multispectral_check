@@ -19,33 +19,8 @@ import numpy as np
 
 from common.log_utils import log_debug, log_info
 
+from ..bbox_transform import bbox_iou
 from .base import ClassMapper, DetectionModel, DetectionResult, ModelInfo
-
-
-# ============================================================================
-# IoU helpers
-# ============================================================================
-
-def _bbox_to_xyxy(cx: float, cy: float, w: float, h: float) -> Tuple[float, float, float, float]:
-    """Convert normalised centre-format ``(cx, cy, w, h)`` to ``(x1, y1, x2, y2)``."""
-    x1 = cx - w / 2
-    y1 = cy - h / 2
-    return (x1, y1, x1 + w, y1 + h)
-
-
-def _iou(a: Tuple[float, ...], b: Tuple[float, ...]) -> float:
-    """Compute IoU between two ``(x1, y1, x2, y2)`` boxes."""
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    inter_x1 = max(ax1, bx1)
-    inter_y1 = max(ay1, by1)
-    inter_x2 = min(ax2, bx2)
-    inter_y2 = min(ay2, by2)
-    inter = max(0.0, inter_x2 - inter_x1) * max(0.0, inter_y2 - inter_y1)
-    area_a = (ax2 - ax1) * (ay2 - ay1)
-    area_b = (bx2 - bx1) * (by2 - by1)
-    union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
 
 
 # ============================================================================
@@ -58,8 +33,11 @@ class _MergedBox:
 
     schema_class_id: int
     class_name: str
-    xyxy: Tuple[float, float, float, float]
+    bbox: Tuple[float, float, float, float]  # normalised (cx, cy, w, h)
     best_confidence: float
+    # Phrase and inferred attributes of the best-scoring member
+    phrase: Optional[str] = None
+    attributes: Dict[str, Any] = field(default_factory=dict)
     source_models: List[str] = field(default_factory=list)
     _confidences: List[float] = field(default_factory=list)
 
@@ -70,12 +48,6 @@ class _MergedBox:
         for c in self._confidences:
             product *= (1.0 - c)
         return 1.0 - product
-
-    @property
-    def bbox_centre(self) -> Tuple[float, float, float, float]:
-        """Return ``(cx, cy, w, h)`` from internal xyxy."""
-        x1, y1, x2, y2 = self.xyxy
-        return ((x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1)
 
 
 # ============================================================================
@@ -90,14 +62,19 @@ class EnsembleDetector(DetectionModel):
     transparently.
 
     Fusion strategy:
-    1. Each sub-model's raw ``DetectionResult`` is mapped to **schema class IDs**
-       via its ``ClassMapper``.
-    2. Mapped results from all models are pooled.
-    3. Greedy IoU suppression merges overlapping boxes of the **same schema
-       class** and combines their confidences with noisy-OR.
+    1. Every sub-model runs at the same threshold: the explicit one, or the
+       ensemble default (the lowest sub-model default).
+    2. Each sub-model's raw ``DetectionResult`` is mapped to **schema class IDs**
+       via its ``ClassMapper``; the mapper's inferred attributes are added to
+       the detector's own (which win on conflict).
+    3. Mapped results from all models are pooled.
+    4. Greedy IoU suppression merges overlapping boxes of the **same schema
+       class** and combines their confidences with noisy-OR.  The fused box
+       keeps the phrase and attributes of its best-scoring member.
 
     Attributes:
         iou_threshold: IoU above which two same-class boxes are merged.
+        key: Factory key reported in ``ModelInfo.key``.
     """
 
     def __init__(
@@ -105,9 +82,11 @@ class EnsembleDetector(DetectionModel):
         models: Optional[List[Tuple[DetectionModel, ClassMapper]]] = None,
         *,
         iou_threshold: float = 0.50,
+        key: Optional[str] = None,
     ) -> None:
         self._models: List[Tuple[DetectionModel, ClassMapper]] = list(models or [])
         self.iou_threshold = iou_threshold
+        self.key = key
 
     # ------------------------------------------------------------------
     # Sub-model management
@@ -121,6 +100,19 @@ class EnsembleDetector(DetectionModel):
     def num_models(self) -> int:
         return len(self._models)
 
+    def configure_from_schema(self, config: Any) -> None:
+        """Set up the schema-dependent sub-models (Grounding DINO) for the label schema
+        *config*: their prompts and their identity mapper. The other sub-models (COCO
+        mapper) are kept as they are."""
+        models: List[Tuple[DetectionModel, ClassMapper]] = []
+        for detector, mapper in self._models:
+            configure = getattr(detector, "configure_from_schema", None)
+            if configure is not None:
+                configure(config)
+                mapper = ClassMapper.identity(detector.supported_class_ids)
+            models.append((detector, mapper))
+        self._models = models
+
     # ------------------------------------------------------------------
     # DetectionModel ABC
     # ------------------------------------------------------------------
@@ -130,22 +122,31 @@ class EnsembleDetector(DetectionModel):
         image: np.ndarray,
         confidence_threshold: Optional[float] = None,
     ) -> List[DetectionResult]:
-        """Run all sub-models and fuse results."""
+        """Run all sub-models at one threshold and fuse results."""
         if not self._models:
             return []
 
+        thr = (
+            self.default_confidence_threshold if confidence_threshold is None
+            else confidence_threshold
+        )
+
         # 1. Collect mapped detections from every sub-model ----------------
-        all_mapped: List[Tuple[DetectionResult, int, str]] = []
-        # Each element: (original_det, schema_class_id, model_name)
+        all_mapped: List[Tuple[DetectionResult, int, str, Dict[str, Any]]] = []
+        # Each element: (original_det, schema_class_id, model_name, attributes)
 
         for detector, mapper in self._models:
             model_name = detector.get_model_info().name
-            raw = detector.detect(image, confidence_threshold)
+            raw = detector.detect(image, thr)
             for det in raw:
                 schema_id = mapper.to_schema(det.class_id)
                 if schema_id is None:
                     continue  # unmappable class, skip
-                all_mapped.append((det, schema_id, model_name))
+                # The ensemble outputs schema IDs (identity mapper downstream),
+                # so the sub-model mapper's inferred attributes are applied here.
+                attrs = mapper.get_inferred_attrs(det.class_id)
+                attrs.update(det.attributes)
+                all_mapped.append((det, schema_id, model_name, attrs))
 
         log_debug(
             f"Ensemble: {len(all_mapped)} raw detections from "
@@ -164,12 +165,14 @@ class EnsembleDetector(DetectionModel):
             results.append(DetectionResult(
                 class_id=m.schema_class_id,
                 class_name=m.class_name,
-                bbox=m.bbox_centre,
+                bbox=m.bbox,
                 confidence=m.fused_confidence,
                 attributes={
+                    **m.attributes,
                     "source_models": m.source_models,
                     "multi_model": len(m.source_models) > 1,
                 },
+                phrase=m.phrase,
             ))
 
         log_debug(f"Ensemble: fused to {len(results)} detections")
@@ -177,7 +180,7 @@ class EnsembleDetector(DetectionModel):
 
     def _fuse(
         self,
-        mapped: List[Tuple[DetectionResult, int, str]],
+        mapped: List[Tuple[DetectionResult, int, str, Dict[str, Any]]],
     ) -> List[_MergedBox]:
         """Greedy IoU merge on mapped detections.
 
@@ -187,21 +190,22 @@ class EnsembleDetector(DetectionModel):
         """
         boxes: List[_MergedBox] = []
 
-        for det, schema_id, model_name in mapped:
-            det_xyxy = _bbox_to_xyxy(*det.bbox)
+        for det, schema_id, model_name, attrs in mapped:
             matched = False
 
             for mb in boxes:
                 if mb.schema_class_id != schema_id:
                     continue
-                if _iou(det_xyxy, mb.xyxy) >= self.iou_threshold:
+                if bbox_iou(det.bbox, mb.bbox) >= self.iou_threshold:
                     # Merge: keep the box with highest confidence,
                     # accumulate confidence list for noisy-OR.
                     mb._confidences.append(det.confidence)
                     if det.confidence > mb.best_confidence:
                         mb.best_confidence = det.confidence
-                        mb.xyxy = det_xyxy  # adopt tighter box
+                        mb.bbox = det.bbox  # adopt tighter box
                         mb.class_name = det.class_name
+                        mb.phrase = det.phrase
+                        mb.attributes = attrs
                     if model_name not in mb.source_models:
                         mb.source_models.append(model_name)
                     matched = True
@@ -211,8 +215,10 @@ class EnsembleDetector(DetectionModel):
                 boxes.append(_MergedBox(
                     schema_class_id=schema_id,
                     class_name=det.class_name,
-                    xyxy=det_xyxy,
+                    bbox=det.bbox,
                     best_confidence=det.confidence,
+                    phrase=det.phrase,
+                    attributes=attrs,
                     source_models=[model_name],
                     _confidences=[det.confidence],
                 ))
@@ -223,14 +229,28 @@ class EnsembleDetector(DetectionModel):
     # Metadata
     # ------------------------------------------------------------------
 
+    @property
+    def default_confidence_threshold(self) -> float:
+        """Lowest sub-model default, so no sub-model loses detections."""
+        return min(d.get_model_info().confidence_threshold for d, _ in self._models)
+
     def get_model_info(self) -> ModelInfo:
-        names = [d.get_model_info().name for d, _ in self._models]
+        infos = [d.get_model_info() for d, _ in self._models]
+        names = [i.name for i in infos]
+        # Revision/runtime are known only once every sub-model is loaded
+        revisions = [i.revision for i in infos if i.revision is not None]
+        runtimes = [i.runtime for i in infos if i.runtime is not None]
+        complete = len(revisions) == len(infos) and len(runtimes) == len(infos)
         return ModelInfo(
             name="ensemble(" + "+".join(names) + ")",
             version="1.0",
             source="ensemble",
-            confidence_threshold=0.0,
+            confidence_threshold=self.default_confidence_threshold,
             extra={"sub_models": names, "iou_threshold": self.iou_threshold},
+            key=self.key,
+            model_id="+".join(i.model_id or i.name for i in infos),
+            revision="+".join(revisions) if complete else None,
+            runtime=", ".join(dict.fromkeys(runtimes)) if complete else None,
         )
 
     @property

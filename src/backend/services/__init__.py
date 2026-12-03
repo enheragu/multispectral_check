@@ -1,33 +1,5 @@
-"""Service layer aggregation for calibration, overlays, labels, and signatures.
+"""Backend services: dataset sessions, caches, calibration, labels, overlays and scans.
 
-Provides convenience re-exports so callers can import the core viewer services from a single namespace.
-NOTE: UI services (CancelController, ProgressQueueManager, UiStateHelper) are now in frontend.services.ui
+The package imports nothing itself, so a headless module (calibration_corners_io,
+worker_limits) loads without the Qt-based services; import each service from its own module.
 """
-
-from .calibration import (
-    CalibrationController,
-    CalibrationDebugger,
-    CalibrationExtrinsicSample,
-    CalibrationExtrinsicSolver,
-    CalibrationSample,
-    CalibrationSolver,
-    DeferredCalibrationQueue,
-)
-from .labels import LabelService
-from .overlays import OverlayPrefetcher, OverlayWorkflow
-from .signatures import SignatureController, SignatureScanManager
-
-__all__ = [
-    "CalibrationController",
-    "CalibrationDebugger",
-    "CalibrationExtrinsicSample",
-    "CalibrationExtrinsicSolver",
-    "CalibrationSample",
-    "CalibrationSolver",
-    "DeferredCalibrationQueue",
-    "LabelService",
-    "OverlayPrefetcher",
-    "OverlayWorkflow",
-    "SignatureController",
-    "SignatureScanManager",
-]

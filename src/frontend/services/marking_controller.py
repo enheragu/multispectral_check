@@ -108,9 +108,9 @@ class MarkingController:
             calibration_action.setShortcut(QKeySequence(self.calibration_shortcut))
             calibration_action.setShortcutVisibleInContextMenu(True)
             calibration_action.setCheckable(True)
-            calibration_action.setChecked(base in self.state.calibration_marked)
+            calibration_action.setChecked(self.state.is_calibration_marked(base))
         reanalyze_action = None
-        if base in self.state.calibration_marked:
+        if self.state.is_calibration_marked(base):
             reanalyze_action = menu.addAction("Re-run calibration detection")
             if reanalyze_action is not None:
                 reanalyze_action.setShortcut(QKeySequence(RERUN_DETECTION_SHORTCUT))
@@ -150,7 +150,7 @@ class MarkingController:
                     self.apply_mark_reason(base, None)
                 return
         if chosen is calibration_action:
-            if self.dataset_actions.set_calibration_mark(base, calibration_action.isChecked()):
+            if self.dataset_actions.set_calibration_candidate(base, calibration_action.isChecked()):
                 self.invalidate_overlay_cache(base)
                 self.load_image_pair(base)
                 self.update_stats()
@@ -181,7 +181,7 @@ class MarkingController:
         if not self.has_images():
             return
         base = self.get_current_base()
-        if not base or base not in self.state.calibration_marked:
+        if not base or not self.state.is_calibration_marked(base):
             return
         self._rerun_calibration_detection(base)
 
@@ -214,9 +214,7 @@ class MarkingController:
         base = self.get_current_base()
         if not base:
             return
-        mark_entry = self.state.cache_data["marks"].get(base)
-        current_reason = mark_entry.get("reason") if isinstance(mark_entry, dict) else None
-        if current_reason == reason:
+        if self.state.get_mark_reason(base) == reason:
             # Toggle off: same reason pressed again
             self.apply_mark_reason(base, None)
         else:

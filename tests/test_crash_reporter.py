@@ -7,6 +7,8 @@ import zipfile
 
 from common import crash_reporter, log_utils
 from common.crash_reporter import build_crash_bundle, build_report_bundle
+from common.provenance import host_name
+from common.version_info import app_commit
 
 
 def _exc_info():
@@ -261,3 +263,60 @@ def test_lock_differences(tmp_path, monkeypatch):
     lines = crash_reporter._lock_differences(lock)
     assert lines[0] == "differences from requirements.lock: 1"
     assert lines[1].startswith("  pyyaml: installed ") and lines[1].endswith(", lock 0.0.1")
+
+
+def _close_log_file():
+    f = log_utils._LOG_FILE
+    log_utils._LOG_FILE = None
+    if f is not None:
+        f.close()
+
+
+def test_report_attaches_only_the_newest_cli_log(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    now = time.time()
+    older = _write_session(logs, "cli_autolabel_cli_20260101_000000.log", ["older run"])
+    os.utime(older, (now - 3600, now - 3600))
+    _write_session(logs, "cli_detect_chessboards_cli_20260101_010000.log", ["newer run"])
+    (logs / "cache.yaml").write_text("not a log\n")
+
+    bundle = build_report_bundle(tmp_path, "3.1.0", "c0ffee", reason="cli run")
+
+    with zipfile.ZipFile(bundle) as z:
+        names = set(z.namelist())
+    assert "cli_detect_chessboards_cli_20260101_010000.log" in names
+    assert older.name not in names
+    assert "cache.yaml" not in names
+
+
+def test_cli_log_is_never_a_session_log(tmp_path, monkeypatch):
+    """A CLI run writes no shutdown marker and must neither move latest.log nor make the next
+    GUI start report an unclean session."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    clean = _write_session(logs, "session_a.log", [
+        f"x Session log opened by pid {os.getpid()}", crash_reporter.SESSION_END_MARKER])
+    (logs / "latest.log").symlink_to(clean.name)
+    monkeypatch.setattr(crash_reporter, "_previous_unclean_log", None)
+    monkeypatch.setattr(log_utils, "_LOG_FILE", None)
+    try:
+        cli_log = crash_reporter.open_cli_log(tmp_path, "autolabel_cli")
+        log_utils.log_info("cli work, no end marker", "CLI")
+        _close_log_file()
+        assert cli_log.parent == logs and cli_log.name.startswith("cli_autolabel_cli_")
+        assert (logs / "latest.log").resolve() == clean.resolve()
+
+        crash_reporter.init_session_log(tmp_path)
+        assert crash_reporter.previous_session_unclean() is None
+    finally:
+        _close_log_file()
+
+
+def test_system_info_names_the_host():
+    info = crash_reporter._system_info("1.0.0", "abc")
+    assert f"host: {host_name()}" in info.splitlines()
+
+
+def test_app_commit_outside_a_checkout_is_empty(tmp_path):
+    assert app_commit(tmp_path) == ""

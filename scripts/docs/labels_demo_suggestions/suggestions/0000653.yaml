@@ -1,0 +1,27 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 4
+  suggestions:
+  - id: 1
+    class_id: '1'
+    bbox: [0.12248509377241135, 0.5812709927558899, 0.1632550209760666, 0.3391503393650055]
+    score: 0.5071890354156494
+    phrase: person
+    status: covered
+    covers: {label_id: 1, iou: 0.7578}
+  - id: 2
+    class_id: '6'
+    bbox: [0.061449941247701645, 0.6358112096786499, 0.11182449758052826, 0.18417423963546753]
+    score: 0.5028997659683228
+    phrase: dog
+    attributes: {type: dog, truncation: true}
+    status: covered
+    covers: {label_id: 2, iou: 0.6803}
+  - id: 3
+    class_id: '1'
+    bbox: [0.009284762665629387, 0.5148016810417175, 0.01779317669570446, 0.11394277215003967]
+    score: 0.3383544087409973
+    phrase: person
+    attributes: {truncation: true}
+    status: covered
+    covers: {label_id: 3, iou: 0.6687}

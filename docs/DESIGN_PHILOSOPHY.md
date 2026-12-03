@@ -38,8 +38,22 @@ These are the key decisions that make the codebase:
   - `crash_reporter.py`: session log, crash bundle on an unhandled exception, and on-demand report bundle
   - `ui_messages.py`: shared UI strings and message formatters
   - `cancel_controller.py`: `CancelController`, the registry of cancellable background tasks
+  - `provenance.py`: provenance stamps `{at, by, app_version, origin}` and the labeller name, the only source of who/when/how a value was set
+  - `opencv_runtime.py`: `disable_opencl()`, the process-wide OpenCV setup every entry point applies before cv2 is imported ([§10](#10-thread-safety--concurrency))
 
 **Rule**: `common/` holds modules with no Qt widgets and no imports from `backend` or `frontend`, so any layer can use them, whichever uses them today. Code that depends on backend services goes in `backend/utils/`.
+
+**One owner per rule**: each rule that several paths need (GUI, workspace worker, CLI) lives in one backend module, and every path calls it. Do not re-implement a rule next to its caller:
+- `backend/dataset_layout.py`: what is a dataset, a collection or a reserved folder name, the one walk that lists the datasets below a folder (any depth; a dataset with child datasets is a collection), and the `<child>/<base>` names of a collection.
+- `backend/services/calibration/calibration_resolver.py`: which calibration a dataset uses (own → nearest collection → workspace default, as a whole from one source), and the only parser of the calibration files ([CALIBRATION.md](CALIBRATION.md#calibration-source)).
+- `backend/dataset_loader.py::read_image_file`, reached through the image source's `read_image`: every image read ignores the EXIF orientation, so pixel coordinates (corners, boxes, sizes) are in the stored frame everywhere, as in the viewer.
+- `backend/services/labels/bbox_transform.py`: box geometry (IoU, edges, corners) and `DisplayMapping`, the one mapping between the stored frame and the frame the viewer shows, for drawing, hit-testing and editing labels.
+- `backend/services/labels/label_service.py`: every label change and every suggestion review, for the GUI and the CLI.
+- `backend/services/labels/suggestion_store.py`: the only code that knows the suggestion files and the autolabel run registry ([§9](#9-cache-files--persistence)).
+- `backend/services/labels/autolabel_runner.py`: the batch autolabel loop (scope, per-dataset lock, per-image errors, cancel), shared by *Run labelling on dataset…* and `scripts/autolabel_cli.py`.
+- `backend/utils/cli.py`: what every command-line tool shares (targets, options, lock skips, Ctrl+C, exit codes, log file); a `scripts/*_cli.py` only adds its own arguments and per-dataset work.
+- `common/provenance.py`: every provenance stamp (labels, autolabel runs, marks, delete records, calibration candidates, corner files, solves, exports).
+- `backend/services/dataset_lock.py`: which process may write a dataset ([§10](#10-thread-safety--concurrency)).
 
 **Type Safety**: Backend has stricter type checking (mypy.ini). Frontend is more permissive due to Qt complexity.
 
@@ -52,7 +66,7 @@ These are the key decisions that make the codebase:
 **Solution**: `cache_data` dict is the only mutable source of truth. The full schema is defined once in `viewer_state.py::_empty_cache_data()` (marks, reason_counts, calibration, reproj_errors, extrinsic_errors, overrides, archived, sweep_flags, plus runtime-only `_`-prefixed fields). Read it there, and do not duplicate it:
 ```python
 cache_data = {
-    "marks": {},           # Dict[str, Dict] - base → {reason: str, auto: bool}
+    "marks": {},           # Dict[str, Dict] - base → {reason: str, auto: bool, provenance: stamp}
     "overrides": set(),    # Set[str] in memory, List in YAML
     "calibration": {},     # Nested dict with results, outliers, etc.
     # ... see viewer_state.py::_empty_cache_data() for the full set
@@ -66,15 +80,18 @@ marks:
   base_001:
     reason: duplicate
     auto: true
+    provenance: {at: '2026-12-01T12:10:00+01:00', by: alice@lab, app_version: 0.12.0, origin: 'sweep:duplicates'}
   base_002:
     reason: blurry
     auto: false
+    provenance: {at: ..., by: ..., app_version: ..., origin: manual}
 ```
 
 **Rules**:
 - Properties are **read-only views** computed from cache_data
-- To modify: access `cache_data` directly, NEVER through properties
-- **Set↔List conversion only through `backend/utils/cache.py`**: `_normalize_dataset_entry()` (List→Set on load) and `serialize_dataset_entry()` (Set→List on save), built on `overrides_from_yaml()` and `overrides_to_yaml()`. Code that converts elsewhere (such as the dataset entry kept in the global cache) calls these helpers.
+- To modify: change `cache_data`, NEVER through properties. `ViewerState` is the **only writer** of `marks`, `overrides` and `calibration` (calibration entries change through the pure transitions of `calibration/calibration_entries.py`), with `backend/utils/cache.py` at the YAML boundary; `tests/test_single_write_point.py` enforces it
+- Marks: an automatic mark never replaces an existing mark, and a manual one replaces any. Removing one image's mark by hand records an override, so later sweeps skip that image; a bulk untag is a reset and records none
+- **Set↔List conversion only through `backend/utils/cache.py`**: `normalize_dataset_entry()` (List→Set on load) and `serialize_dataset_entry()` (Set→List on save), built on `overrides_from_yaml()` and `overrides_to_yaml()`. Code that converts elsewhere (such as the dataset entry kept in the global cache) calls these helpers.
 - mypy flags an assignment to a read-only property. It does not catch in-place changes to the dict or set that a property returns.
 
 ---
@@ -88,13 +105,14 @@ marks:
 - ✅ Files: the dataset-level files listed in [§9](#9-cache-files--persistence)
 
 **Collection** (mid level):
-- ✅ Aggregates child data with namespacing (`child/base`)
+- ✅ Aggregates child data with namespacing (`child/base`), entries verbatim (overrides and fields it does not know included)
 - ✅ Distributes changes back to children
-- ❌ Does NOT have its own cache, does NOT produce data
+- ✅ May hold the calibration solved at its root, which its datasets inherit (`calibration_resolver`)
+- ❌ Does NOT have its own cache, does NOT produce marks or labels
 
 **Workspace** (high level):
-- ✅ Unified view, coordinates sweeps
-- ✅ Files: workspace settings and the label schema at the workspace root ([§9](#9-cache-files--persistence))
+- ✅ Unified view, coordinates sweeps; its datasets are `dataset_layout.discover_workspace()`'s, at any depth
+- ✅ Files: workspace settings (with the default calibration) and the label schema at the workspace root ([§9](#9-cache-files--persistence))
 - ❌ Does NOT modify child data directly
 
 **Implementation**: See `backend/services/collection.py` which encapsulates all aggregation/distribution logic.
@@ -235,7 +253,8 @@ def process_data(obj: Optional[Foo]) -> Result:
 **Conversion at boundaries**:
 - Memory: Set[str] (efficiency in lookups)
 - YAML: List[str] (serializable)
-- Conversion only through the `backend/utils/cache.py` helpers: `_normalize_dataset_entry()` (load), `serialize_dataset_entry()` (save), and `overrides_from_yaml()` / `overrides_to_yaml()` where another module needs it
+- Conversion only through the `backend/utils/cache.py` helpers: `normalize_dataset_entry()` (load), `serialize_dataset_entry()` (save), and `overrides_from_yaml()` / `overrides_to_yaml()` where another module needs it
+- Round trip: load and save keep every key they do not know (fields written by a newer version), in the entries and in each mark and calibration entry. Only the obsolete keys of very old files are dropped
 
 ---
 
@@ -245,14 +264,23 @@ def process_data(obj: Optional[Foo]) -> Result:
 - Global app cache: `~/.config/multispectral_viewer/cache.yaml` (preferences and recently opened datasets)
 - Workspace root: `.workspace_config.yaml` (workspace settings), `labels_config.yaml` (label schema of the workspace)
 - Dataset level: `.image_labels.yaml` (marks, calibration flags), `.summary_cache.yaml` (stats, sweep_flags), `.labels_summary_cache.yaml` (label counts)
-- Labels: `labels/{lwir,visible}/{base}.yaml` (one file per image and channel)
+- Labels: `labels/{lwir,visible}/{base}.yaml` (one file per image and channel, only labels a person validated: `reviewed` or `manual`), `labels/suggestions/{base}.yaml` (the detector suggestions of one image, both channels in one file: never per-channel folders, so the folder cannot look like a dataset; `suggestions` is also a reserved name), `labels/autolabel_runs.yaml` (the autolabel run registry, outside `suggestions/` so clearing the suggestions never removes a run that a label cites)
 - Calibration: `calibration/*.yaml` (corners, image_sizes), `calibration_intrinsic.yaml`, `calibration_extrinsic.yaml` (clean, exportable)
 - Calibration cache: `.calibration_errors_cached.yaml` (intrinsic per-view errors and stereo per-pair errors, hidden), `.calibration_report_cache.yaml` (plot data for the calibration report, hidden)
-- Stereo alignment: `.stereo_alignment.yaml` (the active LWIR→visible alignment, written for external tools and never read back by the GUI)
+- Stereo alignment: `.stereo_alignment.yaml` (the active LWIR→visible alignment, written for external tools and never read back by the GUI; at a collection root only while every child resolves to the same calibration; `generated` stamp and the `calibration` record, as `.export_info.yaml`)
+- Concurrency: `.dataset.lock` (the per-dataset lock file, [§10](#10-thread-safety--concurrency); permanent, emptied when the dataset is free, so the folder's mtime does not change on every open), `.image_labels.yaml.conflict-<time>[-n]` (hidden copy of a save refused because the file changed on disk; never read back)
+
+**Atomic writes**: `save_yaml()` writes to a hidden `.<name>.<pid>.<thread>.tmp` file in the same folder, fsyncs it and renames it onto the target, so a reader never sees a partial file and a crash leaves the previous version. Every YAML write goes through it.
+
+**Write only on change**: opening a dataset or collection writes nothing unless loading changed its state, and a collection saves only the children whose entry differs from their file. Derived files (summary cache, `.stereo_alignment.yaml`) are rewritten only when their content changed, compared without the write metadata (`yaml_utils.without_metadata()`). Browsing never rewrites files that another machine may have open.
 
 **Separation principle**: Clean calibration files (exportable to other tools) vs hidden cache files (GUI/debug data).
 
-**Dirty Tracking**: `session.mark_cache_dirty()` → `snapshot_cache_payload()` → async `write_cache_payload()`
+**Dirty Tracking**: `session.mark_cache_dirty()` → `snapshot_cache_payload()` → async `write_cache_payload()`. A collection saves through `DatasetSession.distribute_to_children()` instead: each child writes its own cache, and conflicts are reported from the returned save outcomes.
+
+**Provenance**: every value set by a person, a sweep, a detector or a tool carries a stamp from `common/provenance.py`, `{at, by, app_version, origin}`: a local time with UTC offset, the labeller name or `user@host`, the app version, and `origin` (`manual`, `detector`, `propagation`, `cli`, or `sweep:<name>`, such as `sweep:duplicates` or `sweep:chessboard`). It is on each label (`provenance.created`, `provenance.modified`, and `provenance.suggestion`: a self-contained copy of the suggestion it came from, with its run id, model `model`/`model_id`/`model_revision`/`runtime` (the run record in `autolabel_runs.yaml` holds the same values as `model: {key, id, revision, runtime}`), schema `config`, score, phrase, `generated` and `review`), on the label file header (`app_version`, `schema_version`, `last_updated`), on each autolabel run, on each mark, delete record (`deleted`, plus the mark it removed), calibration entry (`provenance.candidate`, `.detection`, `.outlier.<channel>`) and corner file, and on the calibration files (`provenance`; the extrinsic also records `intrinsic_ref`, the intrinsic file it was solved with). Data written before provenance existed keeps none: dates are never invented, and a missing stamp counts as automatic (`is_manual()`). Versions before 0.12.0 do not know these fields and remove them if they save the file, so every machine that opens the dataset must be updated first.
+
+**Labels** are not in `cache_data`: every label change is written at once through `LabelService` → `LabelStorage`, whose read cache is checked against the file's stamp. A label file that cannot be read raises on every access and is never overwritten. Detector output never goes into a label file: it is stored as suggestions (`SuggestionStore`), and a person's accept turns one into a `reviewed` label through one transition (`LabelService._promote`). A suggestion or registry file that cannot be read is never overwritten either.
 
 ---
 
@@ -262,13 +290,20 @@ def process_data(obj: Optional[Foo]) -> Result:
 - `_CACHE_WRITE_LOCK` (`cache_writer.py`): serializes disk writes
 - `WorkspaceCacheCoordinator._lock`: protects the dirty_datasets set
 - `progress_lock`: shared counters during sweeps
+- **Between processes**: `dataset_lock.py`, an exclusive `flock` on each dataset's `.dataset.lock`, with the holder (tool, pid, host, user, app version, start time) written into the file. It is reentrant within a process, taken in `DatasetSession.load()`/`load_collection()` (a collection locks every child, all or nothing) and in the batch runners (autolabel, chessboard detection, workspace operations), which skip and report the datasets they cannot lock. The kernel releases it when the process dies; a holder from another host (a copied file) is refused unless taken over explicitly. Local disks only
+- **Stamp rule**: a dataset cache file is saved only if its stamp (inode, mtime, size) is still the one its holder read, or this process's own last write of it (`cache_service.save_dataset_cache_file`). Otherwise the file is kept, the save goes to a conflict copy, and that holder saves nothing more until it reads the file again. A label file's read cache is checked against its stamp in the same way, so a file another program rewrote is read again before the next change
 
 **Patterns**:
-- Per-image calibration detection and the signature and quality scans run on QThreadPool-based controllers (`BaseQueueController`, `IndexedQueueController`). Per-image detection has its own pool (`ThreadPoolManager.calibration_pool`).
+- Per-image calibration detection and the signature and quality scans run on QThreadPool-based controllers (`BaseQueueController` subclasses). The signature and quality scans share `PairChannelTask`/`PairChannelController` (`backend/services/pair_channel_task.py`), which classify a failed image vs a crash once; each subclass only computes one channel's result. Their GUI managers share the sweep tracking (pending/failed images, progress, cancellation, end of the sweep) in `PairSweepManager` (`backend/services/pair_sweep_manager.py`); each manager only applies its results and says what the end of its sweep does. Per-image detection has its own pool (`ThreadPoolManager.calibration_pool`).
 - A `ThreadPoolExecutor` runs the chessboard enhancers ([CALIBRATION.md](CALIBRATION.md)), the workspace scan, and the workspace sweeps. Some short bounded jobs also use one, such as the two channels of the intrinsic solve, the loading of corner files, and the workspace reset.
-- `max_workers` sized by CPU cores and operation type (I/O vs CPU-bound), from `WorkerLimits` in `thread_pool_manager.py`
+- `max_workers` sized by CPU cores and operation type (I/O vs CPU-bound), from `WorkerLimits` in `worker_limits.py` (Qt-free, shared with the CLIs)
 - DatasetSession: one instance per thread, NEVER shared
 - `as_completed()` to process results as they arrive
+- A background task reaches the GUI only through Qt signals of an object that lives on the GUI thread (`QTimer.singleShot` from a pool thread never fires: that thread has no event loop). GUI-only objects (`QPixmap`, widgets) are never built in workers
+- Cancellation: a cancelled task stops between its stages (the chessboard detection checks its cancel event between stages, `DetectionCancelled`). The viewer's close cancels its tasks (the controllers' queues, the solvers, the sweeps and labelling run, and the runnables it keeps in `_background_jobs`; its cancel handlers are not the list, since `CancelController.clear()` drops them while a task runs on) and then waits for its pools with no time cap, so no task runs on into interpreter shutdown, where Python refuses new `ThreadPoolExecutor` work. A long task must therefore be cancellable; only short ones (the workspace scan, a cache write) are waited for as they are
+- `BaseQueueController` starts at most one task per key: a forced re-run of a running key waits in the queue, and a cancelled task that finishes late only removes itself from the running set (after `cancel_all()` a cancelled task may still be finishing while the newer one of its key runs)
+
+**OpenCV runs on the CPU only**: OpenCL (OpenCV's transparent GPU path) is off for the whole process. `common/opencv_runtime.py::disable_opencl()` sets `OPENCV_OPENCL_RUNTIME=disabled` before cv2 is first imported, and every entry point calls it first: `main.py`, the CLIs (by importing `backend/utils/cli.py` before anything else), `scripts/docs/capture_screenshots.py` and `tests/conftest.py`. `cv2.ocl.setUseOpenCL(False)` is not enough: it only applies to the calling thread. Two reasons. The GPU belongs to other jobs (a training, the labelling detector), and with OpenCL on, `findChessboardCornersSB` copied a crop of a larger image to the device and back as a buffer that ran past the end of the image, corrupting the heap (a rare crash during the chessboard search). As a second guard, the SB detectors only get contiguous images (`_sb_input` in `backend/utils/calibration.py`).
 
 **Progress Tracking**: two tqdm levels (one workspace bar plus one bar per dataset). Each dataset bar takes a free position from a fixed pool, so the bars do not overlap.
 
@@ -281,6 +316,8 @@ def process_data(obj: Optional[Foo]) -> Result:
 **Pattern**: Workspace/Collection delegates → Dataset executes → Self-marks flags
 
 **Handler Registry**: One DatasetHandler per path, persists in memory for reuse.
+
+**Pending improvement**: the workspace sweeps and the workspace reset run in the background worker, but the workspace untag, delete and restore by reason still run on the UI thread. Moving them to the worker changes the UX (the open dataset is closed and reopened while they run) and is left for later.
 
 ---
 
@@ -347,9 +384,23 @@ def reason_counts(self) -> Dict[str, int]:
 | Scan workspace | `workspace_inspector.py` | backend/services | `scan_workspace()` |
 | Parallel tasks | `thread_pool_manager.py` | backend/services | `get_thread_pool_manager()` |
 | Cache write | `cache_writer.py` | backend/services | `write_cache_payload()` |
-| Set↔List conversion | `cache.py` | **backend/utils/** | `_normalize_dataset_entry()`, `serialize_dataset_entry()`, `overrides_from_yaml()`, `overrides_to_yaml()` |
-| YAML load/save | `yaml_utils.py` | **common/** | `load_yaml()`, `save_yaml()`, `get_metadata_fields()` |
+| Set↔List conversion | `cache.py` | **backend/utils/** | `normalize_dataset_entry()`, `serialize_dataset_entry()`, `overrides_from_yaml()`, `overrides_to_yaml()` |
+| YAML load/save | `yaml_utils.py` | **common/** | `load_yaml()`, `save_yaml()` (atomic), `get_metadata_fields()`, `without_metadata()` (rewrite only when the content changed) |
 | Handler registry | `handler_registry.py` | backend/services | `get_handler_registry()` |
 | Delete reasons | `reasons.py` | **common/** | `REASON_*` constants |
+| Datasets, collections, reserved names | `dataset_layout.py` | **backend/** | `is_dataset_dir()`, `iter_dataset_dirs()`, `discover_workspace()`, `namespaced_base()`, `split_namespaced_base()` |
+| Read an image | `dataset_loader.py` | **backend/** | the source's `read_image()` (`DatasetLoader`, `Collection`); `read_image_file()` for files outside a dataset. EXIF orientation ignored |
+| Mark and calibration writes | `viewer_state.py`, `calibration_entries.py` | backend/services | `set_mark_reason()`, `apply_auto_marks()`, `remove_marks()`; calibration entry transitions. The only writers |
+| Which calibration a dataset uses | `calibration_resolver.py` | backend/services/calibration | `resolve_calibration()`, `load_calibration()`; `CalibrationResolution.record()` for derived outputs |
+| Dataset lock | `dataset_lock.py` | backend/services | `acquire()`, `acquire_or_skip()`; `DatasetSession.load()` takes it |
+| Dataset cache save (stamp rule) | `cache_service.py` | backend/services | `load_dataset_cache_file()`, `save_dataset_cache_file()` |
+| Box geometry, display mapping | `bbox_transform.py` | backend/services/labels | `bbox_iou()`, `bbox_touches_edge()`, `DisplayMapping`, `project_bbox_with_homography()` |
+| Label changes | `label_service.py` | backend/services/labels | `LabelService` (one per app session, id-addressed API) |
+| Suggestions and review | `label_service.py` | backend/services/labels | `suggest()` under `begin_run()`/`end_run()`, `accept()`, `accept_edited()`, `reject()`, `clear_suggestions()`, `is_outdated()`, `prune_runs()` |
+| Suggestion files, run registry | `suggestion_store.py` | backend/services/labels | `SuggestionStore` (written only through `LabelService`; the label summary reads its `review_counts()`) |
+| Batch autolabel (GUI and CLI) | `autolabel_runner.py` | backend/services/labels | `plan_autolabel()` (read-only), `run_autolabel()` |
+| Provenance stamps | `provenance.py` | **common/** | `stamp()`, `sweep_origin()`, `set_labeller()`, `is_manual()`, `now_iso()` |
+| Command-line tools | `cli.py` | **backend/utils/** | `build_parser()`, `configure()`, `resolve_targets()`, `cancel_event()`, `exit_code()`, `run()` |
+| Worker counts | `worker_limits.py` | backend/services | `WorkerLimits.calculate()` (Qt-free, shared with the CLIs) |
 
 ---

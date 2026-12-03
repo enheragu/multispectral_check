@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 from PyQt6.QtCore import (QObject, QRunnable, Qt, QThreadPool, QTimer,
                           pyqtSignal)
@@ -20,24 +20,39 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                              QPlainTextEdit, QPushButton, QSizePolicy,
                              QStackedWidget, QTableWidget, QTableWidgetItem,
                              QVBoxLayout, QWidget)
-from tqdm import tqdm
 
-from backend.services.cache_writer import write_cache_payload
-from backend.services.dataset_session import DatasetSession
+from backend.dataset_layout import discover_workspace, is_dataset_dir
+from backend.services.cache_service import SAVE_WRITTEN
+from backend.services.dataset_session import (LOCKED_OUT, DatasetSession, DatasetsWriteOutcome,
+                                              DatasetWriteOutcome, DatasetWriteStatus,
+                                              write_dataset)
 from backend.services.patterns.pattern_matcher import PatternMatcher
+from backend.services.progress_reporter import NestedProgress
 from backend.services.progress_tracker import ProgressTracker
+from backend.services.thread_pool_manager import get_thread_pool_manager
 from backend.services.workspace_cache_coordinator import get_cache_coordinator
 from backend.services.workspace_inspector import (WorkspaceDatasetInfo,
+                                                  load_labels_total,
                                                   save_dataset_note,
                                                   scan_workspace)
 from backend.services.workspace_manager import WorkspaceManager
 from common.log_utils import log_debug, log_error, log_info, log_perf, log_warning
-from common.ui_messages import reset_warning_message
+from common.ui_messages import (dataset_display_name, dataset_skipped_label, lock_unavailable_message,
+                                note_not_saved_message, reset_warning_message)
 from config import REPO_URL, get_config
 from frontend.resources import icon_path
 from frontend.widgets import style
 
 GETTING_STARTED_URL = f"{REPO_URL}/blob/main/docs/GETTING_STARTED.md"
+
+# Terminal bars of the workspace sweep: a fixed 30-char bar and no rate/postfix, so long
+# "collection/dataset" labels still leave room for the bar.
+SWEEP_BAR_NCOLS = 120
+SWEEP_BAR_FORMAT = "{desc} {percentage:3.0f}%|{bar:30}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]"
+SWEEP_LABEL_MAX_WIDTH = 50  # labels are padded to the longest one, up to this width
+SWEEP_LABEL_PADDING = 2
+SWEEP_DATASET_BAR_MININTERVAL = 0.5  # seconds between redraws of a per-dataset bar
+LABELS_COLUMN = 5  # index of the "Labels" column of the workspace table
 
 
 class _ScanSignals(QObject):
@@ -63,16 +78,59 @@ class _ScanWorker(QRunnable):
             pass
 
 
+class _LabelsTotalsSignals(QObject):
+    finished = pyqtSignal(object)  # {dataset folder: label total}
+
+
+class _LabelsTotalsWorker(QRunnable):
+    """Derive the label totals that WorkspaceManager.scan_workspace found uncached.
+
+    load_labels_total reads every label YAML of such a dataset (and writes its summary
+    cache), too slow for the UI thread where the scan runs.
+    """
+
+    def __init__(self, dataset_dirs: List[Path]) -> None:
+        super().__init__()
+        self.dataset_dirs = list(dataset_dirs)
+        self.signals = _LabelsTotalsSignals()
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Stop before the next dataset; a cancelled worker reports nothing."""
+        self._cancelled = True
+
+    def run(self) -> None:
+        totals: Dict[Path, int] = {}
+        for path in self.dataset_dirs:
+            if self._cancelled:
+                return
+            totals[path] = load_labels_total(path)
+        try:
+            self.signals.finished.emit(totals)
+        except RuntimeError:
+            # Panel may be gone; ignore late emission
+            pass
+
+
 class _SweepSignals(QObject):
     progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal(int, int, int, int, int, int, int)
+    # total, restored, deleted, duplicates, blurry, motion, patterns, one "dataset: error"
+    # line per dataset whose sweeps failed or were incomplete, and the DatasetsWriteOutcome
+    # of the datasets written, skipped (locked) or not saved
+    finished = pyqtSignal(int, int, int, int, int, int, int, list, object)
     failed = pyqtSignal(str)
 
 
 class _ResetSignals(QObject):
     progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal(int, int)
+    # success, failures, and the DatasetsWriteOutcome of the datasets reset or skipped (locked)
+    finished = pyqtSignal(int, int, object)
     failed = pyqtSignal(str)
+
+
+def _reset_pristine(session: DatasetSession) -> int:
+    """write_dataset operation of a reset: 1 when it was done (it leaves nothing to save)."""
+    return 1 if session.reset_dataset_pristine() else 0
 
 
 class _WorkspaceSweepWorker(QRunnable):
@@ -110,7 +168,7 @@ class _WorkspaceSweepWorker(QRunnable):
             log_error(f"Workspace sweep failed:\n{traceback.format_exc()}", "WorkspaceSweep")
             try:
                 self.signals.failed.emit(str(exc))
-                self.signals.finished.emit(0, 0, 0, 0, 0, 0, 0)
+                self.signals.finished.emit(0, 0, 0, 0, 0, 0, 0, [], DatasetsWriteOutcome())
             except RuntimeError:
                 pass
 
@@ -119,21 +177,15 @@ class _WorkspaceSweepWorker(QRunnable):
         from backend.services.batch_operations import (
             SweepConfig, run_sweeps_on_session, BatchSweepResult
         )
-        from backend.services.cache_writer import write_cache_payload
 
         sweep_start = time.perf_counter()
-        infos = scan_workspace(self.workspace_dir)
-
-        # Collect all leaf dataset paths (children of collections + standalone)
-        dataset_paths: List[Path] = []
-        for info in infos:
-            if not info.is_collection:
-                dataset_paths.append(info.path)
+        layout = discover_workspace(self.workspace_dir)
+        dataset_paths = layout.dataset_dirs()
 
         total_datasets = len(dataset_paths)
         if total_datasets == 0:
             try:
-                self.signals.finished.emit(0, 0, 0, 0, 0, 0, 0)
+                self.signals.finished.emit(0, 0, 0, 0, 0, 0, 0, [], DatasetsWriteOutcome())
             except RuntimeError:
                 pass
             return
@@ -162,170 +214,88 @@ class _WorkspaceSweepWorker(QRunnable):
         # Thread-safe progress tracking
         progress_lock = Lock()
         datasets_completed = 0
-        any_payload_saved = False
+        writes = DatasetsWriteOutcome()  # written, skipped (locked) and not saved datasets
 
-        # Build dataset path to collection name mapping
-        dataset_to_collection: Dict[str, str] = {}
-        for info in infos:
-            if info.is_collection:
-                for child in info.children:
-                    dataset_to_collection[str(child.path)] = info.name
+        # Dataset path to collection name, for the "collection/dataset" bar labels
+        dataset_to_collection: Dict[Path, str] = {
+            child: name for name, children in layout.collections.items() for child in children
+        }
 
-        # Pool of positions for nested tqdm bars (1 to max_workers)
-        max_workers = max(2, min(4, (os.cpu_count() or 2) // 2))
-        position_pool: List[int] = list(range(1, max_workers + 1))
-        position_lock = Lock()
+        def dataset_label(path: Path) -> str:
+            collection_name = dataset_to_collection.get(path)
+            return f"{collection_name}/{path.name}" if collection_name else path.name
 
-        # Calculate max label width for alignment (find longest collection/dataset name)
-        max_label_len = max(
-            (len(f"{dataset_to_collection.get(str(p), '')}/{p.name}" if dataset_to_collection.get(str(p)) else p.name)
-             for p in dataset_paths),
-            default=20
-        )
-        max_label_len = min(max_label_len + 2, 50)  # Cap at 50 chars, add 2 for indent
+        max_workers = get_thread_pool_manager().limits.workspace_scan
 
-        # Main progress bar at position 0 (datasets level)
-        workspace_pbar = tqdm(
-            total=total_datasets,
-            desc="Workspace".ljust(max_label_len),
-            position=0,
-            leave=True,
-            ncols=120,
-            bar_format='{desc} {percentage:3.0f}%|{bar:30}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]'
+        # Pad labels to the longest one so the bars line up
+        max_label_len = min(
+            max(len(dataset_label(p)) for p in dataset_paths) + SWEEP_LABEL_PADDING,
+            SWEEP_LABEL_MAX_WIDTH,
         )
 
-        def get_position() -> Optional[int]:
-            """Get a free position from pool."""
-            with position_lock:
-                if position_pool:
-                    return position_pool.pop(0)
-            return None
-
-        def release_position(pos: int) -> None:
-            """Return position to pool."""
-            with position_lock:
-                if pos not in position_pool:
-                    position_pool.append(pos)
-                    position_pool.sort()
-
-        def process_dataset(path: Path) -> None:
+        def process_dataset(path: Path, progress: NestedProgress) -> None:
             """Process a single dataset with sweep config."""
-            nonlocal datasets_completed, any_payload_saved
+            nonlocal datasets_completed
 
             if self._cancelled:
                 return
 
-            # Build label with collection/dataset format - NO truncation
-            collection_name = dataset_to_collection.get(str(path), "")
-            label = f"{collection_name}/{path.name}" if collection_name else path.name
+            results: List[BatchSweepResult] = []
 
-            # Get a free position for nested tqdm
-            pos = get_position()
+            def sweep(session: DatasetSession) -> int:
+                # Per-dataset bar on a free position, advanced per image by the sweeps
+                with progress.child(session.total_pairs(), dataset_label(path).ljust(max_label_len)) as reporter:
+                    results.append(run_sweeps_on_session(
+                        session,
+                        config,
+                        cancel_check=lambda: self._cancelled,
+                        reporter=reporter,
+                    ))
+                # Saved whenever the sweep (or loading) changed the state, its sweep flags included
+                return 1 if session.cache_dirty else 0
 
-            dataset_pbar = None
+            outcome = write_dataset(path, sweep)
+            if outcome.status is DatasetWriteStatus.WRITTEN:
+                coordinator.mark_dataset_dirty(path)
+            with progress_lock:
+                writes.add(outcome)
+                if results:
+                    batch_result.add(results[0])
+                datasets_completed += 1
+            progress.advance()
+
+            # Report progress to UI
+            if results:
+                label = f"{path.name}: " + (", ".join(results[0].summary_parts()) or "ok")
+            else:
+                label = dataset_skipped_label(path.name, outcome.status.value)
             try:
-                if self._cancelled:
-                    return
+                self.signals.progress.emit(datasets_completed, total_datasets, label)
+            except RuntimeError:
+                pass
 
-                session = DatasetSession()
-                if not session.load(path):
-                    with progress_lock:
-                        datasets_completed += 1
-                    workspace_pbar.update(1)
+        # Process all datasets in parallel: outer bar at position 0, one bar per worker below it
+        with NestedProgress(
+            total_datasets,
+            "Workspace".ljust(max_label_len),
+            slots=max_workers,
+            cancel_check=lambda: self._cancelled,
+            ncols=SWEEP_BAR_NCOLS,
+            bar_format=SWEEP_BAR_FORMAT,
+            child_mininterval=SWEEP_DATASET_BAR_MININTERVAL,
+            child_miniters=1,
+        ) as progress:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {executor.submit(process_dataset, path, progress): path for path in dataset_paths}
+                for future in as_completed(futures):
+                    if self._cancelled:
+                        for fut in futures:
+                            fut.cancel()
+                        break
                     try:
-                        self.signals.progress.emit(datasets_completed, total_datasets, f"Skip {path.name} (load failed)")
-                    except RuntimeError:
-                        pass
-                    return
-
-                # Get total images for this dataset
-                total_images = session.total_pairs()
-
-                # Create nested tqdm for this dataset WITH progress bar (aligned with main bar)
-                if pos is not None:
-                    dataset_pbar = tqdm(
-                        total=total_images,
-                        desc=label.ljust(max_label_len),
-                        position=pos,
-                        leave=False,
-                        ncols=120,
-                        miniters=1,  # fixed refresh step; tqdm rejects "dynamic_miniters"
-                        mininterval=0.5,
-                        bar_format='{desc} {percentage:3.0f}%|{bar:30}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]'
-                    )
-
-                # Minimal reporter that updates tqdm and checks cancellation
-                class TqdmReporter:
-                    def __init__(self, pbar, cancel_fn):
-                        self._pbar = pbar
-                        self._cancel_fn = cancel_fn
-
-                    def advance(self, n: int = 1, suffix: str = "") -> None:
-                        if self._pbar:
-                            self._pbar.update(n)
-
-                    def is_cancelled(self) -> bool:
-                        return self._cancel_fn()
-
-                reporter = TqdmReporter(dataset_pbar, lambda: self._cancelled)
-
-                # Run sweeps with our reporter
-                result = run_sweeps_on_session(
-                    session,
-                    config,
-                    cancel_check=lambda: self._cancelled,
-                    reporter=reporter,
-                )
-
-                # Ensure tqdm shows complete
-                if dataset_pbar:
-                    dataset_pbar.n = total_images
-                    dataset_pbar.refresh()
-
-                # Save dataset cache
-                payload = session.snapshot_cache_payload()
-                if payload:
-                    write_cache_payload(payload)
-                    coordinator.mark_dataset_dirty(path)
-                    with progress_lock:
-                        any_payload_saved = True
-
-                # Aggregate results
-                with progress_lock:
-                    batch_result.add(result)
-                    datasets_completed += 1
-
-                workspace_pbar.update(1)
-
-                # Report progress to UI
-                result_label = f"{path.name}: " + (", ".join(result.summary_parts()) or "ok")
-                try:
-                    self.signals.progress.emit(datasets_completed, total_datasets, result_label)
-                except RuntimeError:
-                    pass
-
-            finally:
-                # Close dataset progress bar and release position
-                if dataset_pbar:
-                    dataset_pbar.close()
-                if pos is not None:
-                    release_position(pos)
-
-        # Process all datasets in parallel
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(process_dataset, path): path for path in dataset_paths}
-            for future in as_completed(futures):
-                if self._cancelled:
-                    for fut in futures:
-                        fut.cancel()
-                    break
-                try:
-                    future.result()
-                except Exception as e:
-                    log_debug(f"Error processing dataset: {e}", "WorkspaceDialog")
-
-
-        workspace_pbar.close()
+                        future.result()
+                    except Exception as e:
+                        log_debug(f"Error processing dataset: {e}", "WorkspaceDialog")
 
         # Ensure cursor is on a clean line after tqdm bars
         sys.stderr.flush()
@@ -337,7 +307,7 @@ class _WorkspaceSweepWorker(QRunnable):
             f"in {time.perf_counter()-sweep_start:.3f}s"
         )
 
-        if any_payload_saved:
+        if writes.written:
             try:
                 coordinator.flush_workspace()
             except Exception:
@@ -364,6 +334,8 @@ class _WorkspaceSweepWorker(QRunnable):
                 batch_result.blurry,
                 batch_result.motion,
                 batch_result.patterns,
+                batch_result.failure_lines(),
+                writes,
             )
         except RuntimeError:
             pass
@@ -387,7 +359,7 @@ class _WorkspaceResetWorker(QRunnable):
             log_error(f"Workspace reset failed:\n{traceback.format_exc()}", "WorkspaceReset")
             try:
                 self.signals.failed.emit(str(exc))
-                self.signals.finished.emit(0, 0)
+                self.signals.finished.emit(0, 0, DatasetsWriteOutcome())
             except RuntimeError:
                 pass
 
@@ -397,29 +369,24 @@ class _WorkspaceResetWorker(QRunnable):
             self.signals.progress.emit(0, 1, "Scanning workspace…")
         except RuntimeError:
             pass
-        infos = scan_workspace(self.workspace_dir)
-        leaves = [info for info in infos if not info.is_collection]
-        total = len(leaves)
+        dataset_dirs = discover_workspace(self.workspace_dir).dataset_dirs()
+        total = len(dataset_dirs)
         if total == 0:
             try:
-                self.signals.finished.emit(0, 0)
+                self.signals.finished.emit(0, 0, DatasetsWriteOutcome())
             except RuntimeError:
                 pass
             return
 
-        def _process(info: WorkspaceDatasetInfo) -> Tuple[bool, str]:
-            if self._cancelled:
-                return (False, info.name)
-            session = DatasetSession()
-            ok = False
-            try:
-                if session.load(info.path):
-                    ok = session.reset_dataset_pristine()
-            except Exception:
-                ok = False
-            return (ok, info.name)
+        writes = DatasetsWriteOutcome()  # reset (written) and skipped (locked) datasets
 
-        max_workers = max(2, min(6, (os.cpu_count() or 2)))
+        def _process(dataset_dir: Path) -> Optional[DatasetWriteOutcome]:
+            """Reset one dataset; None when the reset was cancelled before it started."""
+            if self._cancelled:
+                return None
+            return write_dataset(dataset_dir, _reset_pristine)
+
+        max_workers = get_thread_pool_manager().limits.workspace_scan
         try:
             self.signals.progress.emit(0, total, f"Reset queued: {total} dataset(s)")
         except RuntimeError:
@@ -428,30 +395,37 @@ class _WorkspaceResetWorker(QRunnable):
         failures = 0
         completed = 0
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_map = {executor.submit(_process, info): info for info in leaves}
+            future_map = {executor.submit(_process, dataset_dir): dataset_dir for dataset_dir in dataset_dirs}
             for future in as_completed(future_map):
                 if self._cancelled:
                     for fut in future_map:
                         fut.cancel()
                     break
+                dataset_dir = future_map[future]
                 try:
-                    ok, name = future.result()
-                except Exception:
-                    ok, name = (False, future_map[future].name)
+                    outcome = future.result()
+                except Exception as exc:  # noqa: BLE001 - one dataset's error does not stop the reset
+                    log_warning(f"Reset of {dataset_dir} failed: {exc}", "WorkspaceReset")
+                    outcome = None
                 completed += 1
-                if ok:
-                    success += 1
-                else:
+                if outcome is None:
                     failures += 1
+                else:
+                    writes.add(outcome)  # skipped (locked) datasets are reported, not failures
+                    if outcome.status is DatasetWriteStatus.WRITTEN:
+                        success += 1
+                    elif outcome.status not in LOCKED_OUT:
+                        failures += 1  # not loaded, or the reset did not complete
                 try:
-                    self.signals.progress.emit(completed, total, f"Reset {name}")
+                    self.signals.progress.emit(completed, total,
+                                               f"Reset {dataset_display_name(dataset_dir, self.workspace_dir)}")
                 except RuntimeError:
                     return
         log_perf(
             f"reset datasets={total} success={success} failures={failures} in {time.perf_counter()-reset_start:.3f}s"
         )
         try:
-            self.signals.finished.emit(success, failures)
+            self.signals.finished.emit(success, failures, writes)
         except RuntimeError:
             pass
 
@@ -536,6 +510,7 @@ class WorkspacePanel(QWidget):
         self._infos: List[WorkspaceDatasetInfo] = []
         self._selected_index: Optional[int] = None
         self._workers: List[_ScanWorker] = []
+        self._labels_workers: List[_LabelsTotalsWorker] = []
         self._sweep_workers: List[_WorkspaceSweepWorker] = []
         self._sweep_updater = None
         self._sweep_task_id = "workspace-sweep"
@@ -575,8 +550,15 @@ class WorkspacePanel(QWidget):
             self._refresh_timer = QTimer(self)
             self._refresh_timer.setSingleShot(True)
             self._refresh_timer.setInterval(1000)  # 1 second debounce
-            self._refresh_timer.timeout.connect(lambda: self._refresh() if not self._closing else None)
+            self._refresh_timer.timeout.connect(self._refresh_if_shown)
         self._refresh_timer.start()
+
+    def _refresh_if_shown(self) -> None:
+        """The debounced refresh after a dataset changed. A hidden table is not rescanned (the
+        scan runs on the GUI thread, after every background save): showing the workspace tab
+        refreshes it (ImageViewer._handle_tab_changed)."""
+        if not self._closing and self.isVisible():
+            self._refresh()
 
     def closeEvent(self, event) -> None:
         # Stop queued workers to avoid callbacks after dialog destruction
@@ -912,7 +894,7 @@ class WorkspacePanel(QWidget):
         # Detect if workspace root is itself a dataset (common user mistake)
         if not infos and self.workspace_dir:
             ws = self.workspace_dir
-            if (ws / "lwir").is_dir() and (ws / "visible").is_dir():
+            if is_dataset_dir(ws):
                 log_warning(f"Workspace root {ws.name} is a dataset, not a workspace", "WORKSPACE")
                 self._show_dataset_detected_dialog(ws.name)
 
@@ -926,6 +908,36 @@ class WorkspacePanel(QWidget):
             self.reset_button.setEnabled(bool(self._infos))
         if self.progress_placeholder:
             self.progress_placeholder.setVisible(bool(self._reset_workers))
+        self._start_labels_totals()
+
+    def _start_labels_totals(self) -> None:
+        """Derive the label totals the scan found uncached in the background (they show 0 until then)."""
+        pending = self.workspace_manager.uncached_labels_totals
+        if not pending or self.thread_pool is None:
+            return
+        worker = _LabelsTotalsWorker(pending)
+        worker.signals.finished.connect(self._apply_labels_totals)
+        self._labels_workers.append(worker)
+        self.thread_pool.start(worker)
+
+    def _apply_labels_totals(self, totals: Dict[Path, int]) -> None:
+        """Show the derived label totals in the Labels column, keeping the rest of the table."""
+        signals = self.sender()
+        self._labels_workers = [w for w in self._labels_workers if w.signals is not signals]
+        if self._closing:
+            return
+        # A newer scan may have read caches written meanwhile: fill only what it still lacks.
+        pending = set(self.workspace_manager.uncached_labels_totals)
+        totals = {path: total for path, total in totals.items() if path in pending}
+        if not any(totals.values()):
+            return  # no labels: the column already shows none
+        self.workspace_manager.fill_labels_totals(self._infos, totals)
+        workspace_total = self._workspace_totals()
+        for row, info_index in self._row_to_info_index.items():
+            info = workspace_total if info_index is None else self._infos[info_index]
+            item = self.table.item(row, LABELS_COLUMN)
+            if item is not None:
+                item.setText(self._child_prefix(info) + self._format_labels(info))
 
     def _show_dataset_detected_dialog(self, folder_name: str) -> None:
         """Show informational dialog when the workspace root is itself a dataset."""
@@ -1086,9 +1098,9 @@ class WorkspacePanel(QWidget):
         blurry: int,
         motion: int,
         patterns: int,
+        failure_lines: List[str],
+        writes: DatasetsWriteOutcome,
     ) -> None:
-        from common.timing import get_timestamp
-
         # Mark sweep as finished
         self._sweep_in_progress = False
 
@@ -1116,11 +1128,13 @@ class WorkspacePanel(QWidget):
             summary_lines.append(f"Motion: {motion}")
         if patterns:
             summary_lines.append(f"Patterns: {patterns}")
-        QMessageBox.information(
-            self,
-            "Workspace sweep",
-            "\n".join(summary_lines),
-        )
+        if failure_lines:
+            summary_lines.append("")
+            summary_lines.append(f"Failed or incomplete: {len(failure_lines)} dataset(s)")
+            summary_lines.extend(failure_lines)
+        summary = writes.with_skipped("\n".join(summary_lines), self.workspace_dir, separator="\n\n")
+        show = QMessageBox.warning if failure_lines or writes.has_skipped() else QMessageBox.information
+        show(self, "Workspace sweep", summary)
         log_debug("Refreshing table after sweep...", "WORKSPACE")
         self._refresh()
 
@@ -1129,7 +1143,7 @@ class WorkspacePanel(QWidget):
             self._reset_updater(idx, total)
         self.path_label.setText(f"Workspace: {self.workspace_dir}  ·  {label}")
 
-    def _handle_reset_finished(self, success: int, failures: int) -> None:
+    def _handle_reset_finished(self, success: int, failures: int, writes: DatasetsWriteOutcome) -> None:
         self._cleanup_reset_state()
         self.writeFinished.emit()
         self.path_label.setText(f"Workspace: {self.workspace_dir}")
@@ -1139,11 +1153,10 @@ class WorkspacePanel(QWidget):
             self._reset_cancelled = False
             self._refresh()
             return
-        QMessageBox.information(
-            self,
-            "Reset workspace",
-            f"Reset finished. Success: {success}; Failed: {failures}.",
-        )
+        summary = writes.with_skipped(f"Reset finished. Success: {success}; Failed: {failures}.",
+                                      self.workspace_dir, separator="\n\n")
+        show = QMessageBox.warning if failures or writes.has_skipped() else QMessageBox.information
+        show(self, "Reset workspace", summary)
         self._refresh()
 
     def _handle_operation_failed(self, message: str) -> None:
@@ -1218,12 +1231,15 @@ class WorkspacePanel(QWidget):
         self._closing = True
         self._cancel_sweep()
         self._cancel_reset()
-        for worker in list(self._workers):
+        for labels_worker in self._labels_workers:
+            labels_worker.cancel()
+        for worker in list(self._workers) + list(self._labels_workers):
             try:
                 worker.signals.finished.disconnect()
             except Exception:
                 pass
         self._workers.clear()
+        self._labels_workers.clear()
         try:
             if self.thread_pool is not None:
                 self.thread_pool.clear()
@@ -1241,6 +1257,11 @@ class WorkspacePanel(QWidget):
     def _format_calibration(self, info: WorkspaceDatasetInfo) -> str:
         """Format calibration statistics (delegate to stats)."""
         return info.stats.format_calibration(compact=True)
+
+    @staticmethod
+    def _child_prefix(info: WorkspaceDatasetInfo) -> str:
+        """Indent of every column of a collection's child row."""
+        return "    " if (info.parent and not info.is_collection) else ""
 
     def _format_labels(self, info: WorkspaceDatasetInfo) -> str:
         """Format total annotation count for the Labels column."""
@@ -1335,7 +1356,10 @@ class WorkspacePanel(QWidget):
             self._note_timer.stop()
         info = self._infos[self._selected_index]
         note = self.note_edit.toPlainText()
-        save_dataset_note(info.path, note)
+        if save_dataset_note(info.path, note).status != SAVE_WRITTEN:
+            # Kept in the editor: the next edit tries again (save_dataset_cache_file logged why).
+            self._note_status(note_not_saved_message())
+            return
         self.noteSaved.emit(info.path, note.strip())  # save_dataset_note stores it stripped
         # replace() preserves every other field (labels_total, stats, …); rebuilding the dataclass
         # by hand silently dropped fields like labels_total to their defaults.
@@ -1373,15 +1397,22 @@ class WorkspacePanel(QWidget):
             return
         self.writeStarted.emit([info.path])
         try:
-            session = DatasetSession()
-            loaded = session.load(info.path)
-            reset_ok = loaded and session.reset_dataset_pristine()
+            outcome = write_dataset(info.path, _reset_pristine)
         finally:
             self.writeFinished.emit()
-        if not loaded:
+        if outcome.status is DatasetWriteStatus.UNAVAILABLE:
+            QMessageBox.warning(self, "Reset dataset",
+                                lock_unavailable_message(dataset_name, outcome.detail, action="reset"))
+            return
+        if outcome.status in LOCKED_OUT:
+            skipped = DatasetsWriteOutcome()
+            skipped.add(outcome)
+            QMessageBox.warning(self, "Reset dataset", skipped.with_skipped("Dataset not reset", self.workspace_dir))
+            return
+        if outcome.status is DatasetWriteStatus.NOT_LOADED:
             QMessageBox.warning(self, "Reset dataset", "Could not load dataset.")
             return
-        if not reset_ok:
+        if outcome.status is not DatasetWriteStatus.WRITTEN:
             QMessageBox.warning(self, "Reset dataset", "Reset failed.")
             return
         QMessageBox.information(self, "Reset dataset", "Dataset reset to pristine state. Re-run sweeps as needed.")
@@ -1509,7 +1540,7 @@ class WorkspacePanel(QWidget):
                 lines = text.split('\n')
                 return '\n'.join(prefix + line if line else line for line in lines)
 
-            child_prefix = "    " if (info.parent and not info.is_collection) else ""
+            child_prefix = self._child_prefix(info)
             name_item = QTableWidgetItem(display_name)
             if info.name == "Workspace total" or info.is_collection:
                 font = name_item.font()
@@ -1520,7 +1551,7 @@ class WorkspacePanel(QWidget):
             self.table.setItem(row, 2, QTableWidgetItem(indent_text(self._format_removed(info), child_prefix)))
             self.table.setItem(row, 3, QTableWidgetItem(indent_text(self._format_reasons(info), child_prefix)))
             self.table.setItem(row, 4, QTableWidgetItem(indent_text(self._format_tagged(info), child_prefix)))
-            self.table.setItem(row, 5, QTableWidgetItem(indent_text(self._format_labels(info), child_prefix)))
+            self.table.setItem(row, LABELS_COLUMN, QTableWidgetItem(indent_text(self._format_labels(info), child_prefix)))
             self.table.setItem(row, 6, QTableWidgetItem(indent_text(self._format_calibration(info), child_prefix)))
             self.table.setItem(row, 7, QTableWidgetItem(indent_text(self._format_sweeps(info), child_prefix)))
             for col in range(8):

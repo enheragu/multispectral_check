@@ -7,34 +7,69 @@ This module provides functions to read and write YAML files with smart formattin
 """
 from __future__ import annotations
 
-import time
-from datetime import datetime
+import errno
+import os
+import shutil
+import threading
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import yaml
 
-from common.log_utils import log_warning
+from common.log_utils import log_debug, log_warning
+from common.provenance import now_iso
 from config import APP_NAME, APP_VERSION, REPO_URL
 
 # Prefer the C-extension SafeLoader when available (much faster parsing).
 _SafeLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _BaseLoader = getattr(yaml, "CBaseLoader", yaml.BaseLoader)
 
+# chmod errors of filesystems without POSIX permissions (FUSE mounts, NTFS). The
+# temp file then keeps the filesystem's default mode, which is all it can store.
+_CHMOD_UNSUPPORTED_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
+
+
+class YamlReadError(Exception):
+    """A YAML file exists but cannot be read or parsed (``load_yaml(strict=True)``)."""
+
+    def __init__(self, path: Union[str, Path], cause: Exception) -> None:
+        super().__init__(f"Cannot read YAML {path}: {cause}")
+        self.path = Path(path)
+        self.cause = cause
+
 
 def get_metadata_fields() -> Dict[str, Any]:
     """Generate metadata fields for YAML persistence: timestamp, app version, and origin.
 
     Returns:
-        Dict with timestamp, app_version, and generated_by fields.
+        Dict with last_updated (tz-aware ISO 8601 time, provenance.now_iso), app_version,
+        and generated_by fields.
     """
-    now = time.time()
     return {
-        "last_updated": now,
-        "last_updated_str": datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
+        "last_updated": now_iso(),
         "app_version": APP_VERSION,
         "generated_by": f"{APP_NAME} {REPO_URL}",
     }
+
+
+def without_metadata(
+    data: Dict[str, Any], section: Optional[str] = None, *, keys: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """``data`` without its write stamp: its content, to compare before a rewrite.
+
+    The stamp is the get_metadata_fields keys, or *keys* for a file stamped otherwise (the
+    stereo alignment export's provenance stamp). They are removed from the top level, or
+    from ``data[section]`` for a file that keeps them in a section (the summary's
+    dataset_info). Files are rewritten only when this content changed, so an unchanged file
+    keeps its timestamp. ``data`` itself is not modified.
+    """
+    stamp_keys = frozenset(get_metadata_fields() if keys is None else keys)
+    if section is None:
+        return {key: value for key, value in data.items() if key not in stamp_keys}
+    content = dict(data)
+    if isinstance(content.get(section), dict):
+        content[section] = without_metadata(content[section], keys=stamp_keys)
+    return content
 
 
 def _is_basic_types(values: Any) -> bool:
@@ -92,38 +127,97 @@ CompactDumper.add_representer(dict, _represent_dict)
 CompactDumper.add_representer(list, _represent_list)
 
 
-def load_yaml(file_path: Union[str, Path], *, raw: bool = False) -> dict:
+def load_yaml(file_path: Union[str, Path], *, raw: bool = False, strict: bool = False) -> dict:
     """Load a YAML file and return its contents as a dict.
 
     Args:
         file_path: Path to the YAML file.
         raw: Keep every scalar as the string written in the file, with no int, float or
             date resolution (YAML 1.1 would read ``000730`` as the octal number 472).
+        strict: Raise instead of returning an empty dict, so callers can tell an
+            absent file from an unreadable one.
 
     Returns:
-        Parsed YAML content as dict. Returns empty dict on error.
+        Parsed YAML content as dict (empty for an empty file). Without ``strict``,
+        returns empty dict on error.
+
+    Raises:
+        FileNotFoundError: ``strict`` and the file does not exist.
+        YamlReadError: ``strict`` and the file cannot be read, is malformed YAML or
+            its top level is not a mapping.
     """
     try:
         with open(file_path, "r", encoding="utf-8") as f:
             result = yaml.load(f, Loader=_BaseLoader if raw else _SafeLoader)
-            return result if isinstance(result, dict) else {}
-    except (OSError, yaml.YAMLError):
+    except FileNotFoundError:
+        if strict:
+            raise
         return {}
+    except (OSError, yaml.YAMLError) as exc:
+        if strict:
+            raise YamlReadError(file_path, exc) from exc
+        return {}
+    if isinstance(result, dict):
+        return result
+    if strict and result is not None:
+        raise YamlReadError(file_path, ValueError(f"top level is a {type(result).__name__}, not a mapping"))
+    return {}
+
+
+def file_stamp(file_path: Union[str, Path]) -> Optional[Tuple[int, int, int]]:
+    """Return ``(st_ino, st_mtime_ns, st_size)`` of a file, or None when it does not exist.
+
+    Tells whether a file changed since it was read. The inode is part of it because
+    ``save_yaml`` replaces the file: every save creates a new inode, so two saves within
+    the filesystem's timestamp resolution still give different stamps.
+    """
+    try:
+        st = os.stat(file_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def yaml_bases(folder: Union[str, Path]) -> List[str]:
+    """Sorted bases of the ``*.yaml`` files under *folder*, nested folders included: each
+    file's path relative to *folder*, without the suffix, in posix form (``sub/0001``).
+
+    A file or folder whose name starts with a dot is skipped (temp files, conflict copies).
+    A missing folder gives an empty list.
+    """
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    bases = []
+    for path in folder.rglob("*.yaml"):
+        relative = path.relative_to(folder)
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        bases.append(relative.with_suffix("").as_posix())
+    return sorted(bases)
 
 
 def save_yaml(file_path: Union[str, Path], data: Any, *, sort_keys: bool = False) -> bool:
-    """Save data to a YAML file with compact formatting.
+    """Save data to a YAML file with compact formatting, atomically.
+
+    The content goes to a hidden ``.tmp`` file in the target's folder, which is fsynced
+    and then renamed onto the target, so readers never see a partial file and a crash
+    or a full disk leaves the previous version intact. The ``.tmp`` suffix keeps the
+    temp file out of every ``*.yaml`` glob.
 
     Args:
-        file_path: Path to write the YAML file.
+        file_path: Path to write the YAML file. A symlink is followed: its target is replaced.
         data: Data structure to serialize.
         sort_keys: Whether to sort dictionary keys.
 
     Returns:
         True if successful, False on error.
     """
+    target = Path(file_path).resolve()
+    # pid + thread id: concurrent writers of the same file never share a temp file.
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        # Serialize to string first so a failed serialization never truncates the file.
+        # Serialize to string first so a failed serialization never creates the temp file.
         content = yaml.dump(
             data,
             Dumper=CompactDumper,
@@ -132,13 +226,29 @@ def save_yaml(file_path: Union[str, Path], data: Any, *, sort_keys: bool = False
             allow_unicode=True,
             width=5000,  # Prevent line wrapping in flow style
         )
-        with open(file_path, "w", encoding="utf-8") as f:
+        # Plain open(): the mode follows the umask like a direct write, whereas
+        # tempfile creates 0600 files that other users of a shared drive cannot read.
+        with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        if target.exists():
+            _copy_mode(target, tmp_path)
+        os.replace(tmp_path, target)
         return True
     except (OSError, yaml.YAMLError) as exc:
+        tmp_path.unlink(missing_ok=True)
         # Single low-level write point: surfacing it covers every persistence
         # failure (cache, calibration, labels) that callers otherwise drop silently.
         log_warning(f"Failed to write YAML to {file_path}: {exc}", "YAML")
         return False
 
 
+def _copy_mode(source: Path, dest: Path) -> None:
+    """Give *dest* the permission bits of *source*; skip it where chmod is unsupported."""
+    try:
+        shutil.copymode(source, dest)
+    except OSError as exc:
+        if exc.errno not in _CHMOD_UNSUPPORTED_ERRNOS:
+            raise
+        log_debug(f"Cannot copy file mode to {dest} (no chmod on this filesystem): {exc}", "YAML")

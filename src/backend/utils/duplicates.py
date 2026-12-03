@@ -1,62 +1,48 @@
-"""Helpers for duplicate detection based on pixmap perceptual signatures."""
+"""Helpers for duplicate detection based on perceptual image signatures."""
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Callable, Dict, Optional, cast
+from typing import TYPE_CHECKING, Dict, Optional, Sequence
 
-from PyQt6.QtGui import QImage, QPixmap
-from PyQt6.QtCore import Qt
+import cv2
 
-from common.dict_helpers import get_dict_path
 from config import get_config
 
+if TYPE_CHECKING:
+    from backend.services.image_source import ImageSource
+
 SignatureCache = Dict[str, Dict[str, Optional[bytes]]]
-PixmapProvider = Callable[[str, str], Optional[QPixmap]]
+
+# Failed bases named in the incomplete-sweep summary; the rest are counted, not listed.
+FAILED_BASES_SHOWN = 3
 
 
-def compute_signature(pixmap: Optional[QPixmap], size: Optional[int] = None) -> Optional[bytes]:
-    """Return a compact grayscale signature for the given pixmap."""
+def image_signature(
+    source: "ImageSource", base: str, channel: str, size: Optional[int] = None
+) -> Optional[bytes]:
+    """Return a compact grayscale signature of the image of base in a channel.
+
+    The image is read through source.read_image. A missing image (a missing pair) has no
+    signature and returns None. An image that exists but cannot be decoded raises ValueError, so
+    the sweep reports that image as failed instead of recording itself as complete.
+    """
     if size is None:
         size = get_config().signature_size
-    if not pixmap or pixmap.isNull():
+    if source.get_image_path(base, channel) is None:
         return None
-    scaled = pixmap.scaled(
-        size,
-        size,
-        Qt.AspectRatioMode.IgnoreAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
-    )
-    image = scaled.toImage().convertToFormat(QImage.Format.Format_Grayscale8)
-    buffer = image.constBits()
-    if buffer is None:
-        return None
-    buffer.setsize(image.width() * image.height())
-    # Use memoryview to avoid mypy voidptr error
-    return cast(bytes, bytes(memoryview(buffer)))  # type: ignore[arg-type]
+    gray = source.read_image(base, channel, gray=True)
+    if gray is None:
+        raise ValueError(f"cannot decode the {channel} image of {base}")
+    return cv2.resize(gray, (size, size), interpolation=cv2.INTER_AREA).tobytes()
 
 
-def compute_signature_from_path(path: Optional[Path], size: Optional[int] = None) -> Optional[bytes]:
-    """Return a signature directly from an image file path."""
-    if size is None:
-        size = get_config().signature_size
-    if not path:
-        return None
-    image = QImage(str(path))
-    if image.isNull():
-        return None
-    scaled = image.scaled(
-        size,
-        size,
-        Qt.AspectRatioMode.IgnoreAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
-    )
-    gray = scaled.convertToFormat(QImage.Format.Format_Grayscale8)
-    buffer = gray.constBits()
-    if buffer is None:
-        return None
-    buffer.setsize(gray.width() * gray.height())
-    # Use memoryview to avoid mypy voidptr error
-    return cast(bytes, bytes(memoryview(buffer)))  # type: ignore[arg-type]
+def incomplete_sweep_message(failed: Sequence[str], total: int, sweep: str = "Duplicate") -> str:
+    """Summary of a sweep (duplicate by default, or "Quality") in which the images of some bases
+    could not be read."""
+    ordered = sorted(failed)
+    shown = ", ".join(ordered[:FAILED_BASES_SHOWN])
+    if len(ordered) > FAILED_BASES_SHOWN:
+        shown += ", …"
+    return f"{sweep} sweep incomplete: {len(ordered)} of {total} image(s) failed ({shown})."
 
 
 def signature_distance(sig_a: bytes, sig_b: bytes) -> float:
@@ -73,24 +59,5 @@ def store_signature(cache: SignatureCache, base: str, type_dir: str, signature: 
 
 
 def get_signature(cache: SignatureCache, base: str, type_dir: str) -> Optional[bytes]:
-    """Fetch a signature from the cache, if present."""
-    return get_dict_path(cache, f"{base}.{type_dir}")
-
-
-def ensure_signature(
-    cache: SignatureCache,
-    base: str,
-    type_dir: str,
-    provider: PixmapProvider,
-    size: Optional[int] = None,
-) -> Optional[bytes]:
-    """Retrieve a cached signature or compute one using the provided pixmap supplier."""
-    if size is None:
-        size = get_config().signature_size
-    signature = get_signature(cache, base, type_dir)
-    if signature is not None:
-        return signature
-    pixmap = provider(base, type_dir)
-    signature = compute_signature(pixmap, size)
-    store_signature(cache, base, type_dir, signature)
-    return signature
+    """Fetch a signature from the cache, if present (bases may contain '.')."""
+    return cache.get(base, {}).get(type_dir)

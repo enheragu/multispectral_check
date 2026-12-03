@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QActionGroup
 
+from backend.dataset_layout import CHANNEL_DIR_NAMES
 from backend.services.filter_modes import (
     FILTER_ACTION_NAMES,
     FILTER_ALL,
@@ -41,6 +42,9 @@ from common.reasons import (
 if TYPE_CHECKING:
     from backend.services.dataset_session import DatasetSession
     from backend.services.viewer_state import ViewerState
+
+# Calibration filters by detection: channels (of lwir, visible) whose board was detected
+_CAL_DETECTED_COUNT = {FILTER_CAL_MISSING: 0, FILTER_CAL_PARTIAL: 1, FILTER_CAL_BOTH: 2}
 
 
 class FilterController(QObject):
@@ -131,9 +135,7 @@ class FilterController(QObject):
         Returns:
             Index of first matching image, or None if no matches
         """
-        if not self.session.loader:
-            return None
-        for idx, base in enumerate(self.session.loader.image_bases):
+        for idx, base in enumerate(self.session.get_all_bases()):
             if self.filter_accepts_base(base):
                 return idx
         return None
@@ -155,7 +157,7 @@ class FilterController(QObject):
             return None
 
         # Check if current filter has any matches
-        if not self.session.loader:
+        if self.session.image_source is None:
             return None
 
         first_match = self.get_first_matching_index()
@@ -190,27 +192,15 @@ class FilterController(QObject):
 
         if mode == FILTER_ALL:
             return True
-        elif mode == FILTER_CAL_MISSING:
-            # Missing: not marked OR marked but no detections
-            if base not in self.state.calibration_marked:
+        elif mode in _CAL_DETECTED_COUNT:
+            # Candidates whose boards were detected in exactly that many channels
+            if not self.state.is_calibration_marked(base):
                 return False
-            results = self.state.calibration_results.get(base, {})
-            detected = sum(1 for ch in ("lwir", "visible") if results.get(ch) is True)
-            return bool(detected == 0)
-        elif mode == FILTER_CAL_PARTIAL:
-            if base not in self.state.calibration_marked:
-                return False
-            results = self.state.calibration_results.get(base, {})
-            detected = sum(1 for ch in ("lwir", "visible") if results.get(ch) is True)
-            return bool(detected == 1)
+            results = self.state.get_calibration_results(base)
+            detected = sum(1 for ch in CHANNEL_DIR_NAMES if results.get(ch) is True)
+            return detected == _CAL_DETECTED_COUNT[mode]
         elif mode == FILTER_CAL_ANY:
-            return base in self.state.calibration_marked
-        elif mode == FILTER_CAL_BOTH:
-            if base not in self.state.calibration_marked:
-                return False
-            results = self.state.calibration_results.get(base, {})
-            detected = sum(1 for ch in ("lwir", "visible") if results.get(ch) is True)
-            return bool(detected == 2)
+            return self.state.is_calibration_marked(base)
         elif mode == FILTER_DELETE:
             return base in self.state.cache_data["marks"]
         # marks[base] is the unified {reason, auto} dict; compare on the reason

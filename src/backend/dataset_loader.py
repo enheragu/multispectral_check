@@ -4,19 +4,67 @@ Discovers LWIR/visible pairs, caches metadata, and handles moving or restoring f
 """
 
 import logging
-from datetime import datetime
+import os
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import cv2
+import numpy as np
+from PIL import Image
+
+from backend.dataset_layout import CHANNEL_DIR_NAMES, MANAGED_SUBDIRS
+from common.provenance import ORIGIN_MANUAL, stamp
 from common.reasons import reason_matches
 from common.yaml_utils import load_yaml, save_yaml
+from config import get_config
 
 
 IMAGE_EXTS = ('.jpg', '.jpeg', '.png')
 logger = logging.getLogger(__name__)
 
-# Subdirectories that are managed explicitly and must not be treated as companion dirs.
-_MANAGED_SUBDIRS = frozenset({"lwir", "visible", "to_delete", "calibration", "labels"})
+# cv2.imread flags for every image read. The EXIF orientation is ignored: the viewer (QPixmap),
+# the PIL header size (image_size) and the exporter's IMREAD_UNCHANGED read all give the stored,
+# unrotated image, while cv2.imread with its default or GRAYSCALE flags would rotate it. One rule
+# keeps pixel coordinates (corners, boxes, sizes) in the same frame everywhere.
+IMREAD_COLOR_FLAGS = cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION
+IMREAD_GRAY_FLAGS = cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION
+
+
+def read_image_file(path: Path, *, gray: bool = False) -> Optional[np.ndarray]:
+    """Decode an image file as BGR, or one channel with gray=True, ignoring EXIF orientation.
+
+    The single cv2.imread for images (IMREAD_COLOR_FLAGS / IMREAD_GRAY_FLAGS). A dataset image is
+    read through its source (DatasetLoader.read_image / Collection.read_image), which resolves the
+    base; this path-level read is for DatasetLoader.read_image itself and for files that belong to
+    no dataset (the pattern templates). Returns None when the file cannot be decoded.
+    """
+    return cv2.imread(str(path), IMREAD_GRAY_FLAGS if gray else IMREAD_COLOR_FLAGS)
+
+
+def list_channel_bases(dataset_dir: Path, channel: str) -> Set[str]:
+    """Return the image bases under dataset_dir/<channel>/, nested subfolders included.
+
+    A base is the image path relative to the channel folder, without extension and with the
+    channel's own "<channel>_" file-name prefix stripped (lwir/sub/lwir_0001.png -> "sub/0001").
+    to_delete/ subfolders are skipped. os.walk takes file types from the directory listing,
+    so this costs no stat per file. A missing channel folder gives an empty set.
+    """
+    channel_dir = Path(dataset_dir) / channel
+    prefix = f"{channel}_"
+    trash_name = get_config().to_delete_dir
+    bases: Set[str] = set()
+    for current, dirs, files in os.walk(channel_dir):
+        dirs[:] = [d for d in dirs if d != trash_name]
+        rel_parent = Path(current).relative_to(channel_dir)
+        for name in files:
+            stem, ext = os.path.splitext(name)
+            if ext.lower() not in IMAGE_EXTS:
+                continue
+            if stem.startswith(prefix):
+                stem = stem[len(prefix):]
+            bases.add(stem if rel_parent == Path(".") else str(rel_parent / stem))
+    return bases
 
 
 class DatasetLoader:
@@ -24,9 +72,11 @@ class DatasetLoader:
         self.root_dir = Path(root_dir)
         self.lwir_dir = self.root_dir / "lwir"
         self.vis_dir = self.root_dir / "visible"
-        self.to_delete_dir = self.root_dir / "to_delete"
+        self.to_delete_dir = self.root_dir / get_config().to_delete_dir
         self.image_bases: List[str] = []
         self.metadata_cache: Dict[str, Dict] = {}
+        # Image path -> (mtime_ns, (width, height)); a rewritten file is read again.
+        self._image_size_cache: Dict[str, Tuple[int, Tuple[int, int]]] = {}
         self.channel_map: Dict[str, Set[str]] = {}
         self._missing_counts_cache: Optional[Dict[str, int]] = None
         self.companion_dirs: List[str] = []
@@ -34,7 +84,7 @@ class DatasetLoader:
     def _discover_companion_dirs(self) -> List[str]:
         """Return names of extra synchronized data directories (e.g. lidar_range, odom, dht22).
 
-        Any subdirectory that is not in _MANAGED_SUBDIRS and contains at least one
+        Any subdirectory that is not in MANAGED_SUBDIRS and contains at least one
         file is considered a companion dir.  Files in companion dirs follow the same
         base-name convention as lwir/visible images and are moved together on delete.
         """
@@ -42,7 +92,7 @@ class DatasetLoader:
         if not self.root_dir.is_dir():
             return found
         for entry in sorted(self.root_dir.iterdir()):
-            if not entry.is_dir() or entry.name in _MANAGED_SUBDIRS:
+            if not entry.is_dir() or entry.name in MANAGED_SUBDIRS:
                 continue
             if any(entry.iterdir()):  # non-empty directory
                 found.append(entry.name)
@@ -51,20 +101,14 @@ class DatasetLoader:
     def load_dataset(self) -> bool:
         self.image_bases.clear()
         self.metadata_cache.clear()
+        self._image_size_cache.clear()
         self.channel_map.clear()
         self._missing_counts_cache = None
         self.companion_dirs = self._discover_companion_dirs()
 
-        lwir_files = self._get_image_files(self.lwir_dir)
-        vis_files = self._get_image_files(self.vis_dir)
-
-        for file_path in lwir_files:
-            base = self._normalize_base(file_path, self.lwir_dir, "lwir")
-            self.channel_map.setdefault(base, set()).add("lwir")
-
-        for file_path in vis_files:
-            base = self._normalize_base(file_path, self.vis_dir, "visible")
-            self.channel_map.setdefault(base, set()).add("visible")
+        for channel in CHANNEL_DIR_NAMES:
+            for base in list_channel_bases(self.root_dir, channel):
+                self.channel_map.setdefault(base, set()).add(channel)
 
         self.image_bases = sorted(self.channel_map.keys())
         return len(self.image_bases) > 0
@@ -79,28 +123,6 @@ class DatasetLoader:
                     counts["visible"] += 1
             self._missing_counts_cache = counts
         return dict(self._missing_counts_cache)
-
-    def _get_image_files(self, dir_path: Path) -> List[Path]:
-        if not dir_path.exists():
-            return []
-        files: List[Path] = []
-        for path in dir_path.rglob("*"):
-            if not path.is_file():
-                continue
-            if "to_delete" in path.parts:
-                continue
-            if path.suffix.lower() in IMAGE_EXTS:
-                files.append(path)
-        return files
-
-    def _normalize_base(self, file_path: Path, root_dir: Path, type_dir: str) -> str:
-        rel = file_path.relative_to(root_dir)
-        name = rel.stem
-        if name.startswith(f"{type_dir}_"):
-            name = name[len(type_dir) + 1 :]
-        if rel.parent == Path("."):
-            return name
-        return str(rel.parent / name)
 
     def get_image_path(self, base: str, type_dir: str) -> Optional[Path]:
         img_dir = self.lwir_dir if type_dir == "lwir" else self.vis_dir
@@ -139,6 +161,44 @@ class DatasetLoader:
 
         return None
 
+    def read_image(self, base: str, type_dir: str, *, gray: bool = False) -> Optional[np.ndarray]:
+        """Decode the image of base in a channel: BGR, or one channel with gray=True.
+
+        Reads through read_image_file, so the EXIF orientation is ignored, as in the viewer
+        (QPixmap does not apply it), and pixel coordinates match the displayed image and
+        image_size. Returns None when the channel has no image or the file cannot be decoded.
+        """
+        img_path = self.get_image_path(base, type_dir)
+        if img_path is None:
+            return None
+        image = read_image_file(img_path, gray=gray)
+        if image is None:
+            logger.warning("Failed to decode image %s", img_path)
+        return image
+
+    def image_size(self, base: str, type_dir: str) -> Optional[Tuple[int, int]]:
+        """Return (width, height) of the image of base in a channel, as the viewer shows it.
+
+        Reads only the file header (PIL, no EXIF rotation, like read_image) and caches the
+        result per path and modification time. Returns None when the channel has no image or
+        the file cannot be read.
+        """
+        img_path = self.get_image_path(base, type_dir)
+        if img_path is None:
+            return None
+        cache_key = str(img_path)
+        try:
+            mtime_ns = img_path.stat().st_mtime_ns
+            cached = self._image_size_cache.get(cache_key)
+            if cached is not None and cached[0] == mtime_ns:
+                return cached[1]
+            with Image.open(img_path) as image:
+                size = image.size
+        except OSError as exc:
+            logger.warning("Failed to read image size of %s: %s", img_path, exc)
+            return None
+        self._image_size_cache[cache_key] = (mtime_ns, size)
+        return size
 
     def get_metadata(self, base: str, type_dir: str) -> Optional[Dict]:
         img_path = self.get_image_path(base, type_dir)
@@ -160,9 +220,14 @@ class DatasetLoader:
                 logger.warning("Failed to parse metadata %s: %s", yaml_path, exc)
         return None
 
-    def delete_entry(self, base: str, reason: str, auto: bool = False) -> bool:
+    def delete_entry(self, base: str, mark: Dict[str, Any]) -> bool:
+        """Move the pair of ``base`` and its companion files to to_delete/.
+
+        ``mark`` is the base's own marks entry ({reason, auto, provenance}); it is written
+        to the delete record (see _write_delete_reason).
+        """
         move_plan: List[Dict[str, Any]] = []  # Usar Any para aceptar Path y bool
-        for type_dir in ("lwir", "visible"):
+        for type_dir in CHANNEL_DIR_NAMES:
             img_path = self.get_image_path(base, type_dir)
             if not img_path or not img_path.exists():
                 continue
@@ -217,7 +282,7 @@ class DatasetLoader:
         if base in self.image_bases:
             self.image_bases.remove(base)
         self._missing_counts_cache = None
-        self._write_delete_reason(base, reason, [step["dst"] for step in performed], auto=auto)
+        self._write_delete_reason(base, mark, [step["dst"] for step in performed])
         return True
 
     def restore_from_trash(self) -> int:
@@ -293,7 +358,15 @@ class DatasetLoader:
             counter += 1
         return destination
 
-    def _write_delete_reason(self, base: str, reason: str, files: List[Path], auto: bool = False) -> None:
+    def _write_delete_reason(self, base: str, mark: Dict[str, Any], files: List[Path]) -> None:
+        """Write the delete record of ``base`` under to_delete/reasons/.
+
+        The record holds the whole ``mark`` (its provenance kept as it is) and the ``deleted``
+        stamp. reason, source and timestamp repeat them for versions up to 0.11.2, which read
+        only those: timestamp is deleted.at, a local time with UTC offset, so it sorts with
+        the naive local timestamps those versions wrote (_trash_records_for_reason).
+        """
+        reason = mark["reason"]
         reasons_dir = self.to_delete_dir / "reasons"
         try:
             # A nested base ("sub/base") keeps its record under reasons/sub/.
@@ -301,11 +374,14 @@ class DatasetLoader:
         except OSError as exc:
             logger.error("Failed to create reasons dir %s: %s", reasons_dir, exc)
             return
+        deleted = stamp(ORIGIN_MANUAL)
         payload = {
             "base": base,
             "reason": reason,
-            "source": "auto" if auto else "user",
-            "timestamp": datetime.now().isoformat(),
+            "source": "auto" if mark["auto"] else "user",
+            "timestamp": deleted["at"],
+            "mark": deepcopy(mark),
+            "deleted": deleted,
             "files": [
                 {
                     "path": self._relative_or_str(path),
@@ -316,10 +392,7 @@ class DatasetLoader:
         }
         reason_path = reasons_dir / f"{base}.yaml"
         reason_path = self._unique_destination(reason_path)
-        try:
-            save_yaml(reason_path, payload)
-        except OSError as exc:
-            logger.error("Failed to write delete reason %s: %s", reason_path, exc)
+        save_yaml(reason_path, payload)
 
     def _relative_or_str(self, path: Path) -> str:
         try:
@@ -414,7 +487,8 @@ class DatasetLoader:
         delete_entry writes one record per base under to_delete/reasons/. A full restore
         leaves the records in place, so a base deleted again later has an older record
         that names the same trash files. Records are read newest first and each trashed
-        file belongs only to the newest record that names it.
+        file belongs only to the newest record that names it. Timestamps are local times
+        (with a UTC offset since provenance, naive before), so their text sorts by time.
         """
         reasons_dir = self.to_delete_dir / "reasons"
         if not reasons_dir.is_dir():
@@ -457,7 +531,7 @@ class DatasetLoader:
         for path in files:
             by_category.setdefault(path.relative_to(self.to_delete_dir).parts[0], []).append(path)
         for category, paths in by_category.items():
-            if category not in ("lwir", "visible"):
+            if category not in CHANNEL_DIR_NAMES:
                 for src in paths:
                     target_dir = self._restore_dir_for(src)
                     if target_dir is not None:

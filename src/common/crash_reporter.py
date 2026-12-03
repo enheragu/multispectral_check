@@ -12,6 +12,10 @@ always shown from the GUI thread. Help > Report a problem… (and ``scripts/make
 needs no GUI) writes the same kind of bundle on demand, with no crash, as
 ``reports/report_<version>_<timestamp>.zip``.
 
+The command-line tools (``backend.utils.cli``) log to ``logs/cli_<tool>_<timestamp>.log`` instead
+(``open_cli_log``). A CLI log is not a session log: it never moves ``logs/latest.log`` and is never
+checked for a clean shutdown.
+
 A session that ends normally logs ``SESSION_END_MARKER``. A native crash, a kill (for example by
 the out-of-memory killer) or a freeze closed from outside leaves no marker, so the next start can
 detect it (``previous_session_unclean``) and offer a report with that session's log.
@@ -19,8 +23,9 @@ detect it (``previous_session_unclean``) and offer a report with that session's 
 Each bundle holds a header (the traceback, or the report reason), system info, and the files
 found on disk: the current session log, the file that ``logs/latest.log`` points to, the previous
 session log if it ended uncleanly, the two most recently modified ``logs/session_*.log`` files,
-``logs/faulthandler.log``, and the coverage data (``.coverage_data/.coverage``) if present.
-Duplicate files are attached once.
+the most recently modified ``logs/cli_*.log``, ``logs/faulthandler.log``, and the coverage data
+(``.coverage_data/.coverage``) if present. Duplicate files are attached once. No cache or dataset
+file is ever attached.
 
 The bundle builders need no running Qt application (Qt is only queried, best effort, for its
 version strings), so they can be unit-tested.
@@ -41,12 +46,14 @@ from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
 from common.log_utils import get_log_file_path, log_error, log_info, set_log_file
+from common.provenance import host_name
 
 SESSION_END_MARKER = "===== SESSION END ====="
 _SESSION_PID_PREFIX = "Session log opened by pid "
 # The marker is the last thing a session logs, so only the end of a (possibly large) log is read.
 _LOG_TAIL_BYTES = 64 * 1024
 _LOCK_FILE = Path(__file__).resolve().parents[2] / "requirements.lock"
+_CLI_LOG_PREFIX = "cli_"
 
 _fault_log = None  # keep the faulthandler file handle alive for the process lifetime
 _previous_unclean_log: Optional[Path] = None  # set by init_session_log
@@ -85,6 +92,21 @@ def init_session_log(project_root: Path) -> Optional[Path]:
         return path
     except Exception:
         return None
+
+
+def open_cli_log(project_root: Path, tool: str) -> Optional[Path]:
+    """Open ``logs/cli_<tool>_<ts>.log`` as the log sink of a command-line tool. Returns its path.
+
+    Unlike ``init_session_log`` it leaves ``logs/latest.log`` and the unclean-session detection
+    alone, so a CLI run never hides or fakes a GUI session. None if the log cannot be opened.
+    """
+    path = project_root / "logs" / f"{_CLI_LOG_PREFIX}{tool}_{_timestamp()}.log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    set_log_file(path)
+    return path if get_log_file_path() is not None else None
 
 
 def _pid_alive(pid: int) -> bool:
@@ -145,6 +167,7 @@ def _system_info(version: str, commit: str) -> str:
         f"app_version: {version}",
         f"commit: {commit or 'unknown'}",
         f"timestamp: {datetime.now().isoformat()}",
+        f"host: {host_name()}",  # the host in provenance stamps and dataset locks
         f"platform: {platform.platform()}",
         f"python: {sys.version.split()[0]}",
         f"executable: {sys.executable}",
@@ -294,7 +317,7 @@ def build_crash_bundle(
 
 
 def _collect_artifacts(project_root: Path):
-    """Best-effort gather of log files + coverage data to attach to a bundle."""
+    """Best-effort gather of log files + coverage data to attach to a bundle (see module doc)."""
     logs = []
     lp = get_log_file_path()  # in-process session log (when the app is running)
     if lp:
@@ -311,6 +334,9 @@ def _collect_artifacts(project_root: Path):
         sessions = [q for q in log_dir.glob("session_*.log") if q.is_file()]
         for p in sorted(sessions, key=lambda q: q.stat().st_mtime, reverse=True)[:2]:
             logs.append(p)
+        cli_logs = [q for q in log_dir.glob(f"{_CLI_LOG_PREFIX}*.log") if q.is_file()]
+        if cli_logs:
+            logs.append(max(cli_logs, key=lambda q: q.stat().st_mtime))
         fault = log_dir / "faulthandler.log"
         if fault.exists():
             logs.append(fault)

@@ -1,0 +1,37 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 6
+  suggestions:
+  - id: 1
+    class_id: '2'
+    bbox: [0.052778083831071854, 0.505556046962738, 0.06742896139621735, 0.09374994784593582]
+    score: 0.48964762687683105
+    phrase: car
+    attributes: {truncation: true}
+    status: pending
+  - id: 2
+    class_id: '2'
+    bbox: [0.2055111825466156, 0.5165055394172668, 0.03177303448319435, 0.03858887404203415]
+    score: 0.4871727526187897
+    phrase: car
+    status: pending
+  - id: 3
+    class_id: '1'
+    bbox: [0.5144855976104736, 0.4742901027202606, 0.018301256000995636, 0.05817466601729393]
+    score: 0.39260730147361755
+    phrase: person
+    status: covered
+    covers: {label_id: 1, iou: 0.8071}
+  - id: 4
+    class_id: '11'
+    bbox: [0.42060431838035583, 0.42371666431427, 0.015351726673543453, 0.02129051461815834]
+    score: 0.34828439354896545
+    phrase: traffic sign
+    status: pending
+  - id: 5
+    class_id: '1'
+    bbox: [0.5413447022438049, 0.4789307415485382, 0.014773721806704998, 0.048819657415151596]
+    score: 0.358914852142334
+    phrase: person
+    status: covered
+    covers: {label_id: 2, iou: 0.5932}

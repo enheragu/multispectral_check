@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtWidgets import QMessageBox
 
+from backend.dataset_layout import CHANNEL_DIR_NAMES
+from backend.services.calibration.calibration_entries import ORIGIN_CHESSBOARD
 from backend.services.calibration.calibration_extrinsic_solver import CalibrationExtrinsicSample
 from backend.services.calibration.calibration_solver import CalibrationSample
 from backend.services.calibration.view_selection import ViewCandidate, select_calibration_views
@@ -62,19 +64,15 @@ class CalibrationWorkflow(QObject):
 
     def collect_calibration_targets(self, *, force: bool = False) -> List[str]:
         """Collect bases that need calibration analysis."""
-        # Get image bases from loader or collection
-        if self.session.collection:
-            image_bases = self.session.collection.image_bases
-        elif self.session.loader:
-            image_bases = self.session.loader.image_bases
-        else:
+        source = self.session.image_source
+        if source is None:
             return []
 
         pending: List[str] = []
-        for base in image_bases:
-            if base not in self.state.calibration_marked:
+        for base in source.image_bases:
+            if not self.state.is_calibration_marked(base):
                 continue
-            results = self.state.calibration_results.get(base)
+            results = self.state.get_calibration_results(base)
             # Don't load corners here - needs_corner_refresh only checks results
             # Corners will be lazy-loaded when detection is actually run
             if force or self.calibration_debugger.needs_corner_refresh(results, None):
@@ -94,7 +92,7 @@ class CalibrationWorkflow(QObject):
 
     def handle_run_calibration_action(self, parent_widget: QObject) -> None:
         """Handle user request to run calibration detection on marked images."""
-        if not self.session.loader and not self.session.collection:
+        if self.session.image_source is None:
             QMessageBox.information(parent_widget, "Calibration", "Load a dataset before running calibration detection.")
             return
         pending = self.collect_calibration_targets(force=True)
@@ -128,9 +126,9 @@ class CalibrationWorkflow(QObject):
 
     def ensure_calibration_analysis(self, base: str) -> None:
         """Ensure calibration analysis is scheduled for a base if needed."""
-        if base not in self.state.calibration_marked:
+        if not self.state.is_calibration_marked(base):
             return
-        results = self.state.calibration_results.get(base)
+        results = self.state.get_calibration_results(base)
         corners = self.session.get_corners(base)  # Lazy load from disk
         if self.calibration_debugger.needs_corner_refresh(results, corners):
             if self.schedule_calibration_job(base, priority=True):
@@ -168,10 +166,9 @@ class CalibrationWorkflow(QObject):
 
     def schedule_calibration_job(self, base: str, *, force: bool = False, priority: bool = False) -> bool:
         """Schedule a calibration job for a specific base."""
-        # Support both datasets (loader) and collections
-        if not (self.session.loader or self.session.collection) or not base or base not in self.state.calibration_marked:
+        if self.session.image_source is None or not base or not self.state.is_calibration_marked(base):
             return False
-        results = self.state.calibration_results.get(base)
+        results = self.state.get_calibration_results(base)
         corners = self.session.get_corners(base)  # Lazy load from disk
         if not force and not self.calibration_debugger.needs_corner_refresh(results, corners):
             return False
@@ -188,30 +185,21 @@ class CalibrationWorkflow(QObject):
         results: Dict[str, Optional[bool]],
         corners: Dict[str, Optional[List[List[float]]]],
     ) -> None:
-        """Handle calibration results when ready."""
+        """Store a detection: a non-candidate becomes an automatic candidate only when a board was found."""
         normalized_results = dict(results or {})
         normalized_corners = dict(corners or {})
-        self._sanitize_calibration_payload(base, normalized_results, normalized_corners)
-
-        # Check if at least one channel detected a pattern
         has_detection = any(v is True for v in normalized_results.values())
 
-        # Auto-mark as calibration if pattern detected and not already marked
-        was_unmarked = base not in self.state.calibration_marked
-        if was_unmarked:
-            if has_detection:
-                # Auto-mark this image as calibration candidate
-                self.state.set_calibration_mark(base, marked=True, auto=True)
-                log_debug(f"Auto-marked {base} as calibration candidate (pattern detected)", "CALIB_WORKFLOW")
-            else:
-                # No pattern detected and not marked - emit signal and skip storing
-                self.calibrationDetectionCompleted.emit(base, False)
-                return
-
-        # Use the state method to update results (not property assignment)
-        self.state.set_calibration_results(base, normalized_results)
-        self.session.set_corners(base, normalized_corners)  # Save corners to disk immediately
-        self.state.refresh_calibration_entry(base)
+        was_candidate = self.state.is_calibration_marked(base)
+        # The entry and the corners (saved with the next flush, stamped with this detection)
+        if not self.session.record_calibration_detection(
+            base, normalized_results, normalized_corners, origin=ORIGIN_CHESSBOARD
+        ):
+            # No pattern on a non-candidate: nothing is stored
+            self.calibrationDetectionCompleted.emit(base, False)
+            return
+        if not was_candidate:
+            log_debug(f"Auto-marked {base} as calibration candidate (pattern detected)", "CALIB_WORKFLOW")
         self._invalidate_overlay_cache(base)
         current = self._get_current_base()
         if current == base:
@@ -242,15 +230,6 @@ class CalibrationWorkflow(QObject):
         self.calibrationDetectionError.emit(base, message)
         self.calibrationDetectionCompleted.emit(base, False)
 
-    def _sanitize_calibration_payload(
-        self,
-        base: str,
-        results: Dict[str, Optional[bool]],
-        corners: Dict[str, Optional[List[List[float]]]],
-    ) -> None:
-        """Sanitize calibration payload (currently no-op, kept for future use)."""
-        return
-
     def count_calibration_samples(self) -> Dict[str, int]:
         """Quick count of calibration samples WITHOUT loading corners from disk.
 
@@ -263,11 +242,11 @@ class CalibrationWorkflow(QObject):
 
         out_intrinsic = self.state.calibration_outliers_intrinsic
         for base in image_bases:
-            if base not in self.state.calibration_marked:
+            if not self.state.is_calibration_marked(base):
                 continue
             # Use cached results instead of loading corners
-            results = self.state.calibration_results.get(base, {})
-            for channel in ("lwir", "visible"):
+            results = self.state.get_calibration_results(base)
+            for channel in CHANNEL_DIR_NAMES:
                 if base in out_intrinsic.get(channel, set()):
                     continue
                 # Check if detection was successful
@@ -284,7 +263,6 @@ class CalibrationWorkflow(QObject):
         ``calibrateCamera`` cost is superlinear in view count, so this keeps the
         same precision in minutes instead of ~1h on hundreds of views.
         """
-        # Get image bases from loader or collection
         image_bases = self.session.get_all_bases()
         if not image_bases:
             return []
@@ -294,13 +272,13 @@ class CalibrationWorkflow(QObject):
         out_intrinsic = self.state.calibration_outliers_intrinsic
         per_channel: Dict[str, List[ViewCandidate]] = {"lwir": [], "visible": []}
         for base in image_bases:
-            if base not in self.state.calibration_marked:
+            if not self.state.is_calibration_marked(base):
                 continue
             bucket = self.session.get_corners(base) or {}  # Lazy load corners
             image_sizes = bucket.get("image_size", {})
-            results = self.state.calibration_results.get(base, {})
+            results = self.state.get_calibration_results(base)
             in_both = results.get("lwir") is True and results.get("visible") is True
-            for channel in ("lwir", "visible"):
+            for channel in CHANNEL_DIR_NAMES:
                 if base in out_intrinsic.get(channel, set()):
                     continue
                 points = bucket.get(channel)
@@ -349,9 +327,9 @@ class CalibrationWorkflow(QObject):
 
         out_extrinsic = self.state.calibration_outliers_extrinsic
         for base in image_bases:
-            if base not in self.state.calibration_marked or base in out_extrinsic:
+            if not self.state.is_calibration_marked(base) or base in out_extrinsic:
                 continue
-            results = self.state.calibration_results.get(base, {})
+            results = self.state.get_calibration_results(base)
             # Need both channels detected
             if results.get("lwir") is True and results.get("visible") is True:
                 count += 1
@@ -374,7 +352,7 @@ class CalibrationWorkflow(QObject):
         by_base: Dict[str, CalibrationExtrinsicSample] = {}
         candidates: List[ViewCandidate] = []
         for base in image_bases:
-            if base not in self.state.calibration_marked or base in out_extrinsic:
+            if not self.state.is_calibration_marked(base) or base in out_extrinsic:
                 continue
             bucket = self.session.get_corners(base) or {}  # Lazy load corners
             lwir_points = bucket.get("lwir")

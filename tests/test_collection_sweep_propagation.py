@@ -18,9 +18,11 @@ def test_distribute_propagates_all_sweep_flags_to_children(sample_collection):
     collection = Collection(sample_collection)
     assert collection.discover_children()
 
+    collection.aggregate_from_children()  # the read each child save is based on
     collection.distribute_to_children(
         marks={},
-        calibration_marked=set(),
+        calibration={},
+        overrides=set(),
         sweep_flags={"patterns": True, "quality": True},
     )
 
@@ -40,9 +42,11 @@ def test_distribute_only_sets_true_flags(sample_collection):
         yaml.safe_dump({"marks": {}, "sweep_flags": {"duplicates": True}})
     )
 
+    collection.aggregate_from_children()  # the read each child save is based on
     collection.distribute_to_children(
         marks={},
-        calibration_marked=set(),
+        calibration={},
+        overrides=set(),
         sweep_flags={"patterns": True, "duplicates": False},
     )
 

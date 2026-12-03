@@ -1,0 +1,31 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 5
+  suggestions:
+  - id: 1
+    class_id: '1'
+    bbox: [0.025460993871092796, 0.39706146717071533, 0.04588562622666359, 0.09478897601366043]
+    score: 0.4953012466430664
+    phrase: person
+    attributes: {truncation: true}
+    status: covered
+    covers: {label_id: 2, iou: 0.9024}
+  - id: 2
+    class_id: '1'
+    bbox: [0.10998685657978058, 0.3878694474697113, 0.07973136752843857, 0.10655184090137482]
+    score: 0.4911887049674988
+    phrase: person
+    status: covered
+    covers: {label_id: 1, iou: 0.8107}
+  - id: 3
+    class_id: '11'
+    bbox: [0.844115674495697, 0.3383272886276245, 0.032888393849134445, 0.05189422145485878]
+    score: 0.3535129725933075
+    phrase: traffic sign
+    status: pending
+  - id: 4
+    class_id: '11'
+    bbox: [0.8409401774406433, 0.375781774520874, 0.018072165548801422, 0.020148474723100662]
+    score: 0.33980581164360046
+    phrase: traffic sign
+    status: pending

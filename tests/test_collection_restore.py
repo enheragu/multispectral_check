@@ -1,16 +1,18 @@
-"""Dataset › Restore from trash with a collection open (real ImageViewer, offscreen).
+"""Dataset › Restore from trash and Reset dataset with a collection open (real ImageViewer, offscreen).
 
 Restoring used to need a single dataset ("Load a dataset first."). With a collection open,
 it now restores each child dataset through its own session, and the collection is read
-again at the same image.
+again at the same image. Reset stays per dataset: it says how to reset the collection's datasets.
 """
 import pytest
 
 pytest.importorskip("PyQt6")
-pytest.importorskip("cv2")
+
+from PyQt6.QtWidgets import QInputDialog
 
 import viewer_harness as vh
 from common.reasons import REASON_BLURRY, REASON_DUPLICATE
+from common.ui_messages import MSG_RESET_IS_PER_DATASET
 
 
 @pytest.fixture
@@ -63,5 +65,24 @@ def test_collection_restore_with_nothing_to_restore(collection, monkeypatch):
 
         assert viewer.test_messages[-1] == ("Restore", "No image pairs deleted as 'sync' in to_delete.")
         assert len(viewer.session.get_all_bases()) == loader_count
+    finally:
+        vh.close_viewer(viewer)
+
+
+def test_reset_with_a_collection_open_says_it_is_per_dataset(collection, monkeypatch):
+    viewer = vh.open_viewer(monkeypatch, collection.parent)
+    try:
+        viewer._load_collection(collection)
+        asked = []
+        monkeypatch.setattr(QInputDialog, "getText",
+                            staticmethod(lambda *args, **kwargs: asked.append(args) or ("", False)))
+
+        viewer.dataset_actions.reset_dataset()
+
+        assert viewer.test_messages[-1] == ("Reset dataset", MSG_RESET_IS_PER_DATASET)
+        assert asked == []
+        assert viewer.session.collection is not None
+        for child in ("dsA", "dsB", "dsC"):  # nothing was reset: each trash is still there
+            assert (collection / child / "to_delete").is_dir()
     finally:
         vh.close_viewer(viewer)

@@ -12,14 +12,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
+from backend.dataset_loader import read_image_file
 from common.log_utils import log_info, log_warning, log_debug, is_debug_enabled
 
+if TYPE_CHECKING:
+    from backend.services.image_source import ImageSource
+
 _SUPPORTED_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+# The channel matched first decides which pattern name match_base returns: its own order,
+# so reordering the shared CHANNEL_DIR_NAMES cannot change the sweep's result.
+_MATCH_ORDER = ("visible", "lwir")
 
 
 @dataclass(frozen=True)
@@ -29,9 +36,14 @@ class PatternTemplate:
     histogram: np.ndarray  # normalized histogram for fast comparison
 
 
-def _read_grayscale(path: Path) -> Optional[np.ndarray]:
+def _read_template(path: Path) -> Optional[np.ndarray]:
+    """Read a pattern template as grayscale, ignoring EXIF orientation like every image read.
+
+    A template is a file of the patterns folder, not a dataset image, so it has no source to
+    resolve it: it is the one path-level read_image_file caller besides DatasetLoader.read_image.
+    """
     try:
-        img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        img = read_image_file(path, gray=True)
     except Exception as exc:  # noqa: BLE001
         log_debug(f"pattern_matcher: failed to read {path}: {exc}", "PATTERN")
         return None
@@ -123,7 +135,7 @@ class PatternMatcher:
         for path in sorted(self.patterns_dir.iterdir()):
             if not path.is_file() or path.suffix.lower() not in _SUPPORTED_EXTS:
                 continue
-            img = _read_grayscale(path)
+            img = _read_template(path)
             if img is None:
                 log_warning(f"Failed to load pattern: {path.name}", "PATTERN")
                 continue
@@ -143,19 +155,17 @@ class PatternMatcher:
     def has_patterns(self) -> bool:
         return bool(self._templates)
 
-    def match_path_detailed(self, image_path: Path) -> Optional[str]:
-        """Check if image matches any pattern and return pattern name."""
-        img = _read_grayscale(image_path)
-        if img is None:
-            return None
-        return self.match_image_detailed(img)
+    def match_base(self, source: "ImageSource", base: str) -> Optional[str]:
+        """Name of the first pattern the visible, then the lwir, image of base matches, or None.
 
-    def match_any_paths_detailed(self, image_paths: Sequence[Optional[Path]]) -> Optional[str]:
-        """Check if any path matches any pattern and return pattern name."""
-        for path in image_paths:
-            if not path or not path.exists():
+        The images are read through source.read_image; a missing or undecodable channel is
+        skipped.
+        """
+        for channel in _MATCH_ORDER:
+            gray = source.read_image(base, channel, gray=True)
+            if gray is None:
                 continue
-            pattern_name = self.match_path_detailed(path)
+            pattern_name = self.match_image_detailed(gray)
             if pattern_name:
                 return pattern_name
         return None

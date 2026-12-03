@@ -53,7 +53,8 @@ class HandlerRegistry:
         if handler:
             log_debug(f"Notifying handler {dataset_path.name} of cache change", "REGISTRY")
             handler.mark_dirty()
-        log_debug(f"No handler registered for {dataset_path.name}, skipping notification", "REGISTRY")
+        else:
+            log_debug(f"No handler registered for {dataset_path.name}, skipping notification", "REGISTRY")
 
     def flush_all(self) -> None:
         """Force flush all registered handlers."""

@@ -6,9 +6,10 @@ The interactive panel (`_extrinsic_group`, QLabel-based) and the PDF builder
 translation, baseline and Euler values inline. Those computations were extracted
 into pure helpers so both paths agree; these tests lock the helpers' behaviour and
 that the HTML path (which is Qt-free — returns a string, touches no widgets) is
-consistent with them.
+consistent with them. The square size comes from effective_square_size_mm (tested in
+test_calibration_resolver); the dialog keeps it in metres as `_square_size_m`.
 
-The helpers only read `self.file_metadata` / `self.extrinsic` and call other pure
+The helpers only read `self._square_size_m` / `self.extrinsic` and call other pure
 `_format_*` methods, so we exercise them on an uninitialised instance (`__new__`)
 without building the dialog or needing a QApplication.
 """
@@ -22,40 +23,17 @@ from frontend.widgets.calibration_check_dialog import CalibrationCheckDialog
 IDENTITY = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 
 
-def _dialog(extrinsic=None, square_size=None):
+def _dialog(extrinsic=None, square_size_m=None):
     d = CalibrationCheckDialog.__new__(CalibrationCheckDialog)
     d.extrinsic = extrinsic or {}
-    d.file_metadata = {"square_size": square_size} if square_size is not None else {}
+    d._square_size_m = square_size_m  # effective_square_size_mm, in metres (test_calibration_resolver)
     return d
-
-
-# --- _resolve_square_size_m ------------------------------------------------
-
-def test_square_size_mm_dict():
-    assert _dialog(square_size={"value": 30, "unit": "mm"})._resolve_square_size_m() == pytest.approx(0.030)
-
-
-def test_square_size_cm_dict():
-    assert _dialog(square_size={"value": 3, "unit": "cm"})._resolve_square_size_m() == pytest.approx(0.030)
-
-
-def test_square_size_m_dict():
-    assert _dialog(square_size={"value": 0.03, "unit": "m"})._resolve_square_size_m() == pytest.approx(0.030)
-
-
-def test_square_size_bare_number_assumed_mm():
-    assert _dialog(square_size=25)._resolve_square_size_m() == pytest.approx(0.025)
-
-
-def test_square_size_missing_is_none():
-    assert _dialog()._resolve_square_size_m() is None
-    assert _dialog(square_size={"unit": "mm"})._resolve_square_size_m() is None  # no value
 
 
 # --- translation / baseline text ------------------------------------------
 
 def test_translation_text_meters_when_square_size_known():
-    txt = _dialog(square_size={"value": 100, "unit": "mm"})._extrinsic_translation_text([2.0, 0.0, 0.0], 0.1)
+    txt = _dialog(square_size_m=0.1)._extrinsic_translation_text([2.0, 0.0, 0.0], 0.1)
     assert "(m)" in txt and "0.2000" in txt
 
 
@@ -104,7 +82,7 @@ def test_html_rows_reflect_helpers():
         "rejected_views": [1, 2],
         "reprojection_error": 0.1234,
     }
-    d = _dialog(extrinsic=ext, square_size={"value": 100, "unit": "mm"})
+    d = _dialog(extrinsic=ext, square_size_m=0.1)
     html = d._build_extrinsic_html_rows()
     # Baseline / translation rendered in meters (square size = 0.1 m)
     assert "0.2000 m" in html

@@ -1,0 +1,68 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 11
+  suggestions:
+  - id: 1
+    class_id: '4'
+    bbox: [0.39851808547973633, 0.4712238311767578, 0.033258918672800064, 0.08470065146684647]
+    score: 0.4895159602165222
+    phrase: bicycle
+    attributes: {propulsion: bicycle}
+    status: pending
+  - id: 2
+    class_id: '1'
+    bbox: [0.5183485746383667, 0.4588756263256073, 0.034589145332574844, 0.12199590355157852]
+    score: 0.6248366832733154
+    phrase: person
+    status: covered
+    covers: {label_id: 1, iou: 0.784}
+  - id: 3
+    class_id: '2'
+    bbox: [0.04979819059371948, 0.46775197982788086, 0.0953511893749237, 0.08593865483999252]
+    score: 0.596238374710083
+    phrase: car
+    attributes: {truncation: true}
+    status: pending
+  - id: 4
+    class_id: '1'
+    bbox: [0.39993077516555786, 0.45217180252075195, 0.02983478270471096, 0.10420235246419907]
+    score: 0.61458820104599
+    phrase: person
+    status: covered
+    covers: {label_id: 2, iou: 0.6941}
+  - id: 5
+    class_id: '2'
+    bbox: [0.670539379119873, 0.45920678973197937, 0.030285995453596115, 0.022811807692050934]
+    score: 0.4094119966030121
+    phrase: car
+    status: pending
+  - id: 6
+    class_id: '2'
+    bbox: [0.23793160915374756, 0.4329048991203308, 0.046791333705186844, 0.014073800295591354]
+    score: 0.3827761709690094
+    phrase: car
+    status: pending
+  - id: 7
+    class_id: '1'
+    bbox: [0.15685676038265228, 0.4320533573627472, 0.014109918847680092, 0.025181686505675316]
+    score: 0.2806780934333801
+    phrase: person
+    status: pending
+  - id: 8
+    class_id: '2'
+    bbox: [0.12317999452352524, 0.4360526502132416, 0.02700548991560936, 0.023030128329992294]
+    score: 0.30511805415153503
+    phrase: car
+    status: pending
+  - id: 9
+    class_id: '11'
+    bbox: [0.20951251685619354, 0.36185985803604126, 0.024851862341165543, 0.034937821328639984]
+    score: 0.4535405933856964
+    phrase: traffic sign
+    status: pending
+  - id: 10
+    class_id: '2'
+    bbox: [0.13451558351516724, 0.4363783001899719, 0.05133507028222084, 0.026102004572749138]
+    score: 0.3318246901035309
+    phrase: car
+    status: pending

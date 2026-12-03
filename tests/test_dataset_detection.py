@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.services.collection import Collection
+from backend.dataset_layout import is_collection_dir, is_dataset_dir
 
 
 class TestDatasetDetection:
@@ -27,7 +27,7 @@ class TestDatasetDetection:
         (dataset / "visible").mkdir()
 
         # Verificar estructura de dataset
-        assert Collection._is_dataset_dir(dataset), \
+        assert is_dataset_dir(dataset), \
             "Directorio con lwir/ y visible/ debe detectarse como dataset"
 
     def test_standalone_dataset_is_collection(self, tmp_path: Path):
@@ -46,7 +46,7 @@ class TestDatasetDetection:
         # NOTA: standalone NO tiene hijos, así que is_collection_dir retorna False
         # La consideración como "collection a efectos prácticos" se hace en UI
         # cuando se carga un dataset suelto (se trata igual que collection)
-        has_dataset_structure = Collection._is_dataset_dir(standalone)
+        has_dataset_structure = is_dataset_dir(standalone)
         assert has_dataset_structure, \
             "Standalone dataset debe tener estructura de dataset"
 
@@ -62,7 +62,7 @@ class TestDatasetDetection:
             (child / "lwir").mkdir()
             (child / "visible").mkdir()
 
-        assert Collection.is_collection_dir(collection), \
+        assert is_collection_dir(collection), \
             "Directorio con datasets hijos debe ser collection"
 
     def test_directory_with_single_child_is_collection(self, tmp_path: Path):
@@ -79,7 +79,7 @@ class TestDatasetDetection:
         (child / "lwir").mkdir()
         (child / "visible").mkdir()
 
-        assert Collection.is_collection_dir(parent), \
+        assert is_collection_dir(parent), \
             "Directorio con un dataset hijo debe ser collection"
 
     def test_empty_directory_not_collection(self, tmp_path: Path):
@@ -87,9 +87,9 @@ class TestDatasetDetection:
         empty = tmp_path / "empty"
         empty.mkdir()
 
-        assert not Collection._is_dataset_dir(empty), \
+        assert not is_dataset_dir(empty), \
             "Directorio vacío no debe ser dataset"
-        assert not Collection.is_collection_dir(empty), \
+        assert not is_collection_dir(empty), \
             "Directorio vacío no debe ser collection"
 
     def test_directory_without_datasets_not_collection(self, tmp_path: Path):
@@ -99,7 +99,7 @@ class TestDatasetDetection:
         (parent / "random_folder").mkdir()
         (parent / "another_folder").mkdir()
 
-        assert not Collection.is_collection_dir(parent), \
+        assert not is_collection_dir(parent), \
             "Directorio sin datasets hijos no debe ser collection"
 
 
@@ -127,7 +127,7 @@ class TestWorkspaceExclusion:
         (dataset / "visible").mkdir()
 
         # Estructuralmente SÍ es collection (tiene dataset hijo)
-        assert Collection.is_collection_dir(workspace), \
+        assert is_collection_dir(workspace), \
             "Workspace tiene estructura de collection (datasets hijos)"
 
         # PERO la UI debe excluirlo de cargarse como collection
@@ -172,7 +172,7 @@ class TestWorkspaceExclusion:
         path = workspace
 
         # Simulate the check from _load_path
-        is_collection = Collection.is_collection_dir(path)
+        is_collection = is_collection_dir(path)
         is_workspace_root = str(path) == workspace_dir
 
         assert is_collection, "Workspace has collection structure"
@@ -182,3 +182,23 @@ class TestWorkspaceExclusion:
         should_load_as_collection = is_collection and not is_workspace_root
         assert not should_load_as_collection, \
             "Workspace root should NOT be loaded as collection even if it has collection structure"
+
+
+class TestDatasetHandlerKind:
+    """DatasetHandler uses the same collection rule as every other discovery."""
+
+    def test_collection_with_jpg_lwir_and_png_visible_is_a_collection(self, tmp_path: Path, monkeypatch):
+        pytest.importorskip("PyQt6")
+        from viewer_harness import isolate_app_home
+        from backend.services.dataset_handler import DatasetHandler
+
+        isolate_app_home(tmp_path, monkeypatch)
+        collection = tmp_path / "collection"
+        child = collection / "seq1"
+        (child / "lwir").mkdir(parents=True)
+        (child / "visible").mkdir(parents=True)
+        (child / "lwir" / "000001.jpg").write_bytes(b"lwir")
+        (child / "visible" / "000001.png").write_bytes(b"visible")
+
+        assert DatasetHandler(collection).is_collection
+        assert not DatasetHandler(child).is_collection

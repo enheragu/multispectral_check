@@ -2,6 +2,8 @@
 
 Includes:
 - Overview panel (counts by channel, source)
+- Review panel: per class, the detector suggestions by status, the boxes added
+  by hand and the acceptance rate (from the summary's ``review``)
 - Per-class breakdown with attributes
 - 2×2 chart grid (YOLO-style):
   Top-left  = class histogram (horizontal bars)
@@ -12,7 +14,7 @@ Includes:
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from PyQt6.QtCore import Qt, QRectF, QSizeF, QMarginsF
 from PyQt6.QtGui import QColor, QPainter, QPen, QPageLayout, QPageSize, QPixmap, QTextDocument
@@ -32,6 +34,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from backend.services.labels.label_types import (
+    LABEL_CHANNELS, LABEL_SOURCES, REVIEW_RECLASSIFIED, AnnotationSource, SuggestionStatus,
+)
 from frontend.widgets import style
 
 # ---------------------------------------------------------------------------
@@ -39,6 +44,16 @@ from frontend.widgets import style
 # ---------------------------------------------------------------------------
 _CHART_W = style.CHART_W_GRID
 _CHART_H = style.CHART_H_GRID
+
+# Review count keys of the Review panel, in column order: the suggestion statuses, with the
+# reclassified suggestions (counted apart from accepted and edited) after the rejected ones
+_REVIEW_STATUSES = (
+    SuggestionStatus.PENDING.value, SuggestionStatus.ACCEPTED.value, SuggestionStatus.EDITED.value,
+    SuggestionStatus.REJECTED.value, REVIEW_RECLASSIFIED, SuggestionStatus.COVERED.value,
+)
+# Review count keys that are a wrong suggested class: a rejection, or a box a person saved
+# with another class
+_REVIEW_WRONG = (SuggestionStatus.REJECTED.value, REVIEW_RECLASSIFIED)
 
 # Colour palette for per-class items (12 distinguishable colours)
 _CLASS_COLORS = [
@@ -58,6 +73,8 @@ class LabelReportDialog(QDialog):
         parent: Parent widget.
         summary: Labels summary dict.
         title: Window / header title.
+        refresh_summary: Gives the summary derived again; the Refresh button shows
+            it (disabled without one).
     """
 
     def __init__(
@@ -65,11 +82,12 @@ class LabelReportDialog(QDialog):
         parent: Optional[QWidget] = None,
         summary: Optional[Dict[str, Any]] = None,
         title: str = "Label report",
+        refresh_summary: Optional[Callable[[], Dict[str, Any]]] = None,
     ) -> None:
         super().__init__(parent)
         self.summary: Dict[str, Any] = summary or {}
         self._title = title
-        self._refresh_callback = None
+        self._refresh_summary = refresh_summary
         self.setWindowTitle(title)
         self.setMinimumWidth(style.DIALOG_REPORT_MIN_W)
         self._build_ui()
@@ -85,12 +103,9 @@ class LabelReportDialog(QDialog):
             return
         super().keyPressEvent(event)
 
-    def refresh(self, summary: Dict[str, Any], title: Optional[str] = None) -> None:
+    def refresh(self, summary: Dict[str, Any]) -> None:
         """Refresh the dialog with new summary data."""
         self.summary = summary
-        if title:
-            self._title = title
-            self.setWindowTitle(title)
         self._rebuild_ui()
 
     # ------------------------------------------------------------------
@@ -114,7 +129,9 @@ class LabelReportDialog(QDialog):
         header.setStyleSheet(style.heading_style(14))
         card_layout.addWidget(header)
 
-        if not self.summary or not self.summary.get("total_annotations"):
+        has_labels = bool(self.summary.get("total_annotations"))
+        review_rows = _review_rows(self.summary)
+        if not has_labels:
             empty = QLabel("No labels found.")
             empty.setStyleSheet(f"color: {style.TEXT_CAPTION};")
             card_layout.addWidget(empty)
@@ -123,6 +140,12 @@ class LabelReportDialog(QDialog):
             card_layout.addWidget(style.section_heading_label("Overview"))
             card_layout.addWidget(self._overview_panel())
 
+        if review_rows:
+            # Suggestion review per class
+            card_layout.addWidget(style.section_heading_label("Review"))
+            card_layout.addWidget(self._review_panel(review_rows))
+
+        if has_labels:
             # Charts 2×2 grid with class selector
             card_layout.addWidget(style.section_heading_label("Distribution"))
             card_layout.addWidget(self._charts_section())
@@ -146,6 +169,7 @@ class LabelReportDialog(QDialog):
         btn_row.setContentsMargins(0, 8, 0, 0)
         btn_row.addStretch(1)
         refresh_btn = QPushButton("Refresh")
+        refresh_btn.setEnabled(self._refresh_summary is not None)
         refresh_btn.clicked.connect(self._on_refresh_clicked)
         btn_row.addWidget(refresh_btn)
         pdf_btn = QPushButton("Export PDF")
@@ -188,12 +212,33 @@ class LabelReportDialog(QDialog):
 
         by_src = s.get("by_source", {})
         parts = []
-        for key in ("manual", "reviewed", "auto"):
+        for key in LABEL_SOURCES:
             cnt = by_src.get(key, 0)
             if cnt:
                 parts.append(f"{key}: {cnt}")
         form.addRow(self._field("Annotations by source"), self._value("  ·  ".join(parts) if parts else "—"))
 
+        return panel
+
+    def _review_panel(self, rows: List[List[str]]) -> QWidget:
+        """Table of the suggestion review per class (rows from _review_rows)."""
+        panel, vbox = style.make_panel("label_review_panel", margins=(10, 8, 10, 8), spacing=6)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(4)
+        for r, row in enumerate(rows):
+            for c, text in enumerate(row):
+                bold = r == 0 or r == len(rows) - 1  # header and total row
+                cell = self._field(text) if bold else self._value(text)
+                if c > 0:
+                    cell.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                grid.addWidget(cell, r, c)
+        vbox.addLayout(grid)
+        caption = QLabel(_REVIEW_CAPTION)
+        caption.setWordWrap(True)
+        caption.setStyleSheet(f"color: {style.TEXT_CAPTION};")
+        vbox.addWidget(caption)
         return panel
 
     # ------------------------------------------------------------------
@@ -325,7 +370,7 @@ class LabelReportDialog(QDialog):
 
             by_ch = cls_data.get("by_channel", {})
             ch_parts = []
-            for ch in ("visible", "lwir"):
+            for ch in LABEL_CHANNELS:
                 cnt = by_ch.get(ch, 0)
                 if cnt:
                     ch_parts.append(f"{ch}: {cnt}")
@@ -334,7 +379,7 @@ class LabelReportDialog(QDialog):
 
             by_src = cls_data.get("by_source", {})
             src_parts = []
-            for src in ("manual", "reviewed", "auto"):
+            for src in LABEL_SOURCES:
                 cnt = by_src.get(src, 0)
                 if cnt:
                     src_parts.append(f"{src}: {cnt}")
@@ -367,8 +412,8 @@ class LabelReportDialog(QDialog):
         return lbl
 
     def _on_refresh_clicked(self) -> None:
-        if self._refresh_callback:
-            self._refresh_callback()
+        if self._refresh_summary is not None:
+            self.refresh(self._refresh_summary())
 
     def _build_pdf_html(self) -> str:
         """Build HTML string for QTextDocument-based PDF export."""
@@ -410,7 +455,7 @@ class LabelReportDialog(QDialog):
         imgs = s.get("images_labeled", {})
         by_ch = s.get("by_channel", {})
         by_src = s.get("by_source", {})
-        src_parts = [f"{k}: {v}" for k in ("manual", "reviewed", "auto") if (v := by_src.get(k, 0))]
+        src_parts = [f"{k}: {v}" for k in LABEL_SOURCES if (v := by_src.get(k, 0))]
         overview_rows = (
             _row("Total annotations", str(s.get("total_annotations", 0)))
             + _row("Images labelled", f"visible: {imgs.get('visible', 0)}  ·  lwir: {imgs.get('lwir', 0)}")
@@ -458,11 +503,11 @@ class LabelReportDialog(QDialog):
             display = f"{class_id}: {cls_name}" if class_id != cls_name else str(cls_name)
             cls_rows = ""
             cls_by_ch = cls_data.get("by_channel", {})
-            ch_parts = [f"{ch}: {cls_by_ch[ch]}" for ch in ("visible", "lwir") if cls_by_ch.get(ch)]
+            ch_parts = [f"{ch}: {cls_by_ch[ch]}" for ch in LABEL_CHANNELS if cls_by_ch.get(ch)]
             if ch_parts:
                 cls_rows += _row("Channels", "  ·  ".join(ch_parts))
             cls_by_src = cls_data.get("by_source", {})
-            src_p = [f"{k}: {v}" for k in ("manual", "reviewed", "auto") if (v := cls_by_src.get(k, 0))]
+            src_p = [f"{k}: {v}" for k in LABEL_SOURCES if (v := cls_by_src.get(k, 0))]
             if src_p:
                 cls_rows += _row("Source", "  ·  ".join(src_p))
             attrs: Dict[str, Dict[str, int]] = cls_data.get("attributes", {})
@@ -476,6 +521,22 @@ class LabelReportDialog(QDialog):
                 f'{cls_rows}</table>'
             )
 
+        # ---- review ----
+        review_rows = _review_rows(s)
+        review_html = ""
+        if review_rows:
+            header, *body = review_rows
+            cells = "".join(f'<td class="lbl" align="right">{h}</td>' if i else f'<td class="lbl">{h}</td>'
+                            for i, h in enumerate(header))
+            review_html = f"<tr>{cells}</tr>"
+            for r, row in enumerate(body):
+                tag = ' class="lbl"' if r == len(body) - 1 else ""
+                review_html += "<tr>" + "".join(
+                    f'<td{tag} align="right">{v}</td>' if i else f"<td{tag}>{v}</td>"
+                    for i, v in enumerate(row)) + "</tr>"
+            review_html = (f'<table class="data" width="100%" cellspacing="0">{review_html}</table>'
+                           f'<p style="color:#9099a8; font-size:8pt;">{_REVIEW_CAPTION}</p>')
+
         css = (
             f"body {{ font-family: Arial, sans-serif; font-size: 9pt; color: {style.TEXT_TITLE}; }}"
             f" h2 {{ font-size: 14pt; font-weight: bold; color: {style.TEXT_TITLE}; margin: 4pt 0 10pt 0; }}"
@@ -485,6 +546,7 @@ class LabelReportDialog(QDialog):
         )
 
         overview_section = _panel(f'<table class="data" width="100%" cellspacing="0">{overview_rows}</table>')
+        review_section = f'<h3>Review</h3>{_panel(review_html)}' if review_html else ""
         charts_section = _panel(charts_html) if charts_html else ""
         classes_section = _panel(classes_html) if classes_html else ""
 
@@ -494,6 +556,7 @@ class LabelReportDialog(QDialog):
             f' border-bottom:1px solid #c0c6d0;">{meta_line}</p>'
             f'<h2>Label Report</h2>'
             f'<h3>Overview</h3>{overview_section}'
+            f'{review_section}'
             f'<h3>Distribution</h3>{charts_section}'
             f'<h3>Classes</h3>{classes_section}'
             f'</body></html>'
@@ -517,6 +580,63 @@ class LabelReportDialog(QDialog):
         doc.setHtml(self._build_pdf_html())
         doc.setPageSize(QSizeF(printer.pageRect(QPrinter.Unit.Point).size()))
         getattr(doc, "print")(printer)
+
+
+# ======================================================================
+# Review table (shared by the panel and the PDF)
+# ======================================================================
+
+_REVIEW_CAPTION = (
+    "Suggestions of the detector by review status; reclassified: accepted or edited, then "
+    "saved with another class; manual: boxes drawn by hand. "
+    "Acceptance = (accepted + edited) / (accepted + edited + rejected + reclassified)."
+)
+
+
+def _review_rows(summary: Dict[str, Any]) -> List[List[str]]:
+    """Rows of the Review table: a header, one row per class, and a total row.
+
+    A class row gives its suggestions per status (``summary['review']['by_class']``),
+    its labels drawn by hand (``by_class[...]['by_source']['manual']``) and the
+    acceptance rate, where a reclassified suggestion (``REVIEW_RECLASSIFIED``: its label
+    has another class) counts as wrong for the suggested class, like a rejection.
+    Classes are those with suggestions or with labels drawn by hand (a class the
+    detector never proposed is its plainest miss), most suggested first,
+    so the total's Manual is every label drawn by hand. Names come from
+    ``class_names`` (any counted class), else the class bucket. [] when the summary
+    has no suggestions (or no ``review``).
+    """
+    review = summary.get("review", {}).get("by_class", {})
+    if not review:
+        return []
+    by_class = summary.get("by_class", {})
+    names = summary.get("class_names", {})
+    manual_key = AnnotationSource.MANUAL.value
+
+    def manual_of(cid: str) -> int:
+        return by_class.get(cid, {}).get("by_source", {}).get(manual_key, 0)
+
+    class_ids = set(review) | {cid for cid in by_class if manual_of(cid)}
+
+    def row(name: str, counts: Dict[str, int], manual: int) -> List[str]:
+        accepted = sum(counts.get(st.value, 0) for st in (SuggestionStatus.ACCEPTED, SuggestionStatus.EDITED))
+        decided = accepted + sum(counts.get(key, 0) for key in _REVIEW_WRONG)
+        rate = f"{100 * accepted / decided:.0f}%" if decided else "—"
+        return [name, *(str(counts.get(st, 0)) for st in _REVIEW_STATUSES), str(manual), rate]
+
+    rows = [["Class", *(st.capitalize() for st in _REVIEW_STATUSES), manual_key.capitalize(), "Acceptance"]]
+    totals: Dict[str, int] = {}
+    total_manual = 0
+    for cid in sorted(class_ids, key=lambda c: (-sum(review.get(c, {}).values()), -manual_of(c), str(c))):
+        counts = review.get(cid, {})
+        name = names.get(cid) or by_class.get(cid, {}).get("name") or cid
+        manual = manual_of(cid)
+        rows.append(row(f"{cid}: {name}" if cid != name else str(name), counts, manual))
+        for status, n in counts.items():
+            totals[status] = totals.get(status, 0) + n
+        total_manual += manual
+    rows.append(row("Total", totals, total_manual))
+    return rows
 
 
 # ======================================================================

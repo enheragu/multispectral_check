@@ -16,7 +16,17 @@ Each release links to its git tag.
 
 Versioning note: minor releases mark visible feature jumps; patch releases cover bugfixes and maintenance updates, including docs/help polish that does not change behavior.
 
-## [Unreleased]
+## [0.12.0](https://github.com/enheragu/multispectral_check/releases/tag/v0.12.0) - 2026-12-03
+- Feature: detector boxes are kept as suggestions to accept, edit or reject; what a person rejected or saved with another class is not proposed again. *Run labelling on dataset…* runs in the background, `scripts/autolabel_cli.py` labels datasets, collections or a workspace from the terminal (e.g. overnight), and the label report shows the acceptance rate per class.
+- Feature: provenance on labels, tags, calibration and exports (when, who, app version, and the model and run of an accepted suggestion); *Labelling › Labeller name…* sets the author. Versions before 0.12.0 remove these fields when they save, so update every machine first.
+- Feature: one program at a time per dataset (*Dataset in use* dialog; the command-line tools skip datasets in use), and changes made on disk by another program are never overwritten.
+- Calibration: a dataset uses its own calibration, else its collection's, else the workspace default, always whole from one place; the viewer, report and export show which, and an imported calibration must be complete.
+- Labelling: default schema 2.0.1 tuned on real data (fewer, reliable classes; street lamps by hand only), per-class detector phrases and thresholds in the labels YAML, and attribute propagation that never overrides a person.
+- Breaking: `detect_chessboards_cli.py` takes dataset, collection or workspace folders as arguments (no `--dataset` or `--overwrite`), and `.stereo_alignment.yaml` and the cache files changed their date fields (see docs/).
+- Bugfix (critical): the duplicate sweep did nothing on collections while recording it as done, and could miss duplicates. Run it again on the datasets that matter.
+- Bugfix: sweeps report honestly (cancelled or incomplete ones are not recorded as done), the blur/motion and pattern sweeps behave the same in the Dataset and Workspace menus, and "Untag all" and untag by reason now reset the tags.
+- Bugfix: opening a dataset no longer rewrites its files, nested datasets are found everywhere, EXIF-rotated images are read as stored, and label edits, Grounding DINO classes, the outliers dialog and corner files work as expected.
+- Bugfix: a rare crash during the chessboard search; chessboard detection no longer uses the GPU.
 
 ## [0.11.2](https://github.com/enheragu/multispectral_check/releases/tag/v0.11.2) - 2026-11-30
 - Bugfix: an error in a background task crashed the app while showing the "Unexpected error" message, and reports made after a restart left out the log of the session that failed.

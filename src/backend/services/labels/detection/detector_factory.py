@@ -161,20 +161,17 @@ def create_detector(
     label_config: Any = None,
     file_path: Optional[str] = None,
     confidence_threshold: Optional[float] = None,
-    image_size: Optional[Tuple[int, int]] = None,
 ) -> Tuple[DetectionModel, ClassMapper]:
     """Instantiate a detector and its matching ``ClassMapper``.
 
     This is the **only** function that imports concrete detector classes.
+    The detector reports *key* in ``ModelInfo.key``.
 
     Args:
         key: Model key from ``ModelSpec.key``.
         label_config: A ``LabelConfig`` instance (required for GDINO).
         file_path: Path to weights file (required for YOLO).
         confidence_threshold: Override the model's default threshold.
-        image_size: Dataset image dimensions ``(width, height)``.
-                    Forwarded to detectors that support resolution
-                    override (e.g. Grounding DINO).
 
     Returns:
         ``(detector, class_mapper)`` ready to pass to
@@ -201,19 +198,17 @@ def create_detector(
 
     # ----- Grounding DINO variants ----------------------------------------
     if key.startswith("gdino"):
-        return _create_gdino(key, label_config, confidence_threshold, image_size)
+        return _create_gdino(key, label_config, confidence_threshold)
 
     # ----- YOLO (ultralytics) — auto-download or custom .pt ---------------
     if key in _YOLO_AUTO_MODELS:
-        return _create_yolo(_YOLO_AUTO_MODELS[key], confidence_threshold)
+        return _create_yolo(key, _YOLO_AUTO_MODELS[key], confidence_threshold)
     if key == "yolo-custom":
-        return _create_yolo(file_path, confidence_threshold)  # type: ignore[arg-type]
+        return _create_yolo(key, file_path, confidence_threshold)  # type: ignore[arg-type]
 
     # ----- Ensemble (multi-model fusion) ----------------------------------
     if key in _ENSEMBLE_RECIPES:
-        return _create_ensemble(
-            key, label_config, file_path, confidence_threshold, image_size,
-        )
+        return _create_ensemble(key, label_config, file_path, confidence_threshold)
 
     raise ValueError(f"No factory handler for key {key!r}.")
 
@@ -226,45 +221,31 @@ def _create_gdino(
     key: str,
     label_config: Any,
     confidence_threshold: Optional[float],
-    image_size: Optional[Tuple[int, int]] = None,
 ) -> Tuple[DetectionModel, ClassMapper]:
     from .grounding_dino import GroundingDinoDetector
 
     model_id = _GDINO_HF_IDS[key]
-    kwargs: Dict[str, Any] = {"model_id": model_id}
+    kwargs: Dict[str, Any] = {"model_id": model_id, "key": key}
     if confidence_threshold is not None:
         kwargs["confidence_threshold"] = confidence_threshold
-
-    # Use image dimensions to set processing resolution so the
-    # model sees the full native image instead of downscaling to 1333px.
-    if image_size is not None:
-        longest_edge = max(image_size)
-        # Only override if the image is actually larger than the default
-        if longest_edge > 1333:
-            kwargs["max_image_size"] = longest_edge
-            log_info(
-                f"GDINO: image size {image_size[0]}×{image_size[1]} → "
-                f"max_image_size={longest_edge}"
-            )
 
     detector = GroundingDinoDetector(**kwargs)
     detector.configure_from_schema(label_config)
 
-    mapper = GroundingDinoDetector.get_identity_mapper(
-        list(detector.supported_class_ids)
-    )
+    mapper = ClassMapper.identity(detector.supported_class_ids)
     log_info(f"Created Grounding DINO detector: {model_id}")
     return detector, mapper
 
 
 def _create_yolo(
+    key: str,
     model_path: str,
     confidence_threshold: Optional[float],
 ) -> Tuple[DetectionModel, ClassMapper]:
     """Build any ultralytics-based detector (YOLO26, YOLOv8, custom, …)."""
     from .yolov8 import YoloV8Detector
 
-    kwargs: Dict[str, Any] = {"model_path": model_path}
+    kwargs: Dict[str, Any] = {"model_path": model_path, "key": key}
     if confidence_threshold is not None:
         kwargs["confidence_threshold"] = confidence_threshold
 
@@ -279,7 +260,6 @@ def _create_ensemble(
     label_config: Any,
     file_path: Optional[str],
     confidence_threshold: Optional[float],
-    image_size: Optional[Tuple[int, int]] = None,
 ) -> Tuple[DetectionModel, ClassMapper]:
     """Build an ensemble from a recipe of sub-model keys."""
     from .ensemble_detector import EnsembleDetector
@@ -292,15 +272,10 @@ def _create_ensemble(
             label_config=label_config,
             file_path=file_path,
             confidence_threshold=confidence_threshold,
-            image_size=image_size,
         )
         pairs.append((det, mapper))
 
-    ensemble = EnsembleDetector(models=pairs)
-    # Identity mapper — the ensemble already outputs schema IDs.
-    from .base import ClassMapper as _CM
-    all_ids = ensemble.supported_class_ids
-    identity_mapper = _CM(model_to_schema={i: i for i in all_ids})
-
+    ensemble = EnsembleDetector(models=pairs, key=key)
     log_info(f"Created ensemble detector: {key} ({len(pairs)} sub-models)")
-    return ensemble, identity_mapper
+    # The ensemble already outputs schema ids
+    return ensemble, ClassMapper.identity(ensemble.supported_class_ids)

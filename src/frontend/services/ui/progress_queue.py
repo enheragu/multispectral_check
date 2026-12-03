@@ -8,21 +8,12 @@ Also manages terminal TQDM bars for operations that benefit from terminal feedba
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Optional, TYPE_CHECKING
+from typing import Callable, Dict, Optional
+
+from tqdm import tqdm
 
 from common.cancel_controller import CancelController
 from backend.services.progress_tracker import ProgressTracker
-
-if TYPE_CHECKING:
-    from tqdm import tqdm
-
-# Check if tqdm is available
-try:
-    from tqdm import tqdm as tqdm_class
-    TQDM_AVAILABLE = True
-except ImportError:
-    TQDM_AVAILABLE = False
-    tqdm_class = None  # type: ignore
 
 
 @dataclass
@@ -30,7 +21,7 @@ class ProgressState:
     total: int = 0
     done: int = 0
     last_pending: int = 0
-    tqdm_bar: Optional["tqdm"] = field(default=None, repr=False)
+    tqdm_bar: Optional[tqdm] = field(default=None, repr=False)
 
 
 class ProgressQueueManager:
@@ -44,7 +35,7 @@ class ProgressQueueManager:
         self.tracker = tracker
         self.cancel_controller = cancel_controller
         self._states: Dict[str, ProgressState] = {}
-        self._use_tqdm = use_tqdm and TQDM_AVAILABLE
+        self._use_tqdm = use_tqdm
 
     def reset(self) -> None:
         # Close any open tqdm bars
@@ -84,8 +75,8 @@ class ProgressQueueManager:
             if cancel_handler:
                 self.cancel_controller.register(task_id, cancel_handler)
             # Create tqdm bar for terminal output (skip if caller already has one)
-            if self._use_tqdm and TQDM_AVAILABLE and tqdm_class is not None and not suppress_tqdm:
-                state.tqdm_bar = tqdm_class(
+            if self._use_tqdm and not suppress_tqdm:
+                state.tqdm_bar = tqdm(
                     total=pending,
                     desc=label,
                     unit="img",

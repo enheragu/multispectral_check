@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -33,6 +34,8 @@ from backend.services.export.exporter import (
     DatasetExportPlan,
     ExportRequest,
     ExportResult,
+    calibration_shortfall,
+    resolve_export_calibration,
     run_export,
 )
 from backend.services.export.image_pipeline import (
@@ -42,12 +45,15 @@ from backend.services.export.image_pipeline import (
 )
 from backend.services.workspace_inspector import WorkspaceDatasetInfo, scan_workspace
 from common.log_utils import log_warning
+from common.ui_messages import calibration_source_text
 from frontend.widgets import style
 
 
-# Roles to stash the dataset path / has-calibration flag on tree items.
+# Roles to stash the dataset path / its CalibrationResolution on tree items.
 _PATH_ROLE = Qt.ItemDataRole.UserRole + 1
-_HAS_CALIB_ROLE = Qt.ItemDataRole.UserRole + 2
+_CALIBRATION_ROLE = Qt.ItemDataRole.UserRole + 2
+
+_CALIBRATION_COLUMN = 3
 
 
 class _ExportWorker(QObject):
@@ -140,7 +146,7 @@ class ExportDialog(QDialog):
         tree_layout.addLayout(select_row)
 
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Name", "Images", "Labels", "Status"])
+        self.tree.setHeaderLabels(["Name", "Images", "Labels", "Calibration"])
         self.tree.setColumnWidth(0, 320)
         self.tree.setColumnWidth(1, 80)
         self.tree.setColumnWidth(2, 80)
@@ -224,7 +230,7 @@ class ExportDialog(QDialog):
         card_layout.addWidget(style.section_heading_label("Labels"))
         lbl_panel, lbl_layout = style.make_panel("export_labels_panel")
         lbl_layout.addWidget(QLabel(
-            "Source: manual + reviewed (auto-pending excluded). "
+            "Source: manual + accepted labels (no pending suggestions). "
             "Output: union of both channels, cross-channel labels projected via H."
         ))
         card_layout.addWidget(lbl_panel)
@@ -317,17 +323,22 @@ class ExportDialog(QDialog):
             self.tree.blockSignals(False)
 
     def _refresh_calibration_status(self) -> None:
-        """Walk the tree and tag each leaf as having calibration or not."""
-        from backend.services.export.exporter import _load_calibration_for
+        """Walk the tree and show, on each leaf, the calibration it resolves to (red when broken)."""
 
         def _walk(item: QTreeWidgetItem) -> None:
             if item.childCount() == 0:
                 path = Path(item.data(0, _PATH_ROLE))
-                has_calib = _load_calibration_for(path) is not None
-                item.setData(0, _HAS_CALIB_ROLE, has_calib)
-                item.setText(3, "✓ calibration" if has_calib else "no calibration")
-                if not has_calib:
-                    item.setForeground(3, Qt.GlobalColor.darkRed)
+                resolution = resolve_export_calibration(path, self._workspace_path)
+                item.setData(0, _CALIBRATION_ROLE, resolution)
+                # A short text in the cell; why it cannot be used goes in the tooltip
+                item.setText(_CALIBRATION_COLUMN, calibration_source_text(
+                    resolution.source.value, resolution.source_dataset,
+                    source_dir=resolution.source_dir, broken=resolution.broken))
+                if resolution.broken:
+                    item.setForeground(_CALIBRATION_COLUMN, QColor(style.TEXT_ERROR))
+                    item.setToolTip(_CALIBRATION_COLUMN, resolution.problem)
+                elif resolution.source_dir is not None:
+                    item.setToolTip(_CALIBRATION_COLUMN, str(resolution.source_dir))
             else:
                 for i in range(item.childCount()):
                     _walk(item.child(i))
@@ -376,23 +387,28 @@ class ExportDialog(QDialog):
 
     # ── selection collection ────────────────────────────────────────────
 
-    def _gather_selected_datasets(self) -> List[DatasetExportPlan]:
-        """Walk the tree and collect checked LEAF dataset paths.
+    def _gather_selected_datasets(
+        self, params: TransformParams, channels: Tuple[str, ...]
+    ) -> Tuple[List[DatasetExportPlan], List[str]]:
+        """Walk the tree and collect the checked LEAF datasets to export.
 
-        Skips nodes without calibration when alignment is requested.
+        Returns (plans, excluded): a checked dataset whose calibration the requested
+        transforms need but cannot use (exporter.calibration_shortfall) is left out and listed
+        in ``excluded`` as ``<relative path>: <reason>``.
         """
         plans: List[DatasetExportPlan] = []
-        require_calib = self.cb_align.isChecked() and self.cb_lwir.isChecked() and self.cb_visible.isChecked()
+        excluded: List[str] = []
 
         def _visit(item: QTreeWidgetItem) -> None:
             if item.childCount() == 0:
                 if item.checkState(0) == Qt.CheckState.Unchecked:
                     return
                 path = Path(item.data(0, _PATH_ROLE))
-                has_calib = bool(item.data(0, _HAS_CALIB_ROLE))
-                if require_calib and not has_calib:
-                    return
                 rel = self._relative_to_workspace(path)
+                shortfall = calibration_shortfall(item.data(0, _CALIBRATION_ROLE), params, channels)
+                if shortfall is not None:
+                    excluded.append(f"{rel}: {shortfall}")
+                    return
                 plans.append(DatasetExportPlan(dataset_path=path, relative_path=rel))
                 return
             for i in range(item.childCount()):
@@ -400,30 +416,7 @@ class ExportDialog(QDialog):
 
         for i in range(self.tree.topLevelItemCount()):
             _visit(self.tree.topLevelItem(i))
-        return plans
-
-    def _gather_excluded_no_calib(self) -> List[str]:
-        """Return relative paths of checked datasets that will be skipped
-        because alignment is requested but they have no calibration."""
-        require_calib = self.cb_align.isChecked() and self.cb_lwir.isChecked() and self.cb_visible.isChecked()
-        if not require_calib:
-            return []
-        excluded: List[str] = []
-
-        def _visit(item: QTreeWidgetItem) -> None:
-            if item.childCount() == 0:
-                if item.checkState(0) == Qt.CheckState.Unchecked:
-                    return
-                if not bool(item.data(0, _HAS_CALIB_ROLE)):
-                    path = Path(item.data(0, _PATH_ROLE))
-                    excluded.append(str(self._relative_to_workspace(path)))
-                return
-            for i in range(item.childCount()):
-                _visit(item.child(i))
-
-        for i in range(self.tree.topLevelItemCount()):
-            _visit(self.tree.topLevelItem(i))
-        return excluded
+        return plans, excluded
 
     def _relative_to_workspace(self, path: Path) -> Path:
         try:
@@ -451,33 +444,6 @@ class ExportDialog(QDialog):
             QMessageBox.warning(self, "Export", "Select at least one channel.")
             return None
 
-        plans = self._gather_selected_datasets()
-        excluded_no_calib = self._gather_excluded_no_calib()
-
-        if not plans:
-            QMessageBox.warning(
-                self,
-                "Export",
-                "No datasets selected. Datasets without calibration are skipped when "
-                "alignment is requested. Uncheck FOV alignment to include them.",
-            )
-            return None
-
-        # Warn upfront if some checked datasets will be silently dropped.
-        if excluded_no_calib:
-            names = "\n".join(f"  • {p}" for p in excluded_no_calib)
-            answer = QMessageBox.question(
-                self,
-                "Datasets without calibration",
-                "FOV alignment is enabled, so the following selected datasets "
-                "will be skipped because they lack calibration:\n\n"
-                f"{names}\n\n"
-                "Continue anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return None
-
         params = TransformParams(
             undistort=self.cb_undistort.isChecked(),
             align_fov=self.cb_align.isChecked(),
@@ -486,6 +452,33 @@ class ExportDialog(QDialog):
                 RESOLUTION_UPSAMPLE if self.rb_upsample.isChecked() else RESOLUTION_DOWNSAMPLE
             ),
         )
+        plans, excluded = self._gather_selected_datasets(params, channels)
+
+        if not plans:
+            QMessageBox.warning(
+                self,
+                "Export",
+                "No datasets selected. Datasets whose calibration is missing or broken are "
+                "skipped when undistortion or FOV alignment is requested. Uncheck them to "
+                "include those datasets.",
+            )
+            return None
+
+        # Warn upfront if some checked datasets will be left out.
+        if excluded:
+            names = "\n".join(f"  • {p}" for p in excluded)
+            answer = QMessageBox.question(
+                self,
+                "Datasets without a usable calibration",
+                "The selected transforms need a calibration, so the following selected "
+                "datasets will be skipped:\n\n"
+                f"{names}\n\n"
+                "Continue anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+
         return ExportRequest(
             workspace_path=self._workspace_path,
             output_dir=Path(out_dir),
@@ -528,6 +521,7 @@ class ExportDialog(QDialog):
 
         skipped_no_calib = [r for r in result.datasets if r.skipped_no_calibration]
         errored = [r for r in result.datasets if r.error]
+        image_errors = sum(r.image_errors for r in result.datasets)
 
         if result.cancelled:
             msg = "Export cancelled."
@@ -540,6 +534,8 @@ class ExportDialog(QDialog):
                 )
             if errored:
                 warnings.append(f"{len(errored)} dataset(s) failed (see log)")
+            if image_errors:
+                warnings.append(f"{image_errors} image(s) not exported: a transform failed on them (see log)")
             if warnings:
                 msg += "\n⚠ " + "; ".join(warnings)
 

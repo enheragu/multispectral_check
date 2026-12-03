@@ -1,18 +1,15 @@
 """Ground-truth tests for the pure stereo-alignment geometry helpers.
 
 These are closed-form (no images, no Qt), so the expected values are computed by
-hand from the same formulas — a sanity/reference net for the FOV and auto-parallax
+hand from the same formulas — a sanity/reference net for the homography and auto-parallax
 math used by the alignment pipeline.
 """
-import math
-
+import cv2
 import pytest
 
 np = pytest.importorskip("numpy")
-cv2 = pytest.importorskip("cv2")
 
 from backend.utils.stereo_alignment import (
-    calculate_fov,
     compute_alignment_homography,
     compute_auto_parallax,
 )
@@ -32,19 +29,6 @@ def _stereo_inputs(parallax_h=0.0, parallax_v=0.0):
         image_size=(_W, _H), source_is_lwir=True,
         parallax_h=parallax_h, parallax_v=parallax_v,
     ), R, T
-
-
-def test_calculate_fov_matches_closed_form():
-    # fx=640 with width=640 -> FOV_h = 2*atan(640/(2*640)) = 2*atan(0.5) ~ 53.13 deg
-    # fy=240 with height=480 -> FOV_v = 2*atan(480/(2*240)) = 2*atan(1)   = 90 deg
-    K = {"camera_matrix": [[640, 0, 320], [0, 240, 240], [0, 0, 1]], "image_size": [640, 480]}
-    fov_h, fov_v = calculate_fov(K)
-    assert fov_h == pytest.approx(2 * math.degrees(math.atan(0.5)), abs=1e-6)
-    assert fov_v == pytest.approx(90.0, abs=1e-6)
-
-
-def test_calculate_fov_missing_data_is_zero():
-    assert calculate_fov({}) == (0.0, 0.0)
 
 
 def test_auto_parallax_known_value_and_inverse_depth():

@@ -1,0 +1,75 @@
+visible:
+  run: 20261203-1332-gdino-base-355d36
+  next_id: 12
+  suggestions:
+  - id: 1
+    class_id: '2'
+    bbox: [0.24504950642585754, 0.5481558442115784, 0.12556834518909454, 0.10436610877513885]
+    score: 0.6502213478088379
+    phrase: car
+    status: pending
+  - id: 2
+    class_id: '1'
+    bbox: [0.676424503326416, 0.5272049307823181, 0.03620714321732521, 0.13370013236999512]
+    score: 0.656355082988739
+    phrase: person
+    status: covered
+    covers: {label_id: 1, iou: 0.7415}
+  - id: 3
+    class_id: '2'
+    bbox: [0.1249949038028717, 0.5530135035514832, 0.07719741761684418, 0.1437135487794876]
+    score: 0.5158922672271729
+    phrase: car
+    status: pending
+  - id: 4
+    class_id: '2'
+    bbox: [0.023405978456139565, 0.6002289056777954, 0.04605812206864357, 0.20625880360603333]
+    score: 0.5341137051582336
+    phrase: car
+    attributes: {truncation: true}
+    status: pending
+  - id: 5
+    class_id: '11'
+    bbox: [0.4263734221458435, 0.41961604356765747, 0.018151305615901947, 0.04175810515880585]
+    score: 0.48002347350120544
+    phrase: traffic sign
+    status: pending
+  - id: 6
+    class_id: '2'
+    bbox: [0.134891077876091, 0.5290677547454834, 0.09262987226247787, 0.13119859993457794]
+    score: 0.4032417833805084
+    phrase: van
+    attributes: {type: van}
+    status: pending
+  - id: 7
+    class_id: '2'
+    bbox: [0.6448739171028137, 0.5377963781356812, 0.032277002930641174, 0.0327216275036335]
+    score: 0.39322903752326965
+    phrase: car
+    status: pending
+  - id: 8
+    class_id: '2'
+    bbox: [0.02410546876490116, 0.5061600208282471, 0.046721942722797394, 0.07874995470046997]
+    score: 0.3872186839580536
+    phrase: car
+    attributes: {truncation: true}
+    status: pending
+  - id: 9
+    class_id: '2'
+    bbox: [0.37025001645088196, 0.5104895234107971, 0.055712196975946426, 0.02381828799843788]
+    score: 0.3380982279777527
+    phrase: car
+    status: pending
+  - id: 10
+    class_id: '2'
+    bbox: [0.09188205003738403, 0.5524007081985474, 0.14082442224025726, 0.145464226603508]
+    score: 0.3016268312931061
+    phrase: car
+    status: pending
+  - id: 11
+    class_id: '12'
+    bbox: [0.6960455179214478, 0.5663375854492188, 0.025181662291288376, 0.08266478031873703]
+    score: 0.2584913372993469
+    phrase: trash can
+    attributes: {type: trash_can}
+    status: pending

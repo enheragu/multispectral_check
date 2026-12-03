@@ -2,42 +2,37 @@
 
 from __future__ import annotations
 
-import threading
-
 from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
-from backend.services.cache_service import CachePersistPayload, save_dataset_cache_file
-from backend.utils.cache import save_cache
-from common.log_utils import log_debug, log_info, log_warning, log_error
+from backend.services.cache_service import (SAVE_CONFLICT, SAVE_WRITTEN, CachePersistPayload,
+                                            SaveOutcome, save_dataset_cache_file)
+from common.log_utils import log_debug
 
 
-_CACHE_WRITE_LOCK = threading.Lock()
+def write_cache_payload(payload: CachePersistPayload) -> SaveOutcome:
+    """Write a dataset cache payload to disk (the global app cache is saved by CacheService.save()).
 
-
-def write_cache_payload(payload: CachePersistPayload) -> None:
-    """Write cache payloads to disk."""
+    Concurrent writes are serialised by save_dataset_cache_file, which also refuses to replace
+    a file changed on disk since the payload's entry was read (see its outcome).
+    """
     import os
     debug = os.environ.get("DEBUG_CACHE", "").lower() in {"1", "true", "on"}
-    # Serialise cache writes to avoid overlapping writes when running sweeps in parallel.
-    with _CACHE_WRITE_LOCK:
-        save_cache(payload.cache_data)
-        if payload.dataset_cache_path:
-            # Regular dataset - save dataset cache file
-            # NOTE: Collections don't save their own cache - DatasetSession.snapshot_cache_payload()
-            # already distributed marks to children via Collection.distribute_to_children()
-            if debug:
-                dataset_path = payload.dataset_cache_path.parent
-                log_debug(f"Writing dataset cache: {dataset_path.name}", "CACHE_WRITE")
-            save_dataset_cache_file(payload.dataset_cache_path, payload.dataset_entry)
-
-            # Notify handler registry that cache was written
-            from backend.services.handler_registry import get_handler_registry
-            dataset_path = payload.dataset_cache_path.parent
-            get_handler_registry().notify_cache_changed(dataset_path)
+    # NOTE: Collections never produce a payload; they save through
+    # DatasetSession.distribute_to_children() (each child writes its own cache).
+    if debug:
+        log_debug(f"Writing dataset cache: {payload.dataset_cache_path.parent.name}", "CACHE_WRITE")
+    outcome = save_dataset_cache_file(payload.dataset_cache_path, payload.dataset_entry, payload.base)
+    if outcome.status == SAVE_WRITTEN:
+        # Notify handler registry that cache was written
+        from backend.services.handler_registry import get_handler_registry
+        get_handler_registry().notify_cache_changed(payload.dataset_cache_path.parent)
+    return outcome
 
 
 class CacheFlushNotifier(QObject):
     finished = pyqtSignal()
+    # A flush found the dataset cache changed on disk: (cache file, conflict copy).
+    conflict = pyqtSignal(str, str)
 
 
 class CacheFlushRunnable(QRunnable):
@@ -47,8 +42,10 @@ class CacheFlushRunnable(QRunnable):
         self._notifier = notifier
 
     def run(self) -> None:
-        write_cache_payload(self._payload)
+        outcome = write_cache_payload(self._payload)
         try:
+            if outcome.status == SAVE_CONFLICT:
+                self._notifier.conflict.emit(str(outcome.cache_path), str(outcome.conflict_path or ""))
             self._notifier.finished.emit()
         except RuntimeError:
             # Notifier may be deleted if the UI closed while the flush was running.

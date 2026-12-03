@@ -1,20 +1,21 @@
 """DatasetHandler: Manages cache and stats for a single dataset with debounced saving."""
 from __future__ import annotations
 
-import time
 from copy import deepcopy
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from PyQt6.QtCore import QMetaObject, QObject, Qt, QTimer, pyqtSignal
 
+from backend.dataset_layout import is_collection_dir
+from backend.dataset_loader import list_channel_bases
 from backend.services.stats_manager import DatasetStats, empty_stats_dict
 from backend.services.summary_derivation import derive_summary_from_entry
 from common.dict_helpers import get_dict_path
 from common.log_utils import log_debug, log_error, log_info, log_warning
 from common.timing import timed
-from common.yaml_utils import get_metadata_fields, load_yaml, save_yaml
+from common.yaml_utils import (get_metadata_fields, load_yaml, save_yaml,
+                               without_metadata)
 from config import get_config
 
 if TYPE_CHECKING:
@@ -29,8 +30,7 @@ class SummaryCache:
     Structure:
         dataset_info:
             note: str
-            last_updated: float
-            last_updated_str: str
+            last_updated: str (ISO 8601)
         stats:
             img: {total, removed}
             tagged: {user: {...}, auto: {...}}
@@ -50,8 +50,7 @@ class SummaryCache:
             self._data = {
                 "dataset_info": {
                     "note": "",
-                    "last_updated": 0.0,
-                    "last_updated_str": "",
+                    "last_updated": None,
                 },
                 "stats": empty_stats_dict(),
             }
@@ -91,12 +90,8 @@ class SummaryCache:
         self._data["dataset_info"]["note"] = note
 
     def update_timestamp(self) -> None:
-        """Update last_updated timestamp."""
-        now = time.time()
-        if "dataset_info" not in self._data:
-            self._data["dataset_info"] = {}
-        self._data["dataset_info"]["last_updated"] = now
-        self._data["dataset_info"]["last_updated_str"] = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
+        """Stamp dataset_info with the metadata of this write (get_metadata_fields)."""
+        self._data.setdefault("dataset_info", {}).update(get_metadata_fields())
 
     # =========================================================================
     # Sweep flags
@@ -104,10 +99,6 @@ class SummaryCache:
 
     def get_sweep_duplicates_done(self) -> bool:
         return get_dict_path(self._data, "stats.sweep.duplicates", False, bool) or False
-
-    def set_sweep_duplicates_done(self, value: bool) -> None:
-        self._ensure_stats()
-        self._data["stats"]["sweep"]["duplicates"] = value
 
     def get_sweep_quality_done(self) -> bool:
         return get_dict_path(self._data, "stats.sweep.quality", False, bool) or False
@@ -172,26 +163,11 @@ class DatasetHandler(QObject):
 
         self._dirty = False
         self._save_status = "saved"
-        self._is_collection = self._check_is_collection()
-
-    def _check_is_collection(self) -> bool:
-        """Check if this dataset is a collection (has subdirs with images)."""
-        try:
-            for child in self.dataset_path.iterdir():
-                if child.is_dir() and not child.name.startswith("."):
-                    # Check if child has images
-                    lwir = child / "lwir"
-                    visible = child / "visible"
-                    if (lwir.exists() and any(lwir.glob("*.png"))) or \
-                       (visible.exists() and any(visible.glob("*.jpg"))):
-                        return True
-        except OSError:
-            pass
-        return False
+        self._collection = is_collection_dir(dataset_path)
 
     @property
     def is_collection(self) -> bool:
-        return self._is_collection
+        return self._collection
 
     @timed
     def load_summary(self, *, force_rebuild: bool = False) -> SummaryCache:
@@ -271,36 +247,9 @@ class DatasetHandler(QObject):
         return summary
 
     def _count_pairs_from_filesystem(self) -> int:
-        """Count actual image pairs from filesystem.
-
-        Handles both formats:
-        - With prefix: lwir_000000.png / visible_000000.jpg
-        - Without prefix: 000000.png / 000000.jpg
-        """
-        lwir_dir = self.dataset_path / "lwir"
-        visible_dir = self.dataset_path / "visible"
-
-        if not lwir_dir.exists() or not visible_dir.exists():
-            return 0
-
-        def _extract_bases(folder: Path) -> set:
-            bases = set()
-            # Accept both .png and .jpg
-            for f in folder.iterdir():
-                if f.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
-                    continue
-                stem = f.stem
-                # Strip prefix if present (lwir_xxx or visible_xxx)
-                for prefix in ("lwir_", "visible_"):
-                    if stem.startswith(prefix):
-                        stem = stem[len(prefix):]
-                        break
-                bases.add(stem)
-            return bases
-
-        lwir_bases = _extract_bases(lwir_dir)
-        visible_bases = _extract_bases(visible_dir)
-        return len(lwir_bases | visible_bases)
+        """Count the dataset's image pairs on disk: the union of both channels' bases."""
+        return len(list_channel_bases(self.dataset_path, "lwir")
+                   | list_channel_bases(self.dataset_path, "visible"))
 
     def mark_dirty(self) -> None:
         """Mark cache dirty and restart debounce timer."""
@@ -328,7 +277,7 @@ class DatasetHandler(QObject):
             log_debug(f"_flush_cache called but not dirty for {self.dataset_path.name}", "HANDLER")
             return
 
-        if self._is_collection:
+        if self._collection:
             log_debug(f"{self.dataset_path.name} is a COLLECTION - skipping cache save", "HANDLER")
             self._dirty = False
             self._save_status = "saved"
@@ -352,14 +301,20 @@ class DatasetHandler(QObject):
         if self.summary is not None:
             config = get_config()
             summary_path = self.dataset_path / config.summary_cache_filename
-            try:
-                self.summary.update_timestamp()
-                save_yaml(summary_path, self.summary.to_dict())
-                log_info(f"✓ Saved summary to {config.summary_cache_filename}", "HANDLER")
+            # Rewritten only when the summary changed: an unchanged one keeps its file and timestamp.
+            if (without_metadata(load_yaml(summary_path), "dataset_info")
+                    == without_metadata(self.summary.data, "dataset_info")):
+                log_debug(f"{config.summary_cache_filename} already up to date", "HANDLER")
                 self._save_status = "saved"
-            except Exception as e:
-                log_error(f"Failed to save summary cache: {e}", "HANDLER")
-                self._save_status = "error"
+            else:
+                try:
+                    self.summary.update_timestamp()
+                    save_yaml(summary_path, self.summary.to_dict())
+                    log_info(f"✓ Saved summary to {config.summary_cache_filename}", "HANDLER")
+                    self._save_status = "saved"
+                except Exception as e:
+                    log_error(f"Failed to save summary cache: {e}", "HANDLER")
+                    self._save_status = "error"
 
         self._dirty = False
         self.saveStatusChanged.emit(self._save_status)

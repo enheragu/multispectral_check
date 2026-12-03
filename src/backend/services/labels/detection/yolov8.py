@@ -9,6 +9,7 @@ Usage:
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -80,6 +81,8 @@ class YoloV8Detector(DetectionModel):
         confidence_threshold: float = 0.25,
         device: Optional[str] = None,
         class_mapper: Optional[ClassMapper] = None,
+        *,
+        key: Optional[str] = None,
     ) -> None:
         """Initialize YOLOv8 detector.
 
@@ -88,8 +91,10 @@ class YoloV8Detector(DetectionModel):
             confidence_threshold: Default confidence threshold [0,1]
             device: Device to run on (None=auto, "cpu", "cuda", "cuda:0")
             class_mapper: Optional mapper for class ID conversion
+            key: Factory key reported in ``ModelInfo.key``
         """
         self.model_path = model_path
+        self.key = key
         self.confidence_threshold = confidence_threshold
         self.device = device
         self.class_mapper = class_mapper or get_default_coco_mapper()
@@ -111,14 +116,22 @@ class YoloV8Detector(DetectionModel):
         if self.device:
             self._model.to(self.device)
 
-        # Build model info
+        # Build model info; the weights file hash identifies the exact
+        # snapshot (auto-downloaded names resolve to the local file).
+        import ultralytics
+
+        weights_sha = _file_sha256(Path(self._model.ckpt_path))
         model_name = Path(self.model_path).stem
         self._model_info = ModelInfo(
             name=model_name,
-            version=self._get_model_version(),
+            version=ultralytics.__version__,
             source="ultralytics",
             confidence_threshold=self.confidence_threshold,
             extra={"device": str(self._model.device) if hasattr(self._model, "device") else "unknown"},
+            key=self.key,
+            model_id=self.model_path,
+            revision=weights_sha[:12],
+            runtime=f"ultralytics {ultralytics.__version__}",
         )
 
         log_info(f"YOLOv8 model loaded: {model_name}", "DETECTION")
@@ -154,7 +167,10 @@ class YoloV8Detector(DetectionModel):
         if not self.is_loaded:
             self.load()
 
-        conf = confidence_threshold or self.confidence_threshold
+        conf = (
+            self.confidence_threshold if confidence_threshold is None
+            else confidence_threshold
+        )
         h, w = image.shape[:2]
 
         # Run inference
@@ -193,7 +209,7 @@ class YoloV8Detector(DetectionModel):
                     class_name=class_name,
                     bbox=(x_center, y_center, width, height),
                     confidence=conf_score,
-                    attributes={"raw_label": class_name},
+                    phrase=class_name,
                 ))
 
         log_debug(f"YOLOv8 detected {len(detections)} objects", "DETECTION")
@@ -208,6 +224,8 @@ class YoloV8Detector(DetectionModel):
                 version="unknown",
                 source="ultralytics",
                 confidence_threshold=self.confidence_threshold,
+                key=self.key,
+                model_id=self.model_path,
             )
         return self._model_info
 
@@ -229,10 +247,8 @@ class YoloV8Detector(DetectionModel):
             return self._model.names.get(class_id, f"class_{class_id}")
         return self.COCO_NAMES.get(class_id, f"class_{class_id}")
 
-    def _get_model_version(self) -> str:
-        """Get ultralytics version."""
-        try:
-            import ultralytics
-            return ultralytics.__version__
-        except (ImportError, AttributeError):
-            return "unknown"
+
+def _file_sha256(path: Path) -> str:
+    """Hex sha256 of a file's bytes, read in chunks."""
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()

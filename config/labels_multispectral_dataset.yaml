@@ -1,35 +1,35 @@
 # Multispectral Urban Dataset - Label Configuration
-# Version: 1.0.0
 #
 # This configuration defines the labeling schema for multispectral (LWIR + Visible)
-# urban detection datasets. It separates Permanent Infrastructure from Dynamic Agents
-# and includes universal + class-specific attributes for bias analysis.
+# urban detection datasets. Box classes are limited to discrete, countable objects
+# with a clear instance boundary: dynamic agents (people, vehicles, animals) plus a
+# small set of street infrastructure. Amorphous or planar things (vegetation, fences,
+# crosswalks) belong to segmentation and are not labelled as boxes.
+#
+# Class ids are stable across schema versions: a removed class leaves a gap and its
+# id is never reused, so existing labels and the YOLO/COCO class mapper stay valid.
+#
+# Per-class keys used by automatic labelling:
+#   prompt          Phrases sent to Grounding DINO, used verbatim. [] = manual only.
+#                   Short, concrete nouns work best; aliases are only for typing the
+#                   class name by hand and are not sent to the detector.
+#   min_confidence  Minimum detection score for the class (may be lower or higher
+#                   than the detector default).
 
-schema_version: "1.1.0"
+schema_version: "2.0.1"
 
 dataset_meta:
   name: multispectral_urban_dataset
   description: >
-    Optimized urban detection schema. Separates Permanent Infrastructure from Dynamic Agents.
-    Includes universal attributes for cross-category analysis and specific attributes for
-    different classes to check for bias or handle complexity of certain situations
-    (changes in vegetation, different types of vehicles, etc.).
+    Urban detection schema with dynamic agents and discrete street infrastructure.
+    Universal attributes support cross-category analysis, and class attributes help
+    check for bias and describe situations that differ between the visible and
+    thermal channels.
   bbox_format: normalized_center_xywh  # [x_center, y_center, width, height] all in [0,1]
 
-# Universal attributes applied to ALL annotations
+# Universal attributes applied to ALL annotations (source and confidence are fields of
+# every annotation, not schema attributes)
 universal_attrs:
-  source:
-    type: enum
-    options: [auto, reviewed, manual]
-    description: >
-      Origin of the annotation:
-      - auto: Suggested by detection model, not yet reviewed
-      - reviewed: Auto-detected but manually reviewed and accepted
-      - manual: Manually created from scratch (e.g., user drew the bbox)
-  confidence:
-    type: float
-    range: [0, 1]
-    description: Detection confidence score (from model if auto/reviewed)
   occlusion:
     type: enum
     options: [none, partial, heavy]
@@ -49,27 +49,33 @@ classes:
 
   - id: 1
     name: person
-    description: Any human. Includes riders, pedestrians, workers, etc.
+    description: Any human, one box per person (never one box for a group).
     group: dynamic
-    aliases: [pedestrian, human, people]
+    aliases: [pedestrian, human]
+    prompt: [person]
+    min_confidence: 0.26
     attributes:
       role:
         type: enum
-        options: [pedestrian, rider]
+        options: [pedestrian, rider, worker]
       age_group:
         type: enum
         options: [adult, child]
       activity:
         type: enum
-        options: [standing, sitting, lying]
+        options: [standing, walking, running, sitting, lying, cycling, riding]
+        description: riding = on an e-scooter, skateboard, roller skates or similar
       perceived_gender:
         type: enum
         options: [male, female, unknown]
+
   - id: 2
     name: car
+    description: Passenger cars and vans. Police cars and ambulances use special_service.
     group: dynamic
-    aliases: [vehicle, automobile]
-    min_confidence: 0.35
+    aliases: [vehicle, automobile, van]
+    prompt: [car, van]
+    min_confidence: 0.30
     attributes:
       type:
         type: enum
@@ -81,28 +87,39 @@ classes:
       state:
         type: enum
         options: [moving, stopped, parked]
+      special_service:
+        type: enum
+        options: [none, police, ambulance, other]
 
   - id: 3
     name: heavy_vehicle
+    description: Buses, trucks and work machinery.
     group: dynamic
-    aliases: [city bus, truck, lorry]
+    aliases: [bus, truck, lorry]
+    prompt: [bus, truck]
+    min_confidence: 0.40
     attributes:
       class:
         type: enum
-        options: [city_bus, truck, construction, mobile_crane]
+        options: [bus, truck, construction, other]
       state:
         type: enum
         options: [moving, stopped, parked]
+      special_service:
+        type: enum
+        options: [none, fire_dept, other]
 
   - id: 4
     name: cycle
-    description: Bicycles and Motorcycles (2-wheelers)
+    description: Bicycles and motorcycles/mopeds (2-wheelers), with or without rider.
     group: dynamic
     aliases: [bicycle, motorcycle, motorbike, bike]
+    prompt: [bicycle, motorcycle]
+    min_confidence: 0.40
     attributes:
       propulsion:
         type: enum
-        options: [bicycle, motorcycle, scooter]
+        options: [bicycle, e_bike, motorcycle, moped]
       state:
         type: enum
         options: [moving, stopped, parked, fallen]
@@ -111,12 +128,17 @@ classes:
 
   - id: 5
     name: personal_mobility
-    description: Wheelchairs, strollers, walkers
+    description: >
+      Small personal vehicles and mobility aids: e-scooters and kick scooters,
+      skateboards, wheelchairs, strollers. The rider is labelled as a person.
     group: dynamic
+    aliases: [scooter, e_scooter, skateboard, wheelchair, stroller]
+    prompt: [kick scooter, wheelchair]
+    min_confidence: 0.40
     attributes:
       type:
         type: enum
-        options: [wheelchair, stroller, walker]
+        options: [e_scooter, kick_scooter, skateboard, wheelchair, stroller, other]
       user_visible:
         type: bool
 
@@ -124,53 +146,28 @@ classes:
     name: animal
     group: dynamic
     aliases: [dog, cat, bird]
+    prompt: [dog, cat]
+    min_confidence: 0.35
     attributes:
       type:
         type: enum
-        options: [dog, cat, bird, wildlife]
+        options: [dog, cat, bird, other]
+      restrained:
+        type: bool
+        description: Whether the animal appears restrained (leash, cage, etc.)
 
   - id: 7
     name: loose_object
     description: >
-      Portable objects that don't belong to the map. Can be labeled even when
-      carried by a person (use 'carried' attribute to distinguish).
+      Portable objects that don't belong to the map and are not worn by a person:
+      suitcases, boxes, carts, bags left on the ground. Manual only.
     group: dynamic
-    aliases: [backpack, handbag, suitcase, cart]
+    aliases: [suitcase, box, cart, bag]
+    prompt: []
     attributes:
       type:
         type: enum
-        options: [trash_bag, box, cone, debris, bag, cart, trolley, umbrella]
-        description: bag covers backpacks, handbags, suitcases, etc.
-      carried:
-        type: bool
-        description: Whether the object is being carried/worn by a person
-
-  - id: 8
-    name: emergency_vehicle
-    description: Emergency service vehicles with priority (lights/sirens)
-    group: dynamic
-    aliases: [police_car, ambulance, fire_truck]
-    min_confidence: 0.40
-    attributes:
-      service:
-        type: enum
-        options: [police, ambulance, fire_dept, civil_protection]
-      lights_active:
-        type: bool
-        description: Whether emergency lights are visibly active
-      state:
-        type: enum
-        options: [moving, stopped]
-
-  - id: 9
-    name: construction_element
-    description: Temporary construction/works elements
-    group: dynamic
-    aliases: [scaffolding, construction_barrier, construction_fence]
-    attributes:
-      type:
-        type: enum
-        options: [scaffolding, container, portable_fence, excavation, machinery]
+        options: [bag, suitcase, box, trash_bag, cart, other]
 
   # -----------------------------------------------------#
   #  GROUP 2: Infrastructure (permanent static objects)  #
@@ -179,7 +176,9 @@ classes:
   - id: 10
     name: traffic_light
     group: infrastructure
-    aliases: [traffic light, stoplight]
+    aliases: [stoplight]
+    prompt: [traffic light]
+    min_confidence: 0.40
     attributes:
       state:
         type: enum
@@ -187,19 +186,15 @@ classes:
       type:
         type: enum
         options: [vehicle, pedestrian, bicycle]
-      shape:
-        type: enum
-        options: [circle, arrow]
 
   - id: 11
     name: traffic_sign
-    description: Vertical fixed signage
+    description: Vertical fixed signage (the sign plate, not the pole).
     group: infrastructure
-    aliases: [stop sign, stop_sign]
+    aliases: [stop sign, sign]
+    prompt: [traffic sign]
+    min_confidence: 0.27
     attributes:
-      shape:
-        type: enum
-        options: [circle, triangle, square, octagon, rectangle]
       category:
         type: enum
         options: [stop, yield, warning, limit, prohibition, info, electronic_vms]
@@ -207,89 +202,23 @@ classes:
 
   - id: 12
     name: street_furniture
-    description: Fixed objects on sidewalk / public way
+    description: Discrete fixed objects on the sidewalk / public way.
     group: infrastructure
-    aliases: [bench, parking meter, parking_meter, fire hydrant, fire_hydrant, fire extinguisher, fire hose]
+    aliases: [bench, trash can, bin, lamp post, street lamp, fire hydrant]
+    # Street lamps are labelled by hand only: the detector boxed whole rows of poles and trees,
+    # and the extra phrase lowered the scores of every other class.
+    prompt: [bench, trash can]
+    min_confidence: 0.25
     attributes:
       type:
         type: enum
-        options: [bench, trash_bin, lamp_post, utility_pole, parking_meter, fire_hydrant, fire_extinguisher, fire_hose, bus_shelter, ad_panel, bike_rack, chair]
-      
-  - id: 13
-    name: barrier
-    description: Permanent objects designed to block path
-    group: infrastructure
-    aliases: [guardrail, bollard]
-    attributes:
-      type:
-        type: enum
-        options: [metal_fence, bollard, guardrail, jersey_barrier]
+        options: [bench, trash_can, street_lamp, fire_hydrant, bike_rack, bus_shelter, parking_meter, other]
 
-  - id: 14
-    name: vegetation
-    description: >
-      Discrete vegetation elements (NOT ground cover like grass/lawn).
-      Always assign a type — generic "vegetation" detections without a
-      specific type should be discarded (ground cover is segmentation scope).
-    group: infrastructure
-    aliases: [tree, palm tree, plant, shrub, bush]
-    min_confidence: 0.55
-    attributes:
-      type:
-        type: enum
-        required: true
-        options: [tree_trunk, tree_canopy, hedge, bush, potted_plant]
-      foliage_state:
-        type: enum
-        options: [bare, sparse, dense]
-        description: >
-          Thermal signature varies significantly by season:
-          bare = winter/dead (visible trunk, no leaf mass)
-          sparse = partial foliage
-          dense = full canopy (summer/evergreen)
-  - id: 15
-    name: doorway
-    description: >
-      Doors and entrances to buildings.
-    group: infrastructure
-
-  - id: 16
-    name: crosswalk
-    description: >
-      Pedestrian crossings painted on road surface.
-      Other road markings (lane lines, arrows, etc.) are segmentation scope.
-    group: infrastructure
-    aliases: [road_marking, zebra_crossing, pedestrian_crossing]
-
-
-  # -------------------------------------------#
-  #  GROUP 3: Specific Bremen Dataset classes  #
-  # -------------------------------------------#
-
-  - id: 17
-    name: soil_probe
-    description: >
-      Lance/probe instrument used for taking soil samples.
-    group: bremen_specific
-    aliases: [lance, probe, sampling_lance]
-    attributes:
-      position:
-        type: enum
-        options: [on_support, in_ground, handheld, lying]
-        description: >
-          on_support: mounted on lance_support structure
-          in_ground: inserted into soil for sampling
-          handheld: being carried/used by person
-          lying: on the ground, not in use
-
-  - id: 18
-    name: probe_support
-    description: >
-      Support/holder structure for soil probes. Can hold multiple probes (up to 4).
-    group: bremen_specific
-    aliases: [lance_support, probe_holder, lance_rack]
-    attributes:
-      probe_count:
-        type: enum
-        options: ["0", "1", "2", "3", "4"]
-        description: Number of probes currently mounted on the support
+# Removed in 2.0.0 (ids are not reused):
+#   8 emergency_vehicle     -> special_service attribute of car / heavy_vehicle
+#   9 construction_element  -> rare and ambiguous
+#  13 barrier               -> fences and bollards were mostly false detections
+#  14 vegetation            -> no clear instance boundary (segmentation scope)
+#  15 doorway               -> indoor only
+#  16 crosswalk             -> road marking (segmentation scope)
+#  17 soil_probe, 18 probe_support -> Bremen-specific, kept in the Bremen workspace config
