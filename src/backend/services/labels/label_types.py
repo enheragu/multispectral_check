@@ -53,6 +53,12 @@ class AttributeType(Enum):
     FLOAT = "float"
 
 
+# Annotation fields, never schema attributes. Schemas up to 1.1.0 declared them as
+# universal attributes: LabelConfig leaves them out when it loads a schema, so no
+# field is built for them and no label is saved with them as attributes.
+RESERVED_ATTRIBUTE_NAMES = frozenset({"source", "confidence"})
+
+
 @dataclass
 class AttributeDefinition:
     """Definition of a class attribute from the schema.
@@ -145,6 +151,20 @@ def _optional_mapping(data: Dict[str, Any], key: str, what: str) -> Dict[str, An
     return {} if value is None else _require_mapping(value, what)
 
 
+def _schema_attributes(data: Dict[str, Any], key: str) -> Dict[str, AttributeDefinition]:
+    """The attribute definitions under ``data[key]``, the reserved annotation fields
+    (RESERVED_ATTRIBUTE_NAMES) left out.
+
+    Raises:
+        ValueError: ``data[key]`` is not a mapping, or an attribute is malformed.
+    """
+    return {
+        attr_name: AttributeDefinition.from_dict(attr_name, attr_data)
+        for attr_name, attr_data in _optional_mapping(data, key, key).items()
+        if attr_name not in RESERVED_ATTRIBUTE_NAMES
+    }
+
+
 def _parse_prompt(raw: Any) -> Optional[List[str]]:
     """Normalise a class ``prompt`` entry: list of phrases or ``"a . b"`` string."""
     if raw is None:
@@ -215,10 +235,7 @@ class ClassDefinition:
             min_confidence = data.get("min_confidence")
             if min_confidence is not None and not _is_number(min_confidence):
                 raise ValueError(f"min_confidence must be a number, not {min_confidence!r}")
-            attrs = {
-                attr_name: AttributeDefinition.from_dict(attr_name, attr_data)
-                for attr_name, attr_data in _optional_mapping(data, "attributes", "attributes").items()
-            }
+            attrs = _schema_attributes(data, "attributes")
             prompt = _parse_prompt(data.get("prompt"))
         except ValueError as exc:
             raise ValueError(f"class {class_id} ({name}): {exc}") from None
@@ -244,7 +261,9 @@ class LabelConfig:
     """Complete labeling schema configuration.
 
     Loaded from YAML config file. Defines available classes, their attributes,
-    and universal attributes that apply to all annotations.
+    and universal attributes that apply to all annotations. The annotation fields
+    in RESERVED_ATTRIBUTE_NAMES are never attributes, even where an older schema
+    declares them.
 
     Attributes:
         schema_version: Version string for migration support
@@ -299,10 +318,7 @@ class LabelConfig:
         Raises:
             ValueError: naming what is malformed (from_yaml adds the file).
         """
-        universal = {
-            attr_name: AttributeDefinition.from_dict(attr_name, attr_data)
-            for attr_name, attr_data in _optional_mapping(data, "universal_attrs", "universal_attrs").items()
-        }
+        universal = _schema_attributes(data, "universal_attrs")
 
         # Parse classes - support both formats
         classes: Dict[str, ClassDefinition] = {}
@@ -559,6 +575,9 @@ class LabelProvenance:
 # Detection metadata that versions up to 0.11.2 stored as annotation attributes.
 _LEGACY_DETECTION_ATTRS = ("model", "model_version", "raw_label", "confidence",
                            "source_models", "multi_model")
+# The legacy attributes that only a detector wrote: a suggestion is migrated only
+# when one of them is present (a score alone is no evidence of a detection).
+_LEGACY_DETECTOR_ATTRS = ("model", "model_version", "raw_label")
 # Model name recorded for a legacy suggestion whose detector was not stored.
 _UNKNOWN_MODEL = "unknown"
 
@@ -579,8 +598,12 @@ def _migrate_legacy_fields(data: Dict[str, Any]) -> Dict[str, Any]:
     onto other boxes (listed in ``_propagated_attrs``); those copies are dropped
     and never become this box's suggestion, so a hand-drawn box gets no machine
     origin. ``suggested_attrs`` keeps only keys still present in ``attributes``.
-    Already migrated data comes back
-    unchanged (idempotent); *data* itself is never modified.
+    A suggestion is built only from a box's own detector metadata (``model``,
+    ``model_version`` or ``raw_label``): a ``confidence`` without them, like the
+    ``confidence``/``source`` attributes that 0.12.0 saved on hand-drawn boxes
+    with a schema declaring them (RESERVED_ATTRIBUTE_NAMES), is dropped.
+    Already migrated data comes back unchanged (idempotent); *data* itself is
+    never modified.
 
     Exists only so files labelled with older versions keep loading. Remove it
     after 0.13, once deployed datasets were re-saved (DESIGN_PHILOSOPHY §12, no
@@ -595,16 +618,19 @@ def _migrate_legacy_fields(data: Dict[str, Any]) -> Dict[str, Any]:
     legacy = {k: attrs.pop(k) for k in _LEGACY_DETECTION_ATTRS if k in attrs}
     for key in copied:
         legacy.pop(key, None)
+    # `confidence` is already taken above as legacy detection metadata; this catches a stray `source`.
+    reserved = [k for k in RESERVED_ATTRIBUTE_NAMES if k in attrs]
+    for key in reserved:
+        del attrs[key]
     top_confidence = data.get("confidence")
-    if not legacy and not copied and top_confidence is None and propagated is None:
+    if not legacy and not copied and not reserved and top_confidence is None and propagated is None:
         return data
 
     out = {k: v for k, v in data.items() if k not in ("confidence", "attributes")}
     if attrs:
         out["attributes"] = attrs
     provenance = dict(data.get("provenance") or {})
-    detection_keys = {"model", "model_version", "raw_label", "confidence"}
-    if not provenance.get("suggestion") and (detection_keys & set(legacy) or top_confidence is not None):
+    if not provenance.get("suggestion") and set(_LEGACY_DETECTOR_ATTRS) & set(legacy):
         score = legacy.get("confidence", top_confidence)
         provenance["suggestion"] = SuggestionOrigin(
             model=str(legacy.get("model", _UNKNOWN_MODEL)),

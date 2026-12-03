@@ -16,6 +16,9 @@ Each release links to its git tag.
 
 Versioning note: minor releases mark visible feature jumps; patch releases cover bugfixes and maintenance updates, including docs/help polish that does not change behavior.
 
+## [0.12.1](https://github.com/enheragu/multispectral_check/releases/tag/v0.12.1) - 2026-12-03
+- Bugfix: with an older label schema, boxes drawn or edited by hand were saved with a confidence of 0 and shown as detector output.
+
 ## [0.12.0](https://github.com/enheragu/multispectral_check/releases/tag/v0.12.0) - 2026-12-03
 - Feature: detector boxes are kept as suggestions to accept, edit or reject; what a person rejected or saved with another class is not proposed again. *Run labelling on dataset…* runs in the background, `scripts/autolabel_cli.py` labels datasets, collections or a workspace from the terminal (e.g. overnight), and the label report shows the acceptance rate per class.
 - Feature: provenance on labels, tags, calibration and exports (when, who, app version, and the model and run of an accepted suggestion); *Labelling › Labeller name…* sets the author. Versions before 0.12.0 remove these fields when they save, so update every machine first.

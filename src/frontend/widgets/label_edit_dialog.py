@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 import yaml
 
 from backend.services.labels.bbox_transform import bbox_to_xyxy, bbox_touches_edge
+from backend.services.labels.label_types import RESERVED_ATTRIBUTE_NAMES
 from frontend.widgets import style
 
 # Universal attribute that gets the "bbox at image edge" hint
@@ -511,7 +512,8 @@ class LabelEditDialog(QDialog):
 
         Raises:
             ValueError: the text is not a YAML mapping, or it sets a schema attribute
-                (those are set with their fields; another class's cannot be added).
+                (those are set with their fields; another class's cannot be added)
+                or a label field (RESERVED_ATTRIBUTE_NAMES).
         """
         text = self._advanced_text.toPlainText().strip()
         if not text:
@@ -524,6 +526,12 @@ class LabelEditDialog(QDialog):
             return {}
         if not isinstance(extra, dict):
             raise ValueError("The Advanced (YAML) text must be 'key: value' lines.")
+        label_fields = sorted(str(k) for k in set(extra) & RESERVED_ATTRIBUTE_NAMES)
+        if label_fields:
+            raise ValueError(
+                f"Advanced (YAML) cannot set {', '.join(label_fields)}: they are fields of "
+                "the label itself (how it was made and the detector score), not attributes."
+            )
         schema_keys = sorted(str(k) for k in set(extra) & self._schema_keys())
         if schema_keys:
             raise ValueError(
