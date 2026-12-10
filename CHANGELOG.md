@@ -17,6 +17,9 @@ Each release links to its git tag.
 Versioning note: minor releases mark visible feature jumps; patch releases cover bugfixes and maintenance updates, including docs/help polish that does not change behavior.
 
 ## [Unreleased]
+- Bugfix: boxes projected from visible to LWIR (the "[P]" labels and the labels exported to LWIR) landed about 20 px off, because the parallax correction was applied as if mapping the other way. Both directions now use the exact homography of a plane at 10 m, which also tightens the LWIR→visible alignment. Parallax fine-tuning (Shift+WASD) saved by older versions starts again from zero, and export and alignment records give the plane depth instead of a pixel shift.
+- Bugfix: with "Undistort", the export left the labels on the raw image while the image was undistorted and, for a single channel, cropped: up to about 10 px off in the LWIR corners. Labels now follow their image.
+- Bugfix: projected labels ignored the lens distortion of both cameras, a few pixels off near the image corners. They now take it into account, in the viewer and in the export.
 
 ## [0.12.2](https://github.com/enheragu/multispectral_check/releases/tag/v0.12.2) - 2026-12-10
 - Feature: attribute suggestions with SigLIP 2, together with the detector (recommended, on by default in *Configure model…* and the CLI) or for the labels already there (*Labelling › Suggest attributes for labels…*, `--attributes-only`). Only empty attributes that the labels YAML marks with `suggest` are filled, when the model is sure, and they stay unconfirmed until someone reviews them; runs and labels record the model and its probabilities, which older versions drop when they save.

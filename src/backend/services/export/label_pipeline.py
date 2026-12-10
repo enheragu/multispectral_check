@@ -12,11 +12,11 @@ Behavior:
 - Output is the **union** of both channels' annotations expressed in
   the exported channel's frame:
     * Annotations native to this channel pass through (subject to the
-      affine crop / resize).
+      undistortion and the affine crop / resize the image had).
     * Annotations from the other channel are projected via the
-      homography ``H`` (LWIR→Visible or its inverse) and then through
-      the same affine crop, so they end up in the same coordinate
-      system as the native ones.
+      channel projection (``export_projection``: the plane at the reference depth;
+      into the undistorted frame when the image is undistorted) and then through the same affine crop, so they end up
+      in the same coordinate system as the native ones.
 - When both channels are exported aligned, both YAMLs end up carrying
   identical normalized coordinates because the cropped+resized frames
   share the same scene area at the same output size.
@@ -38,11 +38,9 @@ import dataclasses
 from typing import Any, Dict, Optional, Tuple
 
 from backend.services.calibration.calibration_resolver import LoadedCalibration
-from backend.services.export.image_pipeline import (
-    TransformParams,
-    compute_export_homography,
-)
-from backend.services.labels.bbox_transform import project_bbox_with_homography
+from backend.services.calibration.channel_projection import undistort_box
+from backend.services.export.image_pipeline import TransformParams, export_projection
+from backend.services.labels.bbox_transform import BBox
 from backend.services.labels.label_types import Annotation, ImageLabels
 from common.log_utils import log_debug
 
@@ -58,9 +56,7 @@ def build_exported_labels(
     other_labels: Optional[ImageLabels],
     calib: Optional[LoadedCalibration],
     params: TransformParams,
-    both_channels_selected: bool,
     own_crop_in_native: Optional[Tuple[int, int, int, int]] = None,
-    other_crop_in_native: Optional[Tuple[int, int, int, int]] = None,
 ) -> ImageLabels:
     """Return the ImageLabels object to write for ``target_channel``.
 
@@ -74,93 +70,44 @@ def build_exported_labels(
             normalized bboxes in ``other_labels``).
         own_labels / other_labels: Source label sets.
         calib: Calibration applied (or None — no projection then).
-        params: Transform parameters.
-        both_channels_selected: Whether the export includes both channels.
-        own_crop_in_native: For aligned exports, the (x, y, w, h) crop
-            applied to this channel in its own native frame (from
-            ``AlignedPair``). The bbox is shifted by this crop offset
-            and re-normalized to the cropped patch size — which equals
+        params: Transform parameters. With ``undistort`` the exported image
+            is undistorted, and so are the boxes (own and projected) before
+            the crop; it needs the channel's intrinsics (ValueError).
+        own_crop_in_native: The (x, y, w, h) of this channel's native frame
+            (undistorted with ``undistort``) the exported image keeps
+            (``AlignedPair`` / ``TransformResult``); None: the whole frame.
+            Boxes are clamped to it and re-normalized to it, which equals
             normalized coords in the resized output (resize is uniform).
-        other_crop_in_native: Same idea for the other channel; used
-            after projecting other-channel bboxes onto this channel's
-            native frame via H.
     """
     out = ImageLabels(image_file=target_image_file, channel=target_channel)
-    aligned_export = (
-        both_channels_selected
-        and params.align_fov
-        and own_crop_in_native is not None
-    )
+    if own_native_size is None:
+        return out
+    crop = own_crop_in_native or (0, 0, own_native_size[0], own_native_size[1])
 
     # ── own labels ────────────────────────────────────────────────────────
-    if own_labels is not None and own_native_size is not None:
-        own_w, own_h = own_native_size
-        crop = own_crop_in_native if aligned_export else (0, 0, own_w, own_h)
-        for ann in own_labels.annotations:
-            new_bbox = _apply_affine_crop(ann.bbox, own_native_size, crop)
-            if new_bbox is None:
-                continue
+    for ann in own_labels.annotations if own_labels is not None else ():
+        bbox: Optional[BBox] = tuple(ann.bbox)
+        if params.undistort:
+            bbox = undistort_box(calib, target_channel, bbox, own_native_size)
+        new_bbox = _apply_affine_crop(bbox, own_native_size, crop) if bbox is not None else None
+        if new_bbox is not None:
             out.add_annotation(_clone_annotation(ann, new_bbox))
 
     # ── projected labels from the other channel ──────────────────────────
-    if (
-        other_labels is not None
-        and calib is not None
-        and other_native_size is not None
-    ):
-        other_channel = "visible" if target_channel == "lwir" else "lwir"
-        if aligned_export and other_crop_in_native is not None:
-            # Aligned export: project from other-native to this-native via H,
-            # then apply this channel's affine crop.
-            H = _homography(calib, params, source_channel=other_channel)
-            if H is not None and own_native_size is not None:
-                own_w, own_h = own_native_size
-                this_crop = own_crop_in_native if own_crop_in_native is not None else (0, 0, own_w, own_h)
-                for ann in other_labels.annotations:
-                    projected_norm = project_bbox_with_homography(
-                        ann.bbox, H, other_native_size, own_native_size
-                    )
-                    if projected_norm is None:
-                        continue
-                    new_bbox = _apply_affine_crop(projected_norm, own_native_size, this_crop)
-                    if new_bbox is None:
-                        continue
-                    out.add_annotation(
-                        _clone_annotation(ann, new_bbox, projected_from=other_channel)
-                    )
-            else:
-                log_debug(
-                    f"[export] no homography {other_channel}->{target_channel}; "
-                    f"skipping projected labels",
-                    "EXPORT",
-                )
-        else:
-            # Single-channel export: project other → this via H. No crop.
-            H = _homography(calib, params, source_channel=other_channel)
-            if H is not None and own_native_size is not None:
-                for ann in other_labels.annotations:
-                    projected_norm = project_bbox_with_homography(
-                        ann.bbox, H, other_native_size, own_native_size
-                    )
-                    if projected_norm is None:
-                        continue
-                    out.add_annotation(
-                        _clone_annotation(ann, projected_norm, projected_from=other_channel)
-                    )
-
+    if other_labels is None or calib is None or other_native_size is None:
+        return out
+    other_channel = "visible" if target_channel == "lwir" else "lwir"
+    projection = export_projection(calib, params)
+    if projection is None:
+        log_debug(f"[export] no homography {other_channel}->{target_channel}; skipping projected labels", "EXPORT")
+        return out
+    for ann in other_labels.annotations:
+        projected = projection.project_box(other_channel, ann.bbox, other_native_size, own_native_size,
+                                           undistorted_target=params.undistort)
+        new_bbox = _apply_affine_crop(projected, own_native_size, crop) if projected is not None else None
+        if new_bbox is not None:
+            out.add_annotation(_clone_annotation(ann, new_bbox, projected_from=other_channel))
     return out
-
-
-def _homography(
-    calib: LoadedCalibration,
-    params: TransformParams,
-    *,
-    source_channel: str,
-) -> Optional[Any]:
-    """``H`` mapping ``source_channel`` pixel coords to the other channel's."""
-    return compute_export_homography(
-        calib, params, source_is_lwir=(source_channel == "lwir")
-    )
 
 
 def _apply_affine_crop(

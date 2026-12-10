@@ -53,7 +53,7 @@ def _workspace_with_default(ws: Path) -> None:
 
 def _export(folder: Path, **kwargs) -> bool:
     return export_stereo_alignment(
-        folder, load_calibration(resolve_calibration(folder)), parallax_h=2.0, parallax_v=0.0,
+        folder, load_calibration(resolve_calibration(folder)), parallax_offset=(2.0, 0.0),
         apply_parallax=True, reference_depth_m=10.0, square_size_mm=30.0, **kwargs,
     )
 
@@ -130,7 +130,7 @@ def test_an_imported_calibration_leaves_the_file_untouched(tmp_path, as_collecti
 
     imported = load_imported_calibration(_imported_file(tmp_path / "calib.yaml"), folder, ws)
     assert not export_stereo_alignment(
-        folder, imported, parallax_h=5.0, parallax_v=1.0, parallax_source=PARALLAX_SOURCE_GUI_FINETUNED,
+        folder, imported, parallax_offset=(5.0, 1.0), parallax_source=PARALLAX_SOURCE_GUI_FINETUNED,
         apply_parallax=True, reference_depth_m=10.0, square_size_mm=30.0, child_dirs=children,
     )
     assert target.read_bytes() == before

@@ -2,7 +2,7 @@
 
 Mirrors the GUI's ``align_max_overlap`` behaviour for stereo alignment
 without invoking Qt: project the LWIR FOV into visible coords through
-the homography (with parallax baked in), intersect with visible bounds
+the homography (at the reference depth with parallax on), intersect with visible bounds
 to get the max-overlap rectangle, and apply the same axis-aligned
 crop fractions to the LWIR's native image. The two cropped images are
 then resized to a common output size depending on ``resolution_mode``.
@@ -11,7 +11,8 @@ Three independent toggles, all default ON:
 - undistort:  cv2.undistort with K, D (an image that cannot be undistorted raises
   ExportImageError: it is never exported distorted)
 - align_fov:  do the FOV crop / resize described above
-- parallax:   adds the depth-based pixel shift to the homography
+- parallax:   maps through the plane at the reference depth (10 m) instead of the
+  plane at infinity (``channel_projection``)
 
 Resolution modes (only meaningful when both channels are exported):
 - ``upsample_to_largest``: output size = visible-cropped size; LWIR
@@ -21,7 +22,9 @@ Resolution modes (only meaningful when both channels are exported):
 
 The pipeline is **affine** in LWIR coords (no projective warp on the
 image), matching the GUI's behaviour. Labels follow the same affine
-projection so they stay coherent with what the user sees in the GUI.
+projection so they stay coherent with what the user sees in the GUI;
+with undistortion on they are undistorted first, as the images are
+(``label_pipeline``).
 """
 from __future__ import annotations
 
@@ -33,7 +36,8 @@ import numpy as np
 
 from backend.dataset_layout import CHANNEL_DIR_NAMES
 from backend.services.calibration.calibration_resolver import LoadedCalibration
-from backend.utils.stereo_alignment import compute_alignment_homography
+from backend.services.calibration.channel_projection import (ChannelProjection, StereoGeometry, channel_intrinsics,
+                                                              reference_depth_m)
 from common.log_utils import log_debug, log_warning
 
 
@@ -48,8 +52,9 @@ class TransformParams:
     align_fov: bool = True
     parallax: bool = True
     resolution_mode: str = RESOLUTION_UPSAMPLE
-    parallax_h: float = 0.0
-    parallax_v: float = 0.0
+    # The dataset's chessboard square size (mm), which turns the reference depth into the
+    # calibration's units; filled per dataset by the exporter. None: no parallax possible.
+    square_size_mm: Optional[float] = None
 
 
 class ExportImageError(Exception):
@@ -67,8 +72,9 @@ class AlignedPair:
     lwir_image: Optional["np.ndarray"]
     vis_image: Optional["np.ndarray"]
     output_size: Tuple[int, int]                      # (w, h) of saved images
-    lwir_crop_in_native: Tuple[int, int, int, int]    # (x, y, w, h) in LWIR-native pixels
-    vis_crop_in_native: Tuple[int, int, int, int]     # (x, y, w, h) in visible-native pixels
+    # (x, y, w, h) of each channel's image (undistorted when params.undistort) that was kept
+    lwir_crop_in_native: Tuple[int, int, int, int]
+    vis_crop_in_native: Tuple[int, int, int, int]
 
 
 @dataclass
@@ -76,12 +82,21 @@ class TransformResult:
     """Result of ``transform_image_single`` (single-channel export, no alignment)."""
     image: "np.ndarray"
     output_size: Tuple[int, int]
+    # (x, y, w, h) of the image (undistorted when params.undistort) that was kept
+    crop_in_native: Tuple[int, int, int, int]
 
 
-def maps_between_channels(calib: LoadedCalibration) -> bool:
-    """Whether the calibration relates the two channels' pixels: it has both channels'
-    intrinsics and the extrinsic, as the alignment homography needs."""
-    return "lwir" in calib.matrices and "visible" in calib.matrices and calib.extrinsic is not None
+def export_projection(
+    calib: Optional[LoadedCalibration],
+    params: TransformParams,
+) -> Optional[ChannelProjection]:
+    """How the export maps between the channels: the plane at the reference depth when the
+    parallax toggle is on and the square size is known, otherwise the plane at infinity
+    (``ChannelProjection``). No GUI fine-tuning. None when the calibration lacks either channel's intrinsics or the extrinsic."""
+    geometry = StereoGeometry.from_calibration(calib, params.square_size_mm)
+    if geometry is None:
+        return None
+    return ChannelProjection(geometry, export_parallax_depth_m(params))
 
 
 def compute_export_homography(
@@ -90,27 +105,18 @@ def compute_export_homography(
     *,
     source_is_lwir: bool,
 ) -> Optional[Any]:
-    """Build the homography to use for the export, with parallax baked in.
-
-    Returns the matrix that maps SOURCE pixel coords to TARGET pixel coords
-    (LWIR→Visible if source_is_lwir, otherwise Visible→LWIR), or None when the
-    calibration lacks either channel's intrinsics or the extrinsic.
+    """The homography the export maps SOURCE pixels to TARGET pixels with (LWIR->Visible if
+    source_is_lwir, otherwise Visible->LWIR) for the image crop: ``export_projection``'s plane;
+    None when the calibration lacks either channel's intrinsics or the extrinsic.
     """
-    if not maps_between_channels(calib):
-        return None
-    lwir = calib.matrices["lwir"]
-    visible = calib.matrices["visible"]
-    source, target = (lwir, visible) if source_is_lwir else (visible, lwir)
-    return compute_alignment_homography(
-        source_matrix=source,
-        target_matrix=target,
-        rotation=calib.extrinsic["rotation"],
-        translation=calib.extrinsic["translation"],
-        image_size=calib.image_size["lwir" if source_is_lwir else "visible"],
-        source_is_lwir=source_is_lwir,
-        parallax_h=params.parallax_h if params.parallax else 0.0,
-        parallax_v=params.parallax_v if params.parallax else 0.0,
-    )
+    projection = export_projection(calib, params)
+    return projection.homography("lwir" if source_is_lwir else "visible") if projection is not None else None
+
+
+def export_parallax_depth_m(params: TransformParams) -> Optional[float]:
+    """The plane depth the export maps through: the reference depth with the parallax toggle
+    on and a known square size, otherwise None (the plane at infinity)."""
+    return reference_depth_m() if params.parallax and params.square_size_mm else None
 
 
 def calibration_size_mismatch(
@@ -144,8 +150,8 @@ def transform_image_single(
     border so no residual undistort halo remains. Raises ExportImageError
     when the requested undistortion cannot be applied.
     """
-    out, _rect = _maybe_undistort_and_crop(image, channel, calib, params)
-    return TransformResult(image=out, output_size=(out.shape[1], out.shape[0]))
+    out, rect = _maybe_undistort_and_crop(image, channel, calib, params)
+    return TransformResult(image=out, output_size=(out.shape[1], out.shape[0]), crop_in_native=rect)
 
 
 def transform_aligned_pair(
@@ -347,9 +353,10 @@ def _maybe_undistort_and_crop(
 
     Returns ``(processed_image, valid_rect_in_native)`` where
     ``valid_rect_in_native`` is ``(x, y, w, h)`` in the **post-undistort
-    native pixel grid** (= same coords H is calibrated for; same coords
-    where labels live). When ``params.undistort`` is False this is just
-    the full image rect.
+    native pixel grid** (the camera matrix is kept, so these are the
+    coords the homography is exact for; labels are undistorted into
+    them, ``channel_projection.undistort_box``). When ``params.undistort``
+    is False this is just the full image rect.
 
     Raises ExportImageError when undistortion is requested but the
     calibration has no intrinsics for ``channel``, or OpenCV fails on it:
@@ -360,11 +367,10 @@ def _maybe_undistort_and_crop(
     h, w = image.shape[:2]
     if not params.undistort:
         return image, (0, 0, w, h)
-    matrix = calib.matrices.get(channel) if calib is not None else None
-    if matrix is None:
+    intrinsics = channel_intrinsics(calib, channel)
+    if intrinsics is None:
         raise ExportImageError(f"undistortion requested but the calibration has no {channel} intrinsics")
-    K = np.asarray(matrix["camera_matrix"], dtype=np.float64)
-    D = np.asarray(matrix["distortion"], dtype=np.float64).ravel()
+    K, D = intrinsics
     try:
         map1, map2 = cv2.initUndistortRectifyMap(
             K, D, None, K, (w, h), cv2.CV_32FC1
@@ -460,7 +466,8 @@ __all__ = [
     "TransformResult",
     "calibration_size_mismatch",
     "compute_export_homography",
-    "maps_between_channels",
+    "export_parallax_depth_m",
+    "export_projection",
     "transform_image_single",
     "transform_aligned_pair",
 ]

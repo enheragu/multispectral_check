@@ -516,9 +516,10 @@ def test_the_stereo_alignment_records_a_generated_stamp(workspace):
     extrinsic = {"rotation": np.eye(3).tolist(), "translation": [-4.0, 0.0, 0.0]}
     calibration = LoadedCalibration(
         resolution=CalibrationResolution(ds, CalibrationSource.OWN), matrices={"lwir": camera, "visible": camera},
-        extrinsic=extrinsic, pattern_size=None, square_size=None, image_size={}, file_metadata={},
+        extrinsic=extrinsic, pattern_size=None, square_size=None,
+        image_size={"lwir": (W, H), "visible": (W, H)}, file_metadata={},
     )
-    assert export_stereo_alignment(ds, calibration, parallax_h=0.0, parallax_v=0.0,
+    assert export_stereo_alignment(ds, calibration, parallax_offset=(0.0, 0.0),
                                    parallax_source=PARALLAX_SOURCE_AUTO, apply_parallax=True,
                                    reference_depth_m=10.0, square_size_mm=30.0)
 

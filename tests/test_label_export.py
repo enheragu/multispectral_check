@@ -49,8 +49,7 @@ def test_build_exported_labels_keeps_every_own_label():
         own_labels=own,
         other_labels=None,
         calib=None,  # no projection of the other channel
-        params=TransformParams(align_fov=False),
-        both_channels_selected=False,
+        params=TransformParams(undistort=False, align_fov=False),
     )
 
     # Both boxes pass through unchanged (full-frame crop).
@@ -82,7 +81,7 @@ def test_exported_labels_keep_provenance_and_drop_review_bookkeeping():
     out = build_exported_labels(
         target_channel="visible", target_image_file="visible/x.png", target_image_size=(640, 480),
         own_native_size=(640, 480), other_native_size=None, own_labels=own, other_labels=None,
-        calib=None, params=TransformParams(align_fov=False), both_channels_selected=False,
+        calib=None, params=TransformParams(undistort=False, align_fov=False),
     )
 
     exported = out.annotations[0]

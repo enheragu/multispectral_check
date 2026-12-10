@@ -330,150 +330,77 @@ The mapping uses the **extrinsic calibration** (rotation **R** and translation
 **T** from LWIR to visible) together with the **intrinsic matrices** (K_lwir,
 K_vis) of both cameras.
 
-#### Homography via stereo rectification
+#### Homography of a plane
 
-`cv2.stereoRectify` is called with `CALIB_ZERO_DISPARITY` to compute
-rectification transforms $R_1$, $R_2$ and new projection matrices $P_1$, $P_2$.
-From these, the per-camera homographies are:
-
-$$
-H_1 = P_1^{3\times3} \cdot R_1 \cdot K_{\text{lwir}}^{-1} \qquad \text{(LWIR} \to \text{rectified)}
-$$
+The mapping between the channels is the homography of a plane facing the
+source camera at a depth $d$. `channel_projection.py` builds it, the one place
+the viewer, the export and `.stereo_alignment.yaml` take it from:
 
 $$
-H_2 = P_2^{3\times3} \cdot R_2 \cdot K_{\text{vis}}^{-1} \qquad \text{(Visible} \to \text{rectified)}
+H_d = K_{\text{vis}} \left( R + \frac{T \, n^\top}{d} \right) K_{\text{lwir}}^{-1},
+\qquad \mathbf{n} = [0,\, 0,\, 1]^\top
 $$
 
-The combined LWIR → Visible mapping is:
+$R$ and $T$ are the extrinsic from LWIR to visible. $T$ is stored in
+chessboard-square units, so the square side $s$ converts it to meters. $H_d$
+maps every point at depth $d$ exactly. The visible → LWIR mapping is built the
+same way with the inverse extrinsic ($R^\top$, $-R^\top T$), so both
+directions are exact for their plane.
 
-$$
-H = H_2^{-1} \cdot H_1
-$$
+Without a depth (parallax correction off, or no square size known), the plane
+is at infinity, $H_\infty = K_{\text{vis}} R K_{\text{lwir}}^{-1}$, which is
+exact only for distant objects.
 
-This homography assumes **infinite scene depth** (equivalent to a pure
-rotation between cameras).
+The homography relates undistorted pixels, and labels are stored on the raw
+images. A projected box is therefore undistorted, mapped and distorted again
+with the target camera's lens. Points along its sides are mapped, not only its
+corners, because the lens bends straight edges. This keeps boxes exact in the
+image corners too, where the LWIR lens bends most. The image alignment does
+not do this: it applies the homography to the images as displayed.
 
 ### Parallax and Finite Depth
 
-For objects at a finite depth $d$, the cameras see them from slightly different
-viewpoints due to the physical baseline separation. This causes a residual
-translation (parallax) that the infinite-plane homography does not capture.
-
-The plane-induced homography for a fronto-parallel plane at depth $Z$ (in
-calibration units, that is, chessboard squares) is:
+An object at a depth $d'$ other than the plane's lands off by the parallax
+between the two depths. Near the image center, the error in the target image is
+about
 
 $$
-H_Z = K_{\text{vis}} \left( R + \frac{T \, n^\top}{Z} \right) K_{\text{lwir}}^{-1}
+\varepsilon \approx f \, B \left| \frac{1}{d'} - \frac{1}{d} \right|
 $$
 
-where $\mathbf{n} = [0,\, 0,\, 1]^\top$ (fronto-parallel normal). The parallax
-residual relative to the infinite-depth homography is:
+where $f$ is the target camera's focal length in pixels and $B$ the baseline.
+For example, in the LWIR image of the DatasetUMH rig ($f \approx 1460$ px,
+$B \approx 3.7$ cm) with $d = 10$ m:
 
-$$
-\Delta H = H_Z - H_\infty = \frac{1}{Z} \, K_{\text{vis}} \, T \, n^\top \, K_{\text{lwir}}^{-1}
-$$
-
-For a point $\mathbf{p}$ in the LWIR image, the pixel shift in the visible
-image simplifies to:
-
-$$
-\Delta \mathbf{p} = \frac{K_{\text{vis}} \, T}{Z}
-$$
-
-(the scalar $n^\top K_{\text{lwir}}^{-1} \mathbf{p}$ equals 1 for any normalized point).
-
-#### Conversion to physical units
-
-The translation $T$ is expressed in **chessboard-square units** (the
-calibration grid has unit square size). To convert depth from meters to
-square units:
-
-$$
-Z = \frac{d}{s}
-$$
-
-where $s$ is the physical square side length in meters. Substituting:
-
-$$
-\Delta \mathbf{p} = \frac{K_{\text{vis}} \, T \cdot s}{d}
-\qquad \Rightarrow \qquad
-|\Delta| = \frac{\lVert \mathbf{e}_{xy} \rVert \cdot s}{d}
-$$
-
-The **direction** of the shift in pixel space is the 2D part of the
-epipole $\mathbf{e} = K_{\text{vis}} \, T$, which is determined entirely by
-the calibration.
-
-The **magnitude** depends on three quantities:
-
-| Symbol | Meaning | Typical value |
-|--------|---------|---------------|
-| $\lVert\mathbf{e}\rVert$ | Epipole norm (pixels) | 50–500 px |
-| $s$ | Square size (meters) | 0.020–0.060 m |
-| $d$ | Scene depth (meters) | 10–100 m |
-
-#### Residual error at other depths
-
-If the correction is tuned for a reference depth $d_0$, the residual error at
-depth $d$ is:
-
-$$
-\varepsilon = \lVert\mathbf{e}\rVert \cdot s \cdot \left| \frac{1}{d} - \frac{1}{d_0} \right|
-$$
-
-For typical urban scenes (baseline ~5 cm, $f \approx 500$ px) with $d_0 = 10$ m
-(approx. $\lVert\mathbf{e}\rVert \cdot s \approx 24$ px·m):
-
-| Object depth | Residual error |
-|--------------|----------------|
-| 5 m | ~2.4 px |
-| 8 m | ~0.6 px |
-| 15 m | ~0.8 px |
-| 20 m | ~1.2 px |
-| 50 m | ~1.9 px |
-| 100 m | ~2.2 px |
+| Object depth | Error in the LWIR image |
+|--------------|-------------------------|
+| 2 m | ~22 px |
+| 3 m | ~13 px |
+| 5 m | ~5 px |
+| 20 m | ~3 px |
+| Infinity | ~5 px |
 
 A shorter reference depth tightens the alignment for nearby objects at the
-cost of accuracy at long range. Tune $d_0$ to the depth band that matters
-most for the use case.
+cost of accuracy at long range.
 
 ### Parallax Correction in the Application
 
-The correction is a pair of independent pixel offsets, one horizontal
-(`parallax_h`) and one vertical (`parallax_v`). It is applied as a
-translation matrix pre-multiplied onto $H$:
-
-$$
-H_{\text{adj}} = \begin{bmatrix} 1 & 0 & \Delta x \\ 0 & 1 & \Delta y \\ 0 & 0 & 1 \end{bmatrix} \cdot H
-$$
-
-where $\Delta x$ = `parallax_h` and $\Delta y$ = `parallax_v`.
-
-#### Automatic value
-
-When a stereo alignment mode is selected and the correction is exactly
-(0, 0), the app computes it from the calibration for a default depth of
-**10 m** (`default_parallax_depth_m` in `config.py`):
-
-$$
-[\Delta x,\, \Delta y] = \frac{\mathbf{e}_{xy} \cdot s}{d}
-$$
+"Apply Parallax Correction" (on by default) maps through the plane at
+**10 m** (`default_parallax_depth_m` in `config.py`). Turned off, it maps
+through the plane at infinity.
 
 The square size $s$ is looked up in the same order as the export: the value
 stored in the intrinsic calibration YAML (the one the calibration was computed
 with), then `square_size_mm` in the workspace config, then
 `chessboard_square_size_mm` in `config.py` (default 60 mm). Only if all of them
-are missing, a dialog asks for the value in millimeters and saves it to the
-workspace config.
-
-"Reset Parallax" sets the correction back to (0, 0) and, while alignment is
-on, computes the automatic value again. "Apply Parallax Correction" turns the
-correction on or off without changing the stored values.
+are missing, turning a stereo alignment mode on asks for the value in
+millimeters and saves it to the workspace config.
 
 #### Manual fine-tuning
 
-Each key adjusts one axis by 1 px. The keys work only while a stereo alignment
-mode is on.
+Each key moves an offset by 1 px in the visible image: it is added after the
+LWIR → visible mapping and removed before the visible → LWIR one. The keys
+work only while a stereo alignment mode is on.
 
 | Key | Action |
 |-----|--------|
@@ -482,17 +409,18 @@ mode is on.
 | Shift+W | −1 px vertical |
 | Shift+S | +1 px vertical |
 
-After each change, a status message shows the new values.
+After each change, a status message shows the new offset. "Reset Parallax"
+sets it back to (0, 0).
 
-The correction is a global app preference, stored in
+The offset is a global app preference, stored in
 `~/.config/multispectral_viewer/cache.yaml` together with a fingerprint of the
-calibration it was computed or tuned for (stereo translation, visible camera
-matrix, and square size). Fine-tuning is kept while that calibration stays the
-same, such as across datasets that share the workspace default calibration.
-When a dataset or collection with a different calibration loads, or a new
-calibration is computed, the correction starts again from the automatic value.
+calibration it was tuned for (stereo pose, both camera matrices, and square
+size). It is kept while that calibration stays the same, such as across
+datasets that share the workspace default calibration. When a dataset or
+collection with a different calibration loads, or a new calibration is
+computed, the offset goes back to (0, 0).
 
-The same correction is applied to **label projection** between channels, so
+The same mapping is applied to **label projection** between channels, so
 that boxes projected from visible to LWIR (or the reverse) stay consistent
 with the visual alignment.
 
@@ -501,7 +429,7 @@ with the visual alignment.
 *File › Export…* (Ctrl+E) opens the "Export Dataset" dialog, which writes a
 transformed copy of the workspace, or part of it, to disk. The export reuses
 the calibration, homography, and box-projection code of the GUI. The parallax
-value is the exception: see the "Parallax correction" option below.
+fine-tuning is the exception: see the "Parallax correction" option below.
 
 ### Dialog options
 
@@ -530,10 +458,10 @@ value is the exception: see the "Parallax correction" option below.
     cropping both images to their overlap (see **Max-overlap crop** below)
     and resizing the crops. No projective warp is applied to the images.
     Available only when both channels are exported.
-  - **Parallax correction**: adds the depth-based pixel shift to the
-    homography. The export computes the shift for each dataset from its own
-    calibration at `default_parallax_depth_m`. It does not use the value
-    tuned in the GUI.
+  - **Parallax correction**: maps through the plane at
+    `default_parallax_depth_m` (10 m) instead of the plane at infinity, with
+    each dataset's own calibration and square size. It does not use the
+    fine-tuning offset of the GUI.
 - **Resolution** (when both channels are exported):
   - **Upsample to largest**: the output takes the size of the visible crop,
     and the LWIR crop is upsampled to match.
@@ -548,16 +476,17 @@ value is the exception: see the "Parallax correction" option below.
 - **Labels**: only labels (`manual` and `reviewed`) are exported, never
   suggestions. Each label keeps its provenance (see
   [Label Provenance](#label-provenance)). Each exported image gets the **union** of both
-  channels' labels. Its own labels follow the same crop, and the labels of
-  the other channel are projected into its frame with the same homography
-  when a calibration exists. The output uses the project's YAML format,
+  channels' labels. Its own labels follow the same undistortion and crop
+  as the image. The labels of the other channel are projected into its frame
+  ([Homography of a plane](#homography-of-a-plane)) and then follow the same
+  crop, when a calibration exists. The output uses the project's YAML format,
   with one file per image at `labels/{lwir,visible}/{base}.yaml`.
 
 ### Single-channel export
 
 When only one channel is checked, the images are not aligned with each other,
-and only undistortion (with its crop) is applied if requested. Labels from the
-other channel are projected into the exported channel's frame when a
+and only undistortion (with its crop) is applied if requested; the labels
+follow it. Labels from the other channel are projected into the exported channel's frame when a
 calibration exists. Without a calibration, they are left out.
 
 ### Images marked for deletion
@@ -578,6 +507,9 @@ The export writes this file at its root. It contains:
   name, solve time, and SHA-256 hash of each file. When a dataset was
   exported without its calibration (it is broken, or nothing in the export
   uses it), `calibration_not_applied` says why.
+- For each dataset, `parallax_depth_m`: the depth of the plane its channels
+  were mapped through, or none when the parallax correction was off or could
+  not be applied.
 - For each dataset, a `label_schema` record of the labels YAML its labels follow
   (the `labels_config.yaml` that applies to the dataset, else the repository
   default; a labels YAML chosen in the GUI is not taken into account): file name,
@@ -587,8 +519,8 @@ The export writes this file at its root. It contains:
   and the problem; the other datasets are exported.
 - A `calibrations` map with the content of each calibration applied, once,
   keyed by the hashes of its files: intrinsics and distortion per channel,
-  extrinsic R and T, square size, and the 3×3 export homography when there
-  is one. Versions before 0.12.0 wrote a single snapshot of the first dataset
+  extrinsic R and T, square size, and
+  the 3×3 export homography when there is one. Versions before 0.12.0 wrote a single snapshot of the first dataset
   processed instead.
 - `cancelled: true` if the export was cancelled.
 
@@ -608,7 +540,7 @@ In each dataset folder:
 - **`calibration_intrinsic.yaml`** / **`calibration_extrinsic.yaml`**: clean calibration matrices (exportable), with the provenance of the solve. The extrinsic file also names the intrinsic file it was solved with (`intrinsic_ref`, see [CALIBRATION.md](CALIBRATION.md#solving-with-an-inherited-calibration)).
 - **`.calibration_errors_cached.yaml`**: per-view reprojection errors (hidden cache).
 - **`.labels_summary_cache.yaml`**: label summary statistics for fast report loading.
-- **`.stereo_alignment.yaml`**: write-only export of the active LWIR→Visible homography (including the parallax shift), the parameters that produced it, and the calibration applied. It is refreshed whenever the parallax changes or a dataset with calibration loads, and the GUI never reads it back. External tools can use it to apply the same alignment without re-running the calibration pipeline. At a collection root it is written only when every dataset of the collection uses the same calibration, since it speaks for all of them; otherwise an existing one is deleted. A calibration imported for the session neither writes nor deletes it.
+- **`.stereo_alignment.yaml`**: write-only export of the active LWIR→Visible homography (the plane at the reference depth plus the fine-tuning offset, or the plane at infinity with the parallax correction off), the parameters that produced it, and the calibration applied. It is refreshed whenever the parallax changes or a dataset with calibration loads, and the GUI never reads it back. External tools can use it to apply the same alignment without re-running the calibration pipeline. At a collection root it is written only when every dataset of the collection uses the same calibration, since it speaks for all of them; otherwise an existing one is deleted. A calibration imported for the session neither writes nor deletes it.
 - **`labels/{channel}/{base}.yaml`**: labels in YAML, one file per image and channel. Only manual and accepted labels are saved. The file starts with a header (app version, `schema_version`, and the time of the last write), and each label has its `provenance` (see [Label Provenance](#label-provenance)), an `id` that is never reused in that file (`next_id` keeps the next one, also after the newest label is deleted), its `attributes`, the attributes filled automatically and not yet confirmed (`suggested_attrs`), and the values of adjacent frames that contradict a person's (`attr_conflicts`). A file that cannot be read is reported and never overwritten.
 - **`labels/suggestions/{base}.yaml`**: the detector suggestions of one image and their review status, both channels in one file (see [Suggestions and Review](#suggestions-and-review)). A file that cannot be read is reported and never overwritten.
 - **`labels/autolabel_runs.yaml`**: the record of each detection run that a label or suggestion cites.
@@ -622,7 +554,7 @@ At the workspace root:
 
 For the app as a whole:
 
-- **`~/.config/multispectral_viewer/cache.yaml`**: app preferences, such as the view options, the stereo alignment mode, and the parallax correction, plus the recently opened datasets. It is saved when a preference changes or a dataset opens, never by the dataset cache writes. A file written by an older version is slimmed on its first load: the per-dataset state it kept (now only in each dataset's own cache files) and the unused `dataset_kinds`, `recent_collections` and `last_collection` entries are dropped.
+- **`~/.config/multispectral_viewer/cache.yaml`**: app preferences, such as the view options, the stereo alignment mode, and the parallax correction, plus the recently opened datasets. It is saved when a preference changes or a dataset opens, never by the dataset cache writes. A file written by an older version is slimmed on its first load: the per-dataset state it kept (now only in each dataset's own cache files) and the unused `dataset_kinds`, `recent_collections`, `last_collection`, `parallax_h` and `parallax_v` entries are dropped.
 
 Data ownership follows the hierarchy. Datasets produce and store the data, collections aggregate it, and the workspace coordinates. Collections and the workspace store little of their own and mostly read the aggregated data from below.
 

@@ -27,7 +27,7 @@ _PREFERENCES = {
     "align_mode": "max_overlap",
     "grid_mode": "detailed",
     "label_model": "gdino-base",
-    "parallax_h": 6.4,
+    "parallax_offset_h": 2.0,
     "show_labels": True,
     "workspace_dir": "/media/arvc/Datasets",
 }
@@ -57,7 +57,7 @@ def _write_old_heavy_cache(recents: list) -> dict:
         "last_dataset": str(recents[-1]),
         "last_updated": 1779377865.26,
         "last_updated_str": "2026-05-21 17:37:45",
-        "preferences": {**_PREFERENCES, "recent_collections": [str(recents[0])],
+        "preferences": {**_PREFERENCES, "parallax_h": 6.4, "recent_collections": [str(recents[0])],
                         "last_collection": str(recents[0])},
         "unknown_tool_setting": {"keep": [1, 2]},
         "version": 1,

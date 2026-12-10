@@ -1,97 +1,117 @@
-"""Ground-truth tests for the pure stereo-alignment geometry helpers.
+"""Ground-truth tests for the visible<->LWIR geometry (channel_projection.StereoGeometry).
 
-These are closed-form (no images, no Qt), so the expected values are computed by
-hand from the same formulas — a sanity/reference net for the homography and auto-parallax
-math used by the alignment pipeline.
+Closed-form, no images and no Qt: points in 3D are projected with each camera's pinhole model
+and the homography of a plane must carry one projection onto the other for points on that
+plane, in both directions, as the module docstring states.
 """
 import cv2
 import pytest
 
 np = pytest.importorskip("numpy")
 
-from backend.utils.stereo_alignment import (
-    compute_alignment_homography,
-    compute_auto_parallax,
-)
+from backend.services.calibration.calibration_resolver import (CalibrationResolution, CalibrationSource,
+                                                               LoadedCalibration)
+from backend.services.calibration.channel_projection import StereoGeometry, channel_homography
+
+_K_LWIR = np.array([[530.0, 0, 318.0], [0, 531.0, 244.0], [0, 0, 1]])
+_K_VIS = np.array([[1410.0, 0, 802.0], [0, 1412.0, 596.0], [0, 0, 1]])
+_R, _ = cv2.Rodrigues(np.array([0.004, -0.012, 0.002]))
+_T_SQUARES = np.array([0.45, 0.01, 2.2])   # as stereoCalibrate stores it, in chessboard squares
+_SQUARE_MM = 60.0
+_T_M = _T_SQUARES * _SQUARE_MM / 1000.0
 
 
-_W, _H = 640, 480
-_K = np.array([[600.0, 0, 320.0], [0, 600.0, 240.0], [0, 0, 1]])
+def _calibration(extrinsic=None):
+    def camera(k, size):
+        return {"camera_matrix": k.tolist(), "distortion": [0.0] * 5, "image_size": list(size)}
+    return LoadedCalibration(
+        resolution=CalibrationResolution(None, CalibrationSource.OWN),
+        matrices={"lwir": camera(_K_LWIR, (640, 480)), "visible": camera(_K_VIS, (1600, 1200))},
+        extrinsic=extrinsic if extrinsic is not None else {"rotation": _R.tolist(), "translation": _T_SQUARES.tolist()},
+        pattern_size=None, square_size=None, image_size={"lwir": (640, 480), "visible": (1600, 1200)}, file_metadata={},
+    )
 
 
-def _stereo_inputs(parallax_h=0.0, parallax_v=0.0):
-    R, _ = cv2.Rodrigues(np.array([0.0, 0.03, 0.0]))
-    T = np.array([[-4.0], [0.5], [0.2]])
-    cam = {"camera_matrix": _K.tolist(), "image_size": [_W, _H], "distortion": [0.0] * 5}
-    return dict(
-        source_matrix=cam, target_matrix=cam,
-        rotation={"data": R.tolist()}, translation={"data": T.flatten().tolist()},
-        image_size=(_W, _H), source_is_lwir=True,
-        parallax_h=parallax_h, parallax_v=parallax_v,
-    ), R, T
+def _project(k, point):
+    p = k @ point
+    return p[:2] / p[2]
 
 
-def test_auto_parallax_known_value_and_inverse_depth():
-    K2 = {"camera_matrix": [[600, 0, 320], [0, 600, 240], [0, 0, 1]]}
-    T = {"data": [-4.0, 0.0, 0.0]}  # pure horizontal baseline, tz=0
-
-    # epipole_x = 600*(-4) = -2400; scale = (60/1000)/10 = 0.006; h = -14.4 px
-    h, v = compute_auto_parallax(K2, T, square_size_mm=60.0, depth_m=10.0)
-    assert h == pytest.approx(-14.4, abs=1e-6)
-    assert v == pytest.approx(0.0, abs=1e-6)
-
-    # Parallax scales inversely with depth: 2x depth -> half the shift.
-    h2, _ = compute_auto_parallax(K2, T, square_size_mm=60.0, depth_m=20.0)
-    assert h2 == pytest.approx(-7.2, abs=1e-6)
+def _apply(h, pixel):
+    p = h @ np.array([pixel[0], pixel[1], 1.0])
+    return p[:2] / p[2]
 
 
-def test_auto_parallax_vertical_component():
-    K2 = {"camera_matrix": [[600, 0, 320], [0, 600, 240], [0, 0, 1]]}
-    T = {"data": [0.0, 2.0, 0.0]}  # pure vertical baseline
-    # epipole_y = 600*2 = 1200; h: epipole_x = 0; scale 0.006 -> v = 7.2, h = 0
-    h, v = compute_auto_parallax(K2, T, square_size_mm=60.0, depth_m=10.0)
-    assert h == pytest.approx(0.0, abs=1e-6)
-    assert v == pytest.approx(7.2, abs=1e-6)
+def _lwir_points(depth):
+    """Points of the LWIR image (a 5x5 grid) at ``depth`` metres: (LWIR pixel, visible pixel)."""
+    out = []
+    for u in np.linspace(40, 600, 5):
+        for v in np.linspace(40, 440, 5):
+            x_lwir = depth * np.linalg.inv(_K_LWIR) @ np.array([u, v, 1.0])
+            out.append(((u, v), _project(_K_VIS, _R @ x_lwir + _T_M)))
+    return out
 
 
-def test_auto_parallax_degenerate_inputs():
-    K2 = {"camera_matrix": [[600, 0, 320], [0, 600, 240], [0, 0, 1]]}
-    T = {"data": [-4.0, 0.0, 0.0]}
-    assert compute_auto_parallax(K2, T, square_size_mm=60.0, depth_m=0.0) == (0.0, 0.0)
-    assert compute_auto_parallax(K2, T, square_size_mm=0.0, depth_m=10.0) == (0.0, 0.0)
+@pytest.fixture
+def geometry():
+    return StereoGeometry.from_calibration(_calibration(), _SQUARE_MM)
 
 
-def test_homography_aligns_points_at_infinity():
-    kwargs, R, T = _stereo_inputs()
-    Hh = compute_alignment_homography(**kwargs)
-    assert Hh is not None
-    Hh = np.asarray(Hh)
-    assert abs(np.linalg.det(Hh)) > 1e-9  # non-singular
-
-    # A very distant point has no parallax, so the infinite-plane homography must
-    # map its source projection onto its target projection.
-    X1 = np.array([3.0, -2.0, 100000.0])
-    p1 = _K @ X1
-    p1 = p1[:2] / p1[2]
-    X2 = R @ X1 + T.flatten()
-    p2 = _K @ X2
-    p2 = p2[:2] / p2[2]
-    mapped = Hh @ np.array([p1[0], p1[1], 1.0])
-    mapped = mapped[:2] / mapped[2]
-    assert np.linalg.norm(mapped - p2) < 0.5
+@pytest.mark.parametrize("depth", [2.0, 10.0, 35.0])
+def test_lwir_to_visible_is_exact_on_the_plane(geometry, depth):
+    h = geometry.homography("lwir", depth_m=depth)
+    for lwir_px, vis_px in _lwir_points(depth):
+        assert np.linalg.norm(_apply(h, lwir_px) - vis_px) < 1e-6
 
 
-def test_homography_parallax_is_a_pure_pixel_shift():
-    base, _, _ = _stereo_inputs()
-    H0 = np.asarray(compute_alignment_homography(**base))
-    shifted_kwargs, _, _ = _stereo_inputs(parallax_h=7.0, parallax_v=-3.0)
-    Hp = np.asarray(compute_alignment_homography(**shifted_kwargs))
+@pytest.mark.parametrize("depth", [2.0, 10.0, 35.0])
+def test_visible_to_lwir_is_exact_on_the_plane(geometry, depth):
+    # A plane facing the visible camera at `depth`: visible pixel -> point -> LWIR pixel.
+    h = geometry.homography("visible", depth_m=depth)
+    r_inv, t_inv = _R.T, -_R.T @ _T_M
+    for u in np.linspace(80, 1520, 5):
+        for v in np.linspace(80, 1120, 5):
+            x_vis = depth * np.linalg.inv(_K_VIS) @ np.array([u, v, 1.0])
+            expected = _project(_K_LWIR, r_inv @ x_vis + t_inv)
+            assert np.linalg.norm(_apply(h, (u, v)) - expected) < 1e-6
 
-    T_shift = np.array([[1.0, 0.0, 7.0], [0.0, 1.0, -3.0], [0.0, 0.0, 1.0]])
-    assert np.allclose(Hp, T_shift @ H0, atol=1e-9)
+
+def test_the_two_directions_are_inverse_with_the_offset(geometry):
+    forward = geometry.homography("lwir", depth_m=10.0, offset=(7.0, -3.0))
+    backward = geometry.homography("visible", depth_m=10.0, offset=(7.0, -3.0))
+    for lwir_px, _ in _lwir_points(10.0):
+        # The plane is the same up to the cameras' small relative motion: well under a pixel.
+        assert np.linalg.norm(_apply(backward, _apply(forward, lwir_px)) - lwir_px) < 0.5
 
 
-def test_homography_none_on_missing_extrinsics():
-    kwargs, _, _ = _stereo_inputs()
-    kwargs["rotation"] = {}  # no rotation data
-    assert compute_alignment_homography(**kwargs) is None
+def test_the_offset_is_a_visible_pixel_shift(geometry):
+    base = geometry.homography("lwir", depth_m=10.0)
+    shifted = geometry.homography("lwir", depth_m=10.0, offset=(7.0, -3.0))
+    for lwir_px, _ in _lwir_points(10.0):
+        assert np.allclose(_apply(shifted, lwir_px) - _apply(base, lwir_px), (7.0, -3.0))
+
+
+def test_without_depth_or_square_size_the_plane_is_at_infinity(geometry):
+    infinite = _K_VIS @ _R @ np.linalg.inv(_K_LWIR)
+    assert np.allclose(geometry.homography("lwir"), infinite)
+    unscaled = StereoGeometry.from_calibration(_calibration(), None)
+    assert not unscaled.metric
+    assert np.allclose(unscaled.homography("lwir", depth_m=10.0), infinite)
+    # A very distant point lands where the plane at infinity puts it.
+    for lwir_px, vis_px in _lwir_points(1e6):
+        assert np.linalg.norm(_apply(infinite, lwir_px) - vis_px) < 0.01
+
+
+def test_parallax_shrinks_with_depth(geometry):
+    centre = (318.0, 244.0)
+    infinite = _apply(geometry.homography("lwir"), centre)
+    near = np.linalg.norm(_apply(geometry.homography("lwir", depth_m=5.0), centre) - infinite)
+    far = np.linalg.norm(_apply(geometry.homography("lwir", depth_m=20.0), centre) - infinite)
+    assert near == pytest.approx(4 * far, rel=0.05)
+
+
+def test_incomplete_calibration_gives_no_geometry():
+    assert StereoGeometry.from_calibration(_calibration({"rotation": np.eye(3).tolist()}), _SQUARE_MM) is None
+    assert channel_homography(None, source="lwir") is None
+    with pytest.raises(ValueError):
+        StereoGeometry.from_calibration(_calibration(), _SQUARE_MM).homography("thermal")
