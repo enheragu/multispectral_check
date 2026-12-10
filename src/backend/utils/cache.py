@@ -21,7 +21,9 @@ CACHE_FILE = CACHE_DIR / "cache.yaml"
 # Keys older versions wrote and nothing reads any more: _normalize_cache drops them, so they leave
 # cache.yaml with the first save after the upgrade.
 _DEAD_CACHE_KEYS = ("dataset_kinds", "last_updated_str")
-_DEAD_PREFERENCE_KEYS = ("recent_collections", "last_collection")
+# parallax_h/v: the absolute pixel shift of the parallax model of 0.12 and earlier (now a plane at the
+# reference depth plus parallax_offset_h/v).
+_DEAD_PREFERENCE_KEYS = ("recent_collections", "last_collection", "parallax_h", "parallax_v")
 # Dataset-file keys that are never persisted: derived ones (rebuilt or counted at load time),
 # runtime ones, obsolete ones from old files, and the file metadata (regenerated on each save).
 # '_'-prefixed keys are runtime-only as well.

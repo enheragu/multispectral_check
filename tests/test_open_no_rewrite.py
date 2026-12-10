@@ -138,13 +138,14 @@ def test_an_unchanged_summary_is_not_rewritten(tmp_path, monkeypatch):
     assert file_stamp(summary_path) != written
 
 
-def _export(ds: Path, parallax_h: float) -> bool:
+def _export(ds: Path, offset_h: float) -> bool:
     calibration = LoadedCalibration(
         resolution=CalibrationResolution(ds, CalibrationSource.OWN), matrices={"lwir": CAMERA, "visible": CAMERA},
-        extrinsic=EXTRINSIC, pattern_size=None, square_size=None, image_size={}, file_metadata={},
+        extrinsic=EXTRINSIC, pattern_size=None, square_size=None,
+        image_size={"lwir": (16, 16), "visible": (16, 16)}, file_metadata={},
     )
     return export_stereo_alignment(
-        ds, calibration, parallax_h=parallax_h, parallax_v=0.0, parallax_source=PARALLAX_SOURCE_AUTO,
+        ds, calibration, parallax_offset=(offset_h, 0.0), parallax_source=PARALLAX_SOURCE_AUTO,
         apply_parallax=True, reference_depth_m=10.0, square_size_mm=30.0,
     )
 

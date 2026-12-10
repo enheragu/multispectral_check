@@ -10,7 +10,7 @@ from backend.services.labels.bbox_transform import (
     bbox_iou,
     bbox_to_xyxy,
     bbox_touches_edge,
-    project_bbox_with_homography,
+    map_box,
 )
 from config import get_config
 
@@ -67,17 +67,17 @@ def test_bbox_touches_edge_uses_config_margin():
     assert bbox_touches_edge((0.5, 0.95, 0.2, 0.1))
 
 
-def test_projection_identity_scales_and_clamps():
-    identity = np.eye(3)
+def test_map_box_scales_clamps_and_bounds_bent_edges():
+    identity = lambda pixels: pixels  # noqa: E731
     # Same-size images: the box is unchanged
-    projected = project_bbox_with_homography((0.5, 0.5, 0.2, 0.2), identity, (100, 50), (100, 50))
-    assert projected == pytest.approx((0.5, 0.5, 0.2, 0.2), abs=1e-6)
-    # Pixel translation of +20 px in x on a 100 px wide target: box clipped at the right edge
-    shift = np.array([[1.0, 0.0, 20.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
-    projected = project_bbox_with_homography((0.8, 0.5, 0.2, 0.2), shift, (100, 100), (100, 100))
-    assert projected == pytest.approx((0.95, 0.5, 0.1, 0.2), abs=1e-6)
-    # Entirely outside the target image -> None
-    far = np.array([[1.0, 0.0, 500.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
-    assert project_bbox_with_homography((0.5, 0.5, 0.2, 0.2), far, (100, 100), (100, 100)) is None
-    assert project_bbox_with_homography((0.5, 0.5, 0.2, 0.2), None, (100, 100), (100, 100)) is None
-
+    assert map_box((0.5, 0.5, 0.2, 0.2), identity, (100, 50), (100, 50)) == pytest.approx((0.5, 0.5, 0.2, 0.2))
+    # +20 px in x on a 100 px wide target: box clipped at the right edge
+    shift = lambda pixels: pixels + (20.0, 0.0)  # noqa: E731
+    assert map_box((0.8, 0.5, 0.2, 0.2), shift, (100, 100), (100, 100)) == pytest.approx((0.95, 0.5, 0.1, 0.2))
+    # Entirely outside the target image, or a mapping without a finite answer -> None
+    assert map_box((0.5, 0.5, 0.2, 0.2), lambda pixels: pixels + (500.0, 0.0), (100, 100), (100, 100)) is None
+    assert map_box((0.5, 0.5, 0.2, 0.2), lambda pixels: pixels * np.nan, (100, 100), (100, 100)) is None
+    # An edge bent outwards in its middle (as a lens bends it) widens the box: not only the corners count
+    bulge = lambda pixels: pixels + np.column_stack(  # noqa: E731
+        [10.0 * np.sin(np.pi * (pixels[:, 1] - 40.0) / 20.0) * (pixels[:, 0] > 59.0), np.zeros(len(pixels))])
+    assert map_box((0.5, 0.5, 0.2, 0.2), bulge, (100, 100), (100, 100)) == pytest.approx((0.55, 0.5, 0.3, 0.2))

@@ -21,7 +21,7 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 
 from backend.services.calibration.calibration_resolver import (CalibrationResolution, CalibrationSource,
                                                                LoadedCalibration, resolve_calibration)
-from backend.utils.stereo_alignment import compute_alignment_homography
+from backend.services.calibration.channel_projection import channel_homography, maps_between_channels
 from common.log_utils import log_debug, log_info, log_warning
 from common.provenance import ORIGIN_GUI, stamp
 from common.ui_messages import calibration_source_text
@@ -41,8 +41,7 @@ def export_stereo_alignment(
     dataset_path: Path,
     calibration: LoadedCalibration,
     *,
-    parallax_h: float,
-    parallax_v: float,
+    parallax_offset: Tuple[float, float],
     parallax_source: str,
     apply_parallax: bool,
     reference_depth_m: float,
@@ -58,9 +57,11 @@ def export_stereo_alignment(
     unchanged alignment leaves it untouched. Skips silently if calibration is not available
     (homography cannot be computed without K_lwir, K_vis, R, T).
 
-    The "apply_parallax" flag mirrors the GUI's "Apply Parallax Correction"
-    toggle: when False, the dumped homography uses parallax=0 so it matches
-    what the GUI is actually showing.
+    The "apply_parallax" flag mirrors the GUI's "Apply Parallax Correction" toggle: when
+    True the homography is the plane at ``reference_depth_m`` plus the fine-tuning
+    ``parallax_offset`` (visible pixels, Shift+WASD); when False, the plane at infinity, so
+    it matches what the GUI is actually showing. Without a square size the plane is at
+    infinity too (``plane_depth_m`` None).
 
     An imported calibration (``CalibrationSource.IMPORTED``) applies to the session only, so
     the file on disk is left as it is (neither rewritten nor removed).
@@ -72,15 +73,9 @@ def export_stereo_alignment(
         log_info(f"Not touching {get_config().stereo_alignment_filename} in {dataset_path}: "
                  "the imported calibration applies to this session only", "ALIGN_EXPORT")
         return False
-    lwir_matrices = calibration.matrices.get("lwir")
-    vis_matrices = calibration.matrices.get("visible")
-    extrinsic = calibration.extrinsic
-    if not dataset_path or not lwir_matrices or not vis_matrices or not extrinsic:
-        return False
-
-    lwir_size = _read_image_size(lwir_matrices)
-    vis_size = _read_image_size(vis_matrices)
-    if lwir_size is None or vis_size is None:
+    lwir_size = calibration.image_size.get("lwir")
+    vis_size = calibration.image_size.get("visible")
+    if not dataset_path or not maps_between_channels(calibration) or lwir_size is None or vis_size is None:
         return False
 
     target = dataset_path / get_config().stereo_alignment_filename
@@ -90,38 +85,31 @@ def export_stereo_alignment(
         _remove_stale(target, mismatch)
         return False
 
-    effective_h = parallax_h if apply_parallax else 0.0
-    effective_v = parallax_v if apply_parallax else 0.0
-
-    homography = compute_alignment_homography(
-        source_matrix=lwir_matrices,
-        target_matrix=vis_matrices,
-        rotation=extrinsic["rotation"],
-        translation=extrinsic["translation"],
-        image_size=lwir_size,
-        source_is_lwir=True,
-        parallax_h=effective_h,
-        parallax_v=effective_v,
-    )
+    depth = reference_depth_m if apply_parallax and square_size_mm else None
+    offset = (float(parallax_offset[0]), float(parallax_offset[1])) if apply_parallax else (0.0, 0.0)
+    homography = channel_homography(calibration, source="lwir", square_size_mm=square_size_mm,
+                                    depth_m=depth, offset=offset)
 
     if homography is None:
         log_debug("Skipping stereo alignment export: homography unavailable", "ALIGN_EXPORT")
         return False
 
     payload: Dict[str, Any] = {
-        "version": 2,
+        "version": 3,
         GENERATED_KEY: stamp(ORIGIN_GUI),
         "calibration": calibration.resolution.record(),
         "parallax_source": parallax_source,
         "parallax_correction": {
-            "h_px": float(parallax_h),
-            "v_px": float(parallax_v),
             "apply": bool(apply_parallax),
+            # Depth (m) of the plane the homography maps through; None: the plane at infinity.
+            "plane_depth_m": float(depth) if depth is not None else None,
             "reference_depth_m": float(reference_depth_m),
             "square_size_mm": float(square_size_mm) if square_size_mm else None,
+            # Fine-tuning in visible pixels, added after the plane's mapping (Shift+WASD).
+            "offset_px": {"h": offset[0], "v": offset[1]},
         },
-        # 3x3 homography mapping LWIR pixels to Visible pixels (cv2.warpPerspective).
-        # Includes parallax shift when apply=True; row-major.
+        # 3x3 homography mapping LWIR pixels to Visible pixels (cv2.warpPerspective):
+        # K_vis (R + T n^T / d) K_lwir^-1 plus the offset; row-major.
         "homography_lwir_to_visible": [
             [float(homography[i, j]) for j in range(3)] for i in range(3)
         ],
@@ -183,13 +171,6 @@ def _remove_stale(target: Path, reason: str) -> None:
         log_warning(f"{target} is stale ({reason}) and could not be removed: {exc}", "ALIGN_EXPORT")
         return
     log_warning(f"Removed stale {target}: {reason}", "ALIGN_EXPORT")
-
-
-def _read_image_size(matrix: Dict[str, Any]) -> Optional[Tuple[int, int]]:
-    raw = matrix.get("image_size")
-    if isinstance(raw, list) and len(raw) >= 2:
-        return (int(raw[0]), int(raw[1]))
-    return None
 
 
 __all__ = ["PARALLAX_SOURCE_AUTO", "PARALLAX_SOURCE_GUI_FINETUNED", "export_stereo_alignment"]

@@ -77,7 +77,6 @@ from backend.services.view_state_controller import ViewStateController
 from backend.services.workspace_cache_coordinator import get_cache_coordinator
 from backend.services.workspace_config import get_workspace_config_service
 from backend.services.workspace_scan import WorkspaceScanRunnable
-from backend.utils.stereo_alignment import compute_auto_parallax
 from backend.utils.table_writer import (format_outliers_table,
                                         write_table_to_log)
 from common.log_utils import (log_debug, log_error, log_info, log_perf,
@@ -334,9 +333,9 @@ class ImageViewer(QMainWindow):
         valid_align_modes = ("disabled", "full", "fov_focus", "max_overlap")
         self._align_mode = saved_align_mode if saved_align_mode in valid_align_modes else "disabled"
 
-        # Parallax correction (horizontal / vertical pixels)
-        self._parallax_h: float = float(preferences.get("parallax_h", 0.0))
-        self._parallax_v: float = float(preferences.get("parallax_v", 0.0))
+        # Parallax fine-tuning (Shift+WASD): visible pixels on top of the plane at the reference depth
+        self._parallax_offset_h: float = float(preferences.get("parallax_offset_h", 0.0))
+        self._parallax_offset_v: float = float(preferences.get("parallax_offset_v", 0.0))
         self._apply_parallax_correction: bool = bool(
             preferences.get("apply_parallax_correction", True)
         )
@@ -2747,7 +2746,7 @@ class ImageViewer(QMainWindow):
         self.overlay_orchestrator.set_view_rectified(self.view_rectified)
         self.overlay_orchestrator.set_align_mode(self._align_mode)
         self.overlay_orchestrator.set_apply_parallax_correction(self._apply_parallax_correction)
-        self.overlay_orchestrator.set_parallax_correction(self._parallax_h, self._parallax_v)
+        self.overlay_orchestrator.set_parallax_offset(self._parallax_offset_h, self._parallax_offset_v)
         self.overlay_orchestrator.set_grid_mode(self.view_state.grid_mode)
         self.overlay_orchestrator.set_show_labels(self.view_state.show_labels)
         self.overlay_orchestrator.set_show_projected_labels(self.view_state.show_projected_labels)
@@ -4032,9 +4031,9 @@ class ImageViewer(QMainWindow):
         self.overlay_orchestrator.set_align_mode(mode)
         self.session.cache_service.set_preference("align_mode", mode)
 
-        # Auto-compute parallax when first activating alignment
-        if mode != "disabled" and self._parallax_h == 0.0 and self._parallax_v == 0.0:
-            self._try_auto_parallax()
+        # The plane at the reference depth needs the square size: ask for it if none is known
+        if mode != "disabled":
+            self._ensure_square_size()
 
         self.invalidate_overlay_cache()
 
@@ -4071,7 +4070,7 @@ class ImageViewer(QMainWindow):
                     action.blockSignals(False)
 
     def _adjust_parallax(self, dh: float, dv: float) -> None:
-        """Adjust the parallax correction by *(dh, dv)* pixels.
+        """Fine-tune the parallax by *(dh, dv)* visible pixels on top of the reference depth.
 
         Only effective when stereo alignment is active (any mode other
         than 'disabled'). Shift+A/D change the horizontal value by -1/+1 px, and
@@ -4081,14 +4080,9 @@ class ImageViewer(QMainWindow):
             self._safe_status_message("Parallax adjustment requires stereo alignment enabled", 2000)
             return
 
-        self._parallax_h += dh
-        self._parallax_v += dv
-        self.overlay_orchestrator.set_parallax_correction(self._parallax_h, self._parallax_v)
-        self.session.cache_service.set_preference("parallax_h", self._parallax_h)
-        self.session.cache_service.set_preference("parallax_v", self._parallax_v)
-        self.session.cache_service.set_preference("parallax_source", PARALLAX_SOURCE_GUI_FINETUNED)
+        self._set_parallax_offset(self._parallax_offset_h + dh, self._parallax_offset_v + dv,
+                                  PARALLAX_SOURCE_GUI_FINETUNED)
         self._remember_parallax_calibration()  # the fine-tuning belongs to this calibration
-        self.invalidate_overlay_cache()
 
         base = self._current_base()
         if base:
@@ -4097,32 +4091,30 @@ class ImageViewer(QMainWindow):
         self._export_stereo_alignment_snapshot()
 
         self._safe_status_message(
-            f"Parallax: h={self._parallax_h:+.0f} v={self._parallax_v:+.0f} px  (Shift+WASD)",
+            f"Parallax fine-tuning: h={self._parallax_offset_h:+.0f} v={self._parallax_offset_v:+.0f} px "
+            f"(Shift+WASD)",
             3000,
         )
 
-    def _reset_parallax(self) -> None:
-        """Reset parallax correction to (0, 0) and re-run auto-computation."""
-        self._parallax_h = 0.0
-        self._parallax_v = 0.0
-        self.overlay_orchestrator.set_parallax_correction(0.0, 0.0)
-        self.session.cache_service.set_preference("parallax_h", 0.0)
-        self.session.cache_service.set_preference("parallax_v", 0.0)
-        self.session.cache_service.set_preference("parallax_source", PARALLAX_SOURCE_AUTO)
+    def _set_parallax_offset(self, h: float, v: float, source: str) -> None:
+        """Set, apply and save the parallax fine-tuning offset and where it came from."""
+        self._parallax_offset_h = h
+        self._parallax_offset_v = v
+        self.overlay_orchestrator.set_parallax_offset(h, v)
+        self.session.cache_service.set_preference("parallax_offset_h", h)
+        self.session.cache_service.set_preference("parallax_offset_v", v)
+        self.session.cache_service.set_preference("parallax_source", source)
         self.invalidate_overlay_cache()
 
-        # Re-run auto-parallax if alignment is active (auto path also re-exports)
-        if self._align_mode != "disabled":
-            self._try_auto_parallax()
-        else:
-            self._export_stereo_alignment_snapshot()
+    def _reset_parallax(self) -> None:
+        """Drop the fine-tuning: back to the plane at the reference depth alone."""
+        self._set_parallax_offset(0.0, 0.0, PARALLAX_SOURCE_AUTO)
+        self._export_stereo_alignment_snapshot()
 
         base = self._current_base()
         if base:
             self.load_image_pair(base)
-
-        if self._parallax_h == 0.0 and self._parallax_v == 0.0:
-            self._safe_status_message("Parallax reset to 0", 2000)
+        self._safe_status_message("Parallax fine-tuning reset", 2000)
 
     def _resolve_square_size_mm(self, *, ask: bool) -> Optional[float]:
         """Chessboard square side in mm of the applied calibration (effective_square_size_mm).
@@ -4156,14 +4148,16 @@ class ImageViewer(QMainWindow):
         return val
 
     def _parallax_calibration_key(self) -> Optional[str]:
-        """Fingerprint of what the parallax depends on (stereo translation, visible camera
-        matrix and square size), or None when there is no stereo calibration."""
+        """Fingerprint of what the fine-tuning was made for (the stereo pose, both camera
+        matrices and the square size), or None when there is no stereo calibration."""
         extrinsic = self.session.calibration_extrinsic
         visible = self.session.calibration_matrices("visible") or {}
+        lwir = self.session.calibration_matrices("lwir") or {}
         matrix = visible.get("camera_matrix") if isinstance(visible, dict) else None
         if extrinsic is None or not matrix:
             return None
-        translation = extrinsic["translation"]
+        translation = [extrinsic.get("translation", []), extrinsic.get("rotation", []),
+                       lwir.get("camera_matrix", []) if isinstance(lwir, dict) else []]
 
         def _flat(value: Any) -> List[float]:
             if isinstance(value, (list, tuple)):
@@ -4179,25 +4173,16 @@ class ImageViewer(QMainWindow):
             self.session.cache_service.set_preference("parallax_calibration_key", key)
 
     def _sync_parallax_with_calibration(self) -> None:
-        """Recompute the parallax when the loaded calibration is not the one it was set for.
+        """Drop the fine-tuning when the loaded calibration is not the one it was made for.
 
-        The parallax is a global preference. Fine-tuning (Shift+WASD) is kept while the
-        calibration stays the same; a dataset with a different calibration starts again from the
-        automatic value (computed now if alignment is on, or when it is turned on).
+        The fine-tuning is a global preference. It is kept while the calibration stays the same;
+        a dataset with a different calibration starts again from the plane at the reference depth.
         """
         key = self._parallax_calibration_key()
         if key is None or key == self.session.cache_service.get_preference("parallax_calibration_key"):
             return
-        self._parallax_h = 0.0
-        self._parallax_v = 0.0
-        self.overlay_orchestrator.set_parallax_correction(0.0, 0.0)
-        self.session.cache_service.set_preference("parallax_h", 0.0)
-        self.session.cache_service.set_preference("parallax_v", 0.0)
-        self.session.cache_service.set_preference("parallax_source", PARALLAX_SOURCE_AUTO)
-        if self._align_mode != "disabled":
-            self._try_auto_parallax()
+        self._set_parallax_offset(0.0, 0.0, PARALLAX_SOURCE_AUTO)
         self.session.cache_service.set_preference("parallax_calibration_key", key)
-        self.invalidate_overlay_cache()
 
     def _open_export_dialog(self) -> None:
         """Open the dataset export dialog."""
@@ -4229,52 +4214,15 @@ class ImageViewer(QMainWindow):
         except Exception as e:
             self._safe_status_message(f"Cannot open config: {e}", 3000)
 
-    def _try_auto_parallax(self) -> None:
-        """Auto-compute parallax correction from calibration data.
-
-        Requires:
-          - Extrinsic calibration (T vector) of the calibration in use
-          - Visible camera matrix of the calibration in use
-          - Chessboard square size (see _resolve_square_size_mm)
-
-        Computes parallax for the default depth (config) and applies it.
-        """
-        extrinsic = self.session.calibration_extrinsic
-        vis_matrices = self.session.calibration_matrices("visible")
-        if not extrinsic or not vis_matrices:
+    def _ensure_square_size(self) -> None:
+        """Make sure the square size the plane at the reference depth needs is known (asked and
+        saved only if none is set), then refresh the alignment snapshot."""
+        if self.session.calibration_extrinsic is None:
             return
-
-        translation = extrinsic["translation"]
-
-        square_size_mm = self._resolve_square_size_mm(ask=True)
-        if square_size_mm is None:
-            return
-
-        from config import get_config as _get_config
-        app_cfg = _get_config()
-        default_depth_m = app_cfg.default_parallax_depth_m
-        auto_h, auto_v = compute_auto_parallax(
-            target_matrix=vis_matrices,
-            translation=translation,
-            square_size_mm=square_size_mm,
-            depth_m=default_depth_m,
-        )
-
-        if abs(auto_h) > 0.1 or abs(auto_v) > 0.1:
-            self._parallax_h = round(auto_h, 1)
-            self._parallax_v = round(auto_v, 1)
-            self.overlay_orchestrator.set_parallax_correction(self._parallax_h, self._parallax_v)
-            self.session.cache_service.set_preference("parallax_h", self._parallax_h)
-            self.session.cache_service.set_preference("parallax_v", self._parallax_v)
-            self.session.cache_service.set_preference("parallax_source", PARALLAX_SOURCE_AUTO)
-            self._safe_status_message(
-                f"Auto-parallax: h={self._parallax_h:+.1f} v={self._parallax_v:+.1f} px "
-                f"(~{default_depth_m:.0f} m, {square_size_mm:.0f} mm). "
-                f"Fine-tune: Shift+WASD",
-                5000,
-            )
+        known = self._resolve_square_size_mm(ask=False)
+        if known is None and self._resolve_square_size_mm(ask=True) is not None:
+            self.overlay_orchestrator.invalidate_alignment_cache()
         self._remember_parallax_calibration()
-
         self._export_stereo_alignment_snapshot()
 
     def _export_stereo_alignment_snapshot(self) -> None:
@@ -4297,8 +4245,7 @@ class ImageViewer(QMainWindow):
         export_stereo_alignment(
             dataset_path,
             self.session.loaded_calibration,
-            parallax_h=self._parallax_h,
-            parallax_v=self._parallax_v,
+            parallax_offset=(self._parallax_offset_h, self._parallax_offset_v),
             parallax_source=self.session.cache_service.get_preference("parallax_source", PARALLAX_SOURCE_AUTO),
             apply_parallax=self._apply_parallax_correction,
             reference_depth_m=_get_config().default_parallax_depth_m,
@@ -4313,7 +4260,8 @@ class ImageViewer(QMainWindow):
         self.view_state.toggle_projected_labels(enabled)
 
     def _handle_apply_parallax_toggle(self, enabled: bool) -> None:
-        """Enable/disable additive parallax correction while keeping calibration reprojection active."""
+        """Map through the plane at the reference depth (on) or at infinity (off), keeping the
+        calibration's reprojection active."""
         self._apply_parallax_correction = enabled
         self.overlay_orchestrator.set_apply_parallax_correction(enabled)
         self.session.cache_service.set_preference("apply_parallax_correction", enabled)

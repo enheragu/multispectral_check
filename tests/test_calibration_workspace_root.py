@@ -112,7 +112,7 @@ def test_the_stereo_export_checks_a_collection_s_children_against_the_same_root(
 
 def _export_alignment(col: Path, session: DatasetSession, children) -> bool:
     return export_stereo_alignment(
-        col, session.loaded_calibration, parallax_h=0.0, parallax_v=0.0,
+        col, session.loaded_calibration, parallax_offset=(0.0, 0.0),
         parallax_source=PARALLAX_SOURCE_AUTO, apply_parallax=False, reference_depth_m=10.0,
         square_size_mm=None, child_dirs=children)
 

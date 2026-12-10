@@ -9,20 +9,21 @@ re-implement them.
 the frame the viewer shows (undistorted and/or stereo-aligned), both ways. It is
 the single implementation used to draw, hit-test and edit labels.
 
-``project_bbox_with_homography`` projects a box to the other camera through a
-precomputed homography. Projected labels are COMPUTED, not stored: only source
-labels are saved and projections are recalculated on display and export, so
+``map_box`` maps a box through any pixel mapping (points along its sides, so a
+lens distortion that bends its edges is bounded); ``channel_projection`` uses it to
+project a box to the other camera. Projected labels are COMPUTED, not stored: only
+source labels are saved and projections are recalculated on display and export, so
 they follow calibration improvements automatically.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Tuple
 
 import cv2
 import numpy as np
 
-from common.log_utils import log_debug, log_warning
+from common.log_utils import log_warning
 from config import get_config
 
 if TYPE_CHECKING:
@@ -217,54 +218,42 @@ def _enclosing_box(points: Any, size: Tuple[int, int]) -> Optional[BBox]:
 
 
 # =============================================================================
-# Cross-channel projection
+# Mapping a box through a pixel mapping
 # =============================================================================
 
-def project_bbox_with_homography(
+# Points along each side of a box that map_box maps: a lens distortion bends straight edges, so
+# the corners alone do not bound the mapped box.
+_BOX_SIDE_POINTS = 9
+
+
+def map_box(
     bbox: BBox,
-    homography: Any,
+    mapping: Callable[[np.ndarray], np.ndarray],
     source_image_size: Tuple[int, int],
     target_image_size: Tuple[int, int],
 ) -> Optional[BBox]:
-    """Project a bounding box using a precomputed homography.
+    """A normalized (x_center, y_center, width, height) box mapped to another image.
 
-    The four box corners go through cv2.perspectiveTransform (the same call
-    stereo_alignment uses for corner transformation); the result is the
-    enclosing box clamped to the target image.
-
-    Args:
-        bbox: Source bbox as (x_center, y_center, width, height) normalized [0,1]
-        homography: 3x3 homography matrix (from compute_alignment_homography)
-        source_image_size: (width, height) of source image
-        target_image_size: (width, height) of target image
-
-    Returns:
-        Projected bbox as (x_center, y_center, width, height) normalized [0,1]
-        or None if projection fails or the box falls outside the target image
+    Points along the box's sides go through ``mapping`` ((N, 2) source pixels -> (N, 2) target
+    pixels); the result is the enclosing box clamped to the target image, normalized to it.
+    None when it falls outside, or the mapping fails or gives non-finite points.
     """
-    if homography is None:
-        return None
-
     src_w, src_h = source_image_size
-
-    # Normalised corners -> source pixels
-    corners_px = np.array(
-        [[x * src_w, y * src_h] for x, y in bbox_corners(bbox)], dtype=np.float32
-    ).reshape(-1, 1, 2)
-
+    x1, y1, x2, y2 = bbox_to_xyxy(bbox)
+    steps = np.linspace(0.0, 1.0, _BOX_SIDE_POINTS)
+    xs = (x1 + steps * (x2 - x1)) * src_w
+    ys = (y1 + steps * (y2 - y1)) * src_h
+    outline = np.concatenate([
+        np.column_stack([xs, np.full_like(xs, y1 * src_h)]),
+        np.column_stack([xs, np.full_like(xs, y2 * src_h)]),
+        np.column_stack([np.full_like(ys, x1 * src_w), ys]),
+        np.column_stack([np.full_like(ys, x2 * src_w), ys]),
+    ])
     try:
-        projected = cv2.perspectiveTransform(corners_px, homography.astype(np.float32))
-    except Exception as e:
-        log_warning(f"perspectiveTransform failed: {e}", "LABELS")
+        mapped = np.asarray(mapping(outline), dtype=np.float64).reshape(-1, 2)
+    except cv2.error as exc:
+        log_warning(f"box mapping failed: {exc}", "LABELS")
         return None
-
-    result = _enclosing_box(projected, target_image_size)
-    if result is None:
+    if not np.all(np.isfinite(mapped)):
         return None
-
-    log_debug(
-        f"Projected bbox: ({bbox[0]:.3f},{bbox[1]:.3f},{bbox[2]:.3f},{bbox[3]:.3f}) -> "
-        f"({result[0]:.3f},{result[1]:.3f},{result[2]:.3f},{result[3]:.3f})",
-        "LABELS"
-    )
-    return result
+    return _enclosing_box(mapped, target_image_size)

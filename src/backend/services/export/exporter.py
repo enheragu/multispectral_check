@@ -39,25 +39,26 @@ from backend.services.calibration.calibration_resolver import (
     load_calibration,
     resolve_calibration,
 )
+from backend.services.calibration.channel_projection import maps_between_channels
 from backend.services.export.image_pipeline import (
     ExportImageError,
     TransformParams,
     calibration_size_mismatch,
     compute_export_homography,
-    maps_between_channels,
+    export_parallax_depth_m,
     transform_aligned_pair,
     transform_image_single,
 )
 from backend.services.export.label_pipeline import build_exported_labels, export_label_dict
 from backend.services.labels.label_storage import LabelFileError, LabelStorage
 from backend.services.labels.label_types import LABEL_SOURCES, LabelConfig, resolve_labels_config
-from backend.utils.stereo_alignment import compute_auto_parallax
 from common.log_utils import log_debug, log_error, log_info, log_warning
 from common.provenance import ORIGIN_GUI, stamp
 from common.yaml_utils import YamlReadError, load_yaml, save_yaml
 from config import get_config
 
 ProgressCB = Callable[[str, int, int], None]   # message, current, total
+
 CancelCB = Callable[[], bool]                  # returns True if user cancelled
 
 
@@ -97,10 +98,9 @@ class DatasetReport:
     # applied to them (calibration lacking, size not the calibrated one, undistortion failed)
     image_errors: int = 0
     error: Optional[str] = None
-    # Parallax actually applied to this dataset (auto-computed from its calibration);
-    # None when parallax correction was off or could not be computed.
-    parallax_h_px: Optional[float] = None
-    parallax_v_px: Optional[float] = None
+    # Depth (m) of the plane the channels were mapped through for this dataset (the
+    # reference depth); None when parallax correction was off or could not be applied.
+    parallax_depth_m: Optional[float] = None
     # The calibration this dataset resolves to (CalibrationResolution.record()); None when
     # it could not be resolved.
     calibration: Optional[Dict[str, Any]] = None
@@ -257,12 +257,11 @@ def run_export(
             if not_applied is not None:
                 log_warning(f"{plan.relative_path}: exported without calibration: {not_applied}", "EXPORT")
 
-            # Per-dataset parallax: auto-compute from this dataset's calibration so the
-            # export is correct even when the dataset was never opened in the GUI.
+            # Per-dataset parallax: the dataset's own square size turns the reference depth
+            # into its calibration's units, even when the dataset was never opened in the GUI.
             ds_params = _resolve_per_dataset_params(request.params, calib, square_size[0])
-            if ds_params.parallax and ds_params is not request.params:
-                report.parallax_h_px = float(ds_params.parallax_h)
-                report.parallax_v_px = float(ds_params.parallax_v)
+            if calib is not None:
+                report.parallax_depth_m = export_parallax_depth_m(ds_params)
 
             target_dir = output_root / plan.relative_path
             label_storage = LabelStorage(plan.dataset_path, loader=loader)
@@ -390,7 +389,6 @@ def _process_base(
     image is not the calibrated size, that is the whole pair.
     """
     stats = _PerBaseStats()
-    both_channels = len(request.channels) == 2
 
     # Always read both channels' images if available — we need both
     # native sizes to project labels even when only one channel is being
@@ -456,9 +454,9 @@ def _process_base(
                 stats.images_visible += 1
 
         # Labels: each exported channel uses its own affine crop; the
-        # other channel's labels are projected via H to this channel's
-        # native frame, then the same affine crop is applied. A channel
-        # whose image was not written gets no labels.
+        # other channel's labels are projected to this channel's native
+        # frame, then the same affine crop is applied. A channel whose
+        # image was not written gets no labels.
         for channel in request.channels:
             if channel not in written:
                 continue
@@ -466,11 +464,6 @@ def _process_base(
                 aligned.lwir_crop_in_native
                 if channel == "lwir"
                 else aligned.vis_crop_in_native
-            )
-            other_crop = (
-                aligned.vis_crop_in_native
-                if channel == "lwir"
-                else aligned.lwir_crop_in_native
             )
             _write_labels(
                 stats,
@@ -483,9 +476,7 @@ def _process_base(
                 output_size=aligned.output_size,
                 native_sizes=native_sizes,
                 label_storage=label_storage,
-                both_channels=both_channels,
                 own_crop=own_crop,
-                other_crop=other_crop,
             )
         return stats
 
@@ -524,11 +515,8 @@ def _process_base(
             output_size=single.output_size,
             native_sizes=native_sizes,
             label_storage=label_storage,
-            both_channels=both_channels,
-            own_crop=None,
-            other_crop=None,
+            own_crop=single.crop_in_native,
         )
-
     return stats
 
 
@@ -561,9 +549,7 @@ def _write_labels(
     output_size: Tuple[int, int],
     native_sizes: Dict[str, Optional[Tuple[int, int]]],
     label_storage: LabelStorage,
-    both_channels: bool,
     own_crop: Optional[Tuple[int, int, int, int]],
-    other_crop: Optional[Tuple[int, int, int, int]],
 ) -> None:
     """Build and save the union label YAML for one exported channel.
 
@@ -591,9 +577,7 @@ def _write_labels(
         other_labels=other,
         calib=calib,
         params=params,
-        both_channels_selected=both_channels,
         own_crop_in_native=own_crop,
-        other_crop_in_native=other_crop,
     )
     if not labels_obj.annotations:
         return
@@ -649,27 +633,16 @@ def _resolve_per_dataset_params(
     calib: Optional[LoadedCalibration],
     square_size_mm: Optional[float],
 ) -> TransformParams:
-    """Return a per-dataset copy of ``base_params`` with parallax filled in.
+    """Return a per-dataset copy of ``base_params`` with the dataset's square size.
 
-    The dialog only carries the user's intent (parallax checkbox on/off);
-    the actual pixel shift depends on each dataset's calibration. This
-    auto-computes it from K_vis and T at the configured default depth,
-    with the calibration's effective square size, so the export is correct
-    without the user having to open the dataset.
+    The dialog only carries the user's intent (parallax checkbox on/off); mapping through
+    the plane at the reference depth needs each dataset's calibration in metres, so its
+    effective square size is filled in here and the export is correct without the user
+    having to open the dataset. The GUI's fine-tuning (Shift+WASD) is not used.
     """
     if not base_params.parallax or calib is None or not square_size_mm:
         return base_params
-    visible = calib.matrices.get("visible")
-    if visible is None or calib.extrinsic is None:
-        return base_params
-
-    h, v = compute_auto_parallax(
-        target_matrix=visible,
-        translation=calib.extrinsic["translation"],
-        square_size_mm=square_size_mm,
-        depth_m=get_config().default_parallax_depth_m,
-    )
-    return replace(base_params, parallax_h=round(h, 1), parallax_v=round(v, 1))
+    return replace(base_params, square_size_mm=float(square_size_mm))
 
 
 def _calibration_key(resolution: CalibrationResolution) -> str:
@@ -765,7 +738,7 @@ def _write_export_info(
     (_calibration_entry).
     """
     info: Dict[str, Any] = {
-        "version": 2,
+        "version": 3,
         "generated": stamp(request.origin),
         "tool": "multispectral_check",
         "source_workspace": str(request.workspace_path),
@@ -795,8 +768,7 @@ def _write_export_info(
                 "skipped_marked_for_deletion": r.skipped_marked_for_deletion,
                 "label_errors": r.label_errors,
                 "image_errors": r.image_errors,
-                "parallax_h_px": r.parallax_h_px,
-                "parallax_v_px": r.parallax_v_px,
+                "parallax_depth_m": r.parallax_depth_m,
                 "error": r.error,
                 "calibration": r.calibration,
                 "calibration_not_applied": r.calibration_not_applied,

@@ -15,9 +15,11 @@ from PyQt6.QtGui import QColor, QPixmap
 
 from common.reasons import format_reason_label
 from common.log_utils import log_debug
+from backend.services.calibration.channel_projection import (ChannelProjection, StereoGeometry,
+                                                              calibration_square_size_mm, reference_depth_m)
 from backend.services.labels.bbox_transform import DisplayMapping
 from backend.utils.stereo_alignment import (AlignmentTransform, align_fov_crop, align_fov_with_padding,
-                                            align_max_overlap, compute_alignment_homography)
+                                            align_max_overlap)
 
 if TYPE_CHECKING:
     from backend.services.dataset_session import DatasetSession
@@ -82,21 +84,20 @@ class OverlayOrchestrator(QObject):
         self.show_projected_labels = True
         self.show_overlays = True  # Info overlay (status text, calibration markers, corners)
 
-        # Cached homography for stereo alignment (computed once per calibration)
-        self._cached_homography: Optional[Any] = None
-        self._cached_lwir_calib_size: Optional[Tuple[int, int]] = None
-        self._cached_vis_calib_size: Optional[Tuple[int, int]] = None
-        self._cached_extrinsic_id: Optional[int] = None  # Track if extrinsic changed
-        self._cached_parallax_h: float = 0.0  # Track parallax used for cached H
-        self._cached_parallax_v: float = 0.0
+        # Geometry of the calibration in use, kept with the calibration object it was built from
+        self._geometry: Optional[Tuple[Any, Optional[StereoGeometry]]] = None
+        # Homography of the stereo alignment, kept with what it was computed for:
+        # (geometry, effective parallax, homography)
+        self._cached_homography: Optional[Tuple[Any, Tuple[Any, ...], Any]] = None
 
-        # User-adjustable parallax correction (horizontal / vertical pixels)
-        self.parallax_h: float = 0.0
-        self.parallax_v: float = 0.0
+        # Parallax correction: the plane at the reference depth (on) or at infinity (off), plus
+        # the user's fine-tuning offset (visible pixels, Shift+WASD)
+        self.parallax_offset_h: float = 0.0
+        self.parallax_offset_v: float = 0.0
         self.apply_parallax_correction: bool = True
 
         # Last aligned pair: (alignment key, lwir_pixmap, vis_pixmap, transform); the key is
-        # (base, align_mode, view_rectified, parallax h, parallax v). Only the last one is kept
+        # (base, align_mode, view_rectified, plane depth, parallax offset). Only the last one is kept
         # to avoid memory bloat.
         self._aligned_cache: Optional[
             Tuple[Tuple[Any, ...], QPixmap, QPixmap, Optional[AlignmentTransform]]
@@ -362,10 +363,8 @@ class OverlayOrchestrator(QObject):
 
     def invalidate_alignment_cache(self) -> None:
         """Invalidate cached homography and aligned pixmaps (call when calibration data changes)."""
+        self._geometry = None
         self._cached_homography = None
-        self._cached_extrinsic_id = None
-        self._cached_lwir_calib_size = None
-        self._cached_vis_calib_size = None
         self._drop_aligned()
 
     def _project_labels(
@@ -377,7 +376,7 @@ class OverlayOrchestrator(QObject):
     ) -> List[Tuple[str, float, float, float, float, QColor, bool, bool]]:
         """Project labels from one channel to the other using calibration.
 
-        Uses the homography computed for stereo alignment to project bbox coordinates.
+        Each box maps through the plane the stereo alignment uses (ChannelProjection).
         All returned labels have is_projected=True.
 
         Args:
@@ -392,27 +391,12 @@ class OverlayOrchestrator(QObject):
         if not labels:
             return []
 
-        # Get calibration data for projection
-        # Need both intrinsics and extrinsic
-        lwir_mat = self.session.calibration_matrices("lwir") or {}
-        vis_mat = self.session.calibration_matrices("visible") or {}
-        extrinsic = self.session.calibration_extrinsic or {}
-
-        if not lwir_mat or not vis_mat or not extrinsic:
-            log_debug(
-                f"No calibration data for label projection "
-                f"(lwir={bool(lwir_mat)}, vis={bool(vis_mat)}, ext={bool(extrinsic)})",
-                "LABELS"
-            )
+        geometry = self._stereo_geometry()
+        if geometry is None:
+            log_debug("No calibration relating the channels for label projection", "LABELS")
             return []
-
-        # Get or compute homography for this projection direction
-        homography = self._get_projection_homography(
-            source_channel, target_channel, lwir_mat, vis_mat, extrinsic, base
-        )
-
-        if homography is None:
-            return []
+        depth, offset = self._effective_parallax()
+        projection = ChannelProjection(geometry, depth, offset)
 
         # Get image sizes for normalization
         source_size = self.session.get_original_image_size(base, source_channel)
@@ -422,16 +406,11 @@ class OverlayOrchestrator(QObject):
             log_debug(f"No image sizes for label projection", "LABELS")
             return []
 
-        # Import here to avoid circular imports
-        from backend.services.labels.bbox_transform import project_bbox_with_homography
-
         projected: List[Tuple[str, float, float, float, float, QColor, bool, bool]] = []
 
         for display_name, xc, yc, w, h, color, is_auto in labels:
             bbox = (xc, yc, w, h)
-            proj_bbox = project_bbox_with_homography(
-                bbox, homography, source_size, target_size
-            )
+            proj_bbox = projection.project_box(source_channel, bbox, source_size, target_size)
             if proj_bbox:
                 proj_xc, proj_yc, proj_w, proj_h = proj_bbox
                 # Use same color but with is_projected=True
@@ -444,52 +423,6 @@ class OverlayOrchestrator(QObject):
             )
 
         return projected
-
-    def _get_projection_homography(
-        self,
-        source_channel: str,
-        target_channel: str,
-        lwir_mat: Dict[str, Any],
-        vis_mat: Dict[str, Any],
-        extrinsic: Dict[str, Any],
-        base: str,
-    ) -> Optional[Any]:
-        """Get or compute homography for label projection between channels.
-
-        Reuses compute_alignment_homography from stereo_alignment.py.
-        """
-        # Determine source and target matrices
-        if source_channel == "visible":
-            source_mat = vis_mat
-            target_mat = lwir_mat
-            source_is_lwir = False
-        else:
-            source_mat = lwir_mat
-            target_mat = vis_mat
-            source_is_lwir = True
-
-        # Get image size for homography computation
-        source_size = self.session.get_original_image_size(base, source_channel)
-        if not source_size:
-            return None
-
-        effective_h, effective_v = self._effective_parallax()
-
-        try:
-            homography = compute_alignment_homography(
-                source_matrix=source_mat,
-                target_matrix=target_mat,
-                rotation=extrinsic["rotation"],
-                translation=extrinsic["translation"],
-                image_size=source_size,
-                source_is_lwir=source_is_lwir,
-                parallax_h=effective_h,
-                parallax_v=effective_v,
-            )
-            return homography
-        except Exception as e:
-            log_debug(f"Failed to compute projection homography: {e}", "LABELS")
-            return None
 
     def clear(self) -> None:
         """Clear all cached overlays and cancel prefetching."""
@@ -520,22 +453,22 @@ class OverlayOrchestrator(QObject):
             self.align_mode = mode
             self.invalidate()
 
-    def set_parallax_correction(self, h: float, v: float) -> None:
-        """Set the parallax correction in pixels (horizontal / vertical).
+    def set_parallax_offset(self, h: float, v: float) -> None:
+        """Set the parallax fine-tuning offset in visible pixels (horizontal / vertical).
 
         Changing either component invalidates the cached homography so
         the next render recomputes it.
         """
-        if h != self.parallax_h or v != self.parallax_v:
-            self.parallax_h = h
-            self.parallax_v = v
-            # Force homography recomputation (parallax changes the matrix)
+        if h != self.parallax_offset_h or v != self.parallax_offset_v:
+            self.parallax_offset_h = h
+            self.parallax_offset_v = v
             self._cached_homography = None
             self._drop_aligned()
             self.invalidate()
 
     def set_apply_parallax_correction(self, enabled: bool) -> None:
-        """Enable or disable additive parallax correction without disabling calibration reprojection."""
+        """Map through the plane at the reference depth (on) or at infinity (off); the
+        calibration's reprojection stays on either way."""
         enabled = bool(enabled)
         if enabled != self.apply_parallax_correction:
             self.apply_parallax_correction = enabled
@@ -551,11 +484,21 @@ class OverlayOrchestrator(QObject):
             self.grid_mode = mode
             self.invalidate()
 
-    def _effective_parallax(self) -> Tuple[float, float]:
-        """Get parallax actually applied in homography computations."""
+    def _effective_parallax(self) -> Tuple[Optional[float], Tuple[float, float]]:
+        """(plane depth in metres or None for infinity, fine-tuning offset) the homographies use."""
         if self.apply_parallax_correction:
-            return self.parallax_h, self.parallax_v
-        return 0.0, 0.0
+            return reference_depth_m(), (self.parallax_offset_h, self.parallax_offset_v)
+        return None, (0.0, 0.0)
+
+    def _stereo_geometry(self) -> Optional[StereoGeometry]:
+        """The geometry of the calibration in use (None when it does not relate the channels),
+        rebuilt when the session's calibration object changes."""
+        calib = self.session.loaded_calibration
+        cached = self._geometry
+        if cached is None or cached[0] is not calib:
+            cached = (calib, StereoGeometry.from_calibration(calib, calibration_square_size_mm(calib)))
+            self._geometry = cached
+        return cached[1]
 
     def set_show_labels(self, show: bool) -> None:
         """Set whether to show label box overlays."""
@@ -597,56 +540,25 @@ class OverlayOrchestrator(QObject):
         """
         log_debug(f"_apply_stereo_alignment called with mode={mode}", "ALIGN")
 
-        # Get calibration data
-        lwir_matrices = self.session.calibration_matrices("lwir")
-        vis_matrices = self.session.calibration_matrices("visible")
-        extrinsic = self.session.calibration_extrinsic
-
-        log_debug(f"Matrices available: lwir={lwir_matrices is not None}, vis={vis_matrices is not None}, ext={extrinsic is not None}", "ALIGN")
-
-        if not lwir_matrices or not vis_matrices or not extrinsic:
+        geometry = self._stereo_geometry()
+        sizes = geometry.image_size if geometry is not None else {}
+        if geometry is None or "lwir" not in sizes or "visible" not in sizes:
             log_debug("Missing calibration data for alignment", "ALIGN")
             return (lwir_pixmap, vis_pixmap, None)
+        lwir_calib_size = sizes["lwir"]
+        vis_calib_size = sizes["visible"]
 
-        # Get calibration sizes
-        lwir_size_raw = lwir_matrices.get("image_size")
-        vis_size_raw = vis_matrices.get("image_size")
-
-        lwir_calib_size = (int(lwir_size_raw[0]), int(lwir_size_raw[1])) if lwir_size_raw else (640, 480)
-        vis_calib_size = (int(vis_size_raw[0]), int(vis_size_raw[1])) if vis_size_raw else (1600, 1200)
-
-        # Use cached homography if valid (extrinsic data hasn't changed)
-        extrinsic_id = id(extrinsic)
-        effective_h, effective_v = self._effective_parallax()
-        if (
-            self._cached_homography is not None
-            and self._cached_extrinsic_id == extrinsic_id
-            and self._cached_lwir_calib_size == lwir_calib_size
-            and self._cached_vis_calib_size == vis_calib_size
-            and self._cached_parallax_h == effective_h
-            and self._cached_parallax_v == effective_v
-        ):
-            homography = self._cached_homography
+        # The homography LWIR -> Visible, recomputed when the calibration or the parallax changes
+        parallax = self._effective_parallax()
+        cached = self._cached_homography
+        if cached is not None and cached[0] is geometry and cached[1] == parallax:
+            homography = cached[2]
             log_debug("Using cached homography", "ALIGN")
         else:
-            # Compute and cache homography LWIR → Visible
-            homography = compute_alignment_homography(
-                lwir_matrices, vis_matrices,
-                extrinsic["rotation"],
-                extrinsic["translation"],
-                lwir_calib_size,
-                source_is_lwir=True,
-                parallax_h=effective_h,
-                parallax_v=effective_v,
-            )
-            if homography is not None:
-                self._cached_homography = homography
-                self._cached_extrinsic_id = extrinsic_id
-                self._cached_lwir_calib_size = lwir_calib_size
-                self._cached_vis_calib_size = vis_calib_size
-                self._cached_parallax_h = effective_h
-                self._cached_parallax_v = effective_v
-                log_debug("Computed and cached new homography", "ALIGN")
+            depth, offset = parallax
+            homography = geometry.homography("lwir", depth_m=depth, offset=offset)
+            self._cached_homography = (geometry, parallax, homography)
+            log_debug("Computed and cached new homography", "ALIGN")
 
         if homography is None:
             log_debug("Failed to compute alignment homography", "ALIGN")

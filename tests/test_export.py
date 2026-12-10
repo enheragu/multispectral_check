@@ -112,8 +112,8 @@ def test_count_total_image_units_excludes_marked(tmp_path):
 
 
 def test_export_info_records_the_parallax_applied_per_dataset(tmp_path):
-    """The parallax is auto-computed per dataset, so the provenance must record each dataset's
-    applied value (it used to write the dialog's value, which is always 0.0)."""
+    """The parallax is applied per dataset (its own calibration and square size), so the
+    provenance records, for each dataset, the depth of the plane its channels were mapped through."""
     from backend.services.export.exporter import DatasetReport, ExportResult, _write_export_info
 
     ds = tmp_path / "ws" / "ds"
@@ -121,13 +121,13 @@ def test_export_info_records_the_parallax_applied_per_dataset(tmp_path):
     request = _request(ds, tmp_path / "out")
     result = ExportResult(output_root=tmp_path / "out")
     result.output_root.mkdir()
-    result.datasets.append(DatasetReport(relative_path="ds", parallax_h_px=3.5, parallax_v_px=-1.0))
+    result.datasets.append(DatasetReport(relative_path="ds", parallax_depth_m=10.0))
     result.datasets.append(DatasetReport(relative_path="no_parallax"))
 
     _write_export_info(result.output_root, request, result, calibrations={})
     info = yaml.safe_load((result.output_root / ".export_info.yaml").read_text())
 
-    assert "parallax_h_px" not in info["parameters"]
+    assert "parallax_depth_m" not in info["parameters"]
     by_path = {d["path"]: d for d in info["datasets"]}
-    assert (by_path["ds"]["parallax_h_px"], by_path["ds"]["parallax_v_px"]) == (3.5, -1.0)
-    assert by_path["no_parallax"]["parallax_h_px"] is None
+    assert by_path["ds"]["parallax_depth_m"] == 10.0
+    assert by_path["no_parallax"]["parallax_depth_m"] is None

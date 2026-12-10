@@ -394,9 +394,10 @@ def reason_counts(self) -> Dict[str, int]:
 | Read an image | `dataset_loader.py` | **backend/** | the source's `read_image()` (`DatasetLoader`, `Collection`); `read_image_file()` for files outside a dataset. EXIF orientation ignored |
 | Mark and calibration writes | `viewer_state.py`, `calibration_entries.py` | backend/services | `set_mark_reason()`, `apply_auto_marks()`, `remove_marks()`; calibration entry transitions. The only writers |
 | Which calibration a dataset uses | `calibration_resolver.py` | backend/services/calibration | `resolve_calibration()`, `load_calibration()`; `CalibrationResolution.record()` for derived outputs |
+| Pixel mapping between the channels | `channel_projection.py` | backend/services/calibration | `StereoGeometry.homography()` (plane at a depth), `ChannelProjection.project_box()` (a box through both lenses' distortion), `undistort_box()` (a box on the export's undistorted image); the viewer (alignment, projected labels), the export and `.stereo_alignment.yaml` all take it from here |
 | Dataset lock | `dataset_lock.py` | backend/services | `acquire()`, `acquire_or_skip()`; `DatasetSession.load()` takes it |
 | Dataset cache save (stamp rule) | `cache_service.py` | backend/services | `load_dataset_cache_file()`, `save_dataset_cache_file()` |
-| Box geometry, display mapping | `bbox_transform.py` | backend/services/labels | `bbox_iou()`, `bbox_touches_edge()`, `DisplayMapping`, `project_bbox_with_homography()` |
+| Box geometry, display mapping | `bbox_transform.py` | backend/services/labels | `bbox_iou()`, `bbox_touches_edge()`, `DisplayMapping`, `map_box()` (a box through any pixel mapping) |
 | Label changes | `label_service.py` | backend/services/labels | `LabelService` (one per app session, id-addressed API) |
 | Suggestions and review | `label_service.py` | backend/services/labels | `suggest()` under `begin_run()`/`end_run()`, `accept()`, `accept_edited()`, `reject()`, `clear_suggestions()`, `is_outdated()`, `prune_runs()` |
 | Attribute suggestions | `label_service.py`, `detection/attribute_model.py` | backend/services/labels | `set_attribute_model()`, `suggest()` (with the boxes), `suggest_label_attributes()` (labels already there); `LabelConfig.suggested_attributes()` |

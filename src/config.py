@@ -72,7 +72,7 @@ class AppConfig:
     # Calibration settings
     chessboard_size: Tuple[int, int] = (7, 7)
     chessboard_square_size_mm: float = 60.0  # Physical side length of each chessboard square
-    default_parallax_depth_m: float = 10.0   # Assumed scene depth for auto-parallax (metres)
+    default_parallax_depth_m: float = 10.0   # Depth of the plane the channels are mapped through (metres)
     calibration_prefetch_limit: int = 6
     calibration_toggle_shortcut: str = "Ctrl+Shift+C"
 
