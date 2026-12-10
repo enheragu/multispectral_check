@@ -41,7 +41,7 @@ from backend.services.signatures import SignatureController, SignatureScanManage
 from backend.dataset_layout import (CHANNEL_DIR_NAMES, classify_path, discover_workspace, is_collection_dir,
                                     is_reserved_dataset_dir, reserved_name_reason)
 from backend.services.cache_flush_coordinator import CacheFlushCoordinator
-from backend.services.cache_service import SAVE_CONFLICT, CachePersistPayload, SaveOutcome
+from backend.services.cache_service import SAVE_CONFLICT, CachePersistPayload, SaveOutcome, not_saving
 from backend.services.cache_writer import (CacheFlushNotifier,
                                            CacheFlushRunnable,
                                            write_cache_payload)
@@ -63,7 +63,8 @@ from backend.services.handler_registry import get_handler_registry
 from backend.services.labels import LabelService
 from frontend.services.marking_controller import (RERUN_DETECTION_SHORTCUT,
                                                   MarkingController)
-from backend.services.navigation_controller import NavigationController
+from frontend.services.operation_guard import OperationGuard
+from backend.services.navigation_controller import NavigationController, index_after_change
 from backend.services.overlay_orchestrator import OverlayOrchestrator
 from backend.services.pattern_sweep import PatternSweepRunnable
 from backend.services.progress_tracker import ProgressTracker
@@ -94,17 +95,22 @@ from frontend.ui_mainwindow import Ui_MainWindow
 from frontend.utils.ui_guards import require_dataset, require_images
 from common.ui_messages import (BUTTON_OPEN_WHEN_FREE, BUTTON_RELOAD_LATER,
                                 BUTTON_RELOAD_NOW, BUTTON_TAKE_OVER,
-                                HOLDER_STARTING_UP, TITLE_DATASET_CHANGED_ON_DISK,
-                                TITLE_NOT_SAVING,
-                                MSG_ALL_PAIRS_TRASHED, MSG_UNTAG_IS_RESET,
+                                HOLDER_STARTING_UP, TITLE_CACHE_UNREADABLE,
+                                TITLE_DATASET_CHANGED_ON_DISK, TITLE_NOT_SAVED,
+                                TITLE_NOT_SAVING, TITLE_NOT_SAVING_UNREADABLE,
+                                MSG_ALL_PAIRS_TRASHED, MSG_OPEN_AFTER_DELETE_JOB, MSG_UNTAG_IS_RESET,
                                 MSG_WORKSPACE_WRITE_DEFERRED,
-                                MSG_WORKSPACE_WRITE_RUNNING, STATUS_NO_IMAGES,
+                                MSG_WORKSPACE_WRITE_RUNNING, OP_DATASET_UNTAG, OP_WORKSPACE_DELETE,
+                                OP_WORKSPACE_RESTORE, OP_WORKSPACE_UNTAG, STATUS_NO_IMAGES,
                                 calibration_source_name, calibration_source_text,
                                 dataset_display_name,
                                 intrinsic_solve_inherited_warning,
                                 dataset_in_use_message,
+                                cache_unreadable_message,
                                 disk_conflict_message,
                                 not_saved_on_close_message,
+                                save_failed_message,
+                                unsaved_changes_lost_message,
                                 foreign_lock_message,
                                 lock_unavailable_message,
                                 restored_pairs_message, take_over_confirmation,
@@ -127,12 +133,14 @@ class _HeldDataset(NamedTuple):
     """Dataset or collection to reopen after a workspace operation, at the same image.
 
     locks keeps the open dataset locked while the viewer has closed it for the operation
-    (DatasetSession.hold_locks); None for a dataset that was not open.
+    (DatasetSession.hold_locks); None for a dataset that was not open. bases is its image list
+    when held: an image the operation moved to the trash reopens at the nearest one left.
     """
     path: Path
     is_collection: bool
     base: Optional[str]
     locks: Optional[DatasetLocks] = None
+    bases: Tuple[str, ...] = ()
 
 
 class _LockedOpen(NamedTuple):
@@ -376,6 +384,11 @@ class ImageViewer(QMainWindow):
 
     def _init_background_services(self) -> None:
         """Initialize background services: thread pools, progress tracking, queues, and managers."""
+        # The one data operation (delete, move, restore, reset) at a time, for the viewer, its
+        # menus and the workspace panel alike (OperationGuard).
+        self.operation_guard = OperationGuard(self)
+        # A dataset or collection asked for while "Delete by reason" runs: opened when it ends.
+        self._open_after_delete: Optional[Tuple[Path, bool]] = None
         self.progress_tracker = ProgressTracker(self._handle_progress_snapshot)
         self.cancel_controller = CancelController()
         self.queue_manager = ProgressQueueManager(self.progress_tracker, self.cancel_controller)
@@ -1051,6 +1064,7 @@ class ImageViewer(QMainWindow):
             autoload=False,
             cancel_controller=self.cancel_controller,
             on_cancel_state=self._update_cancel_button,
+            operation_guard=self.operation_guard,
         )
         self.workspace_panel.writeStarted.connect(self._begin_workspace_write)
         self.workspace_panel.writeFinished.connect(self._end_workspace_write)
@@ -1485,7 +1499,9 @@ class ImageViewer(QMainWindow):
         # Flush first so any pending changes of the previous dataset are saved before reset
         # (which releases its lock), also waiting for a save already in flight.
         self._flush_cache(wait=True)
+        failed = self.session.failed_cache_files()
         self._reset_runtime_state()
+        self._warn_unsaved_changes_lost(failed)
         self._show_empty_state()
         self._replace_workspace_reopen(None)  # nothing from the previous workspace opens again
         self.workspace_dir = dir_path
@@ -1550,6 +1566,8 @@ class ImageViewer(QMainWindow):
         workspace_path = self._workspace_path_or_warn()
         if not workspace_path or not getattr(self, "workspace_panel", None):
             return
+        if not self.operation_guard.check_free():
+            return  # refused before asking (the sweep itself is refused too, _start_sweep)
         reply = QMessageBox.question(
             self,
             title,
@@ -1622,6 +1640,9 @@ class ImageViewer(QMainWindow):
 
     def _run_workspace_delete_by_reason(self, reason: str, reason_label: str) -> None:
         """Delete images with specific reason across all datasets in workspace."""
+        self.operation_guard.run(OP_WORKSPACE_DELETE, self._workspace_delete_by_reason, reason, reason_label)
+
+    def _workspace_delete_by_reason(self, reason: str, reason_label: str) -> None:
         workspace_path = self._workspace_path_or_warn()
         if not workspace_path:
             return
@@ -1639,14 +1660,11 @@ class ImageViewer(QMainWindow):
 
         self._safe_status_message(f"Deleting {reason_label} images across workspace...", 5000)
 
-        def delete(session) -> int:
-            to_delete = session.state.marked_bases(reason)
-            return session.delete_entries(to_delete).moved if to_delete else 0
-
         held = self._hold_open_dataset([workspace_path])
         written: List[Path] = []
         try:
-            outcome = write_datasets(discover_workspace(workspace_path).dataset_dirs(), delete)
+            outcome = write_datasets(discover_workspace(workspace_path).dataset_dirs(),
+                                     lambda session: session.delete_marked_entries(reason=reason).moved)
             written = outcome.written + outcome.not_saved  # both changed: reload
         finally:
             self._finish_workspace_write(held, written)
@@ -1662,6 +1680,9 @@ class ImageViewer(QMainWindow):
 
     def _run_workspace_untag_by_reason(self, reason: Optional[str], reason_label: str) -> None:
         """Untag (remove marks for) images with specific reason across all datasets in workspace."""
+        self.operation_guard.run(OP_WORKSPACE_UNTAG, self._workspace_untag_by_reason, reason, reason_label)
+
+    def _workspace_untag_by_reason(self, reason: Optional[str], reason_label: str) -> None:
         workspace_path = self._workspace_path_or_warn()
         if not workspace_path:
             return
@@ -1699,6 +1720,9 @@ class ImageViewer(QMainWindow):
 
     def _run_workspace_restore_by_reason(self, reason: str, reason_label: str) -> None:
         """Restore the trashed pairs deleted with one reason, in every dataset of the workspace."""
+        self.operation_guard.run(OP_WORKSPACE_RESTORE, self._workspace_restore_by_reason, reason, reason_label)
+
+    def _workspace_restore_by_reason(self, reason: str, reason_label: str) -> None:
         workspace_path = self._workspace_path_or_warn()
         if not workspace_path:
             return
@@ -1945,7 +1969,7 @@ class ImageViewer(QMainWindow):
             return None
         # Held before the save, whose wait processes events: what is saved is what is held.
         held = _HeldDataset(Path(path), self.session.loaded_kind == "collection", self._current_base(),
-                            self.session.hold_locks())
+                            self.session.hold_locks(), tuple(self.session.get_all_bases()))
         try:
             self._flush_cache(wait=True)
         except BaseException:
@@ -1964,7 +1988,9 @@ class ImageViewer(QMainWindow):
         # The state in memory predates the operation: drop it unsaved.
         if self.cache_timer.isActive():
             self.cache_timer.stop()
-        self.session.cache_dirty = False
+        failed = self.session.failed_cache_files()
+        self.session.discard_unsaved_changes()
+        self._warn_unsaved_changes_lost(failed)
         waiting = self._locked_open  # reopening is not a new load: keep waiting for the other dataset
         if held.is_collection:
             self._load_collection(held.path)
@@ -1972,9 +1998,9 @@ class ImageViewer(QMainWindow):
             self._load_dataset(held.path)
         if waiting is not None and self._locked_open is None:
             self._wait_for_locked_open(waiting)
-        bases = self.session.get_all_bases()
-        if held.base in bases and bases.index(held.base) != self.current_index:
-            self.current_index = bases.index(held.base)
+        index = index_after_change(self.session.get_all_bases(), held.bases, held.base)
+        if index is not None and index != self.current_index:
+            self.current_index = index
             self.load_current()
 
     def _finish_workspace_write(self, held: Optional[_HeldDataset], written: Sequence[Path]) -> None:
@@ -1998,7 +2024,9 @@ class ImageViewer(QMainWindow):
         if held is None:
             return
         self._replace_workspace_reopen(held)
+        failed = self.session.failed_cache_files()
         self._reset_runtime_state()
+        self._warn_unsaved_changes_lost(failed)
         self._show_empty_state()
         self.lwir_view.set_placeholder(MSG_WORKSPACE_WRITE_RUNNING)
         self.vis_view.set_placeholder(MSG_WORKSPACE_WRITE_RUNNING)
@@ -2030,12 +2058,32 @@ class ImageViewer(QMainWindow):
         if previous is not None and _paths_overlap(previous.path, path):
             # The held dataset (or one inside it, or around it) asked for again: its locks stay
             # held until the reopen, so no other process takes it in between.
-            base = previous.base if same_folder(previous.path, path) else None
-            self._workspace_reopen = _HeldDataset(Path(path), is_collection, base, previous.locks)
+            same = same_folder(previous.path, path)
+            self._workspace_reopen = _HeldDataset(Path(path), is_collection, previous.base if same else None,
+                                                  previous.locks, previous.bases if same else ())
         else:
             self._replace_workspace_reopen(_HeldDataset(Path(path), is_collection, None))
         QMessageBox.information(self, "Workspace operation", MSG_WORKSPACE_WRITE_DEFERRED)
         return True
+
+    def _defer_load_during_delete_job(self, path: Path, *, is_collection: bool) -> bool:
+        """Defer opening a dataset or collection while "Delete by reason" moves the open
+        dataset's files: the job records the pairs it moved (their tags, in the archive) in the
+        open session when it ends (DatasetActions._record_delete_job), so the session is not
+        switched under it. Returns True if deferred: it opens when the job ends
+        (_open_after_delete_job); the last one asked for wins.
+        """
+        if not self.dataset_actions.delete_job_active:
+            return False
+        self._open_after_delete = (Path(path), is_collection)
+        QMessageBox.information(self, "Open dataset", MSG_OPEN_AFTER_DELETE_JOB)
+        return True
+
+    def _open_after_delete_job(self) -> None:
+        """At the end of "Delete by reason": open what was asked for while it ran, if anything."""
+        pending, self._open_after_delete = self._open_after_delete, None
+        if pending is not None and not self._is_closing:
+            self._open_locked(pending[0], pending[1], take_over_foreign=False)
 
     def _on_workspace_note_saved(self, path: Path, note: str) -> None:
         """A note saved from the workspace table: keep the open dataset's copy in step."""
@@ -2274,17 +2322,20 @@ class ImageViewer(QMainWindow):
     def _load_dataset(self, dir_path: Path, *, take_over_foreign: bool = False) -> None:
         log_debug(f"_load_dataset called: {dir_path}", "VIEWER")
         self._cancel_locked_open(reopening=dir_path)
-        if self._defer_load_during_workspace_write(dir_path, is_collection=False):
+        if (self._defer_load_during_workspace_write(dir_path, is_collection=False)
+                or self._defer_load_during_delete_job(dir_path, is_collection=False)):
             return
 
         # CRITICAL: Flush pending cache before switching datasets
         # This ensures outliers and other changes are saved before state.reset() clears them,
         # and that a save in flight ends before the switch releases this dataset's lock.
         self._flush_cache(wait=True)
+        failed = self.session.failed_cache_files()
 
         loaded = self._locked_session_load(dir_path, is_collection=False, take_over_foreign=take_over_foreign)
         if loaded is None:
-            return  # in use or not lockable: the open dataset stays
+            return  # in use or not lockable: the open dataset stays (a failed save is retried)
+        self._warn_unsaved_changes_lost(failed)
         self._update_calibration_status()
         self.current_index = 0
         if not loaded:
@@ -2364,6 +2415,7 @@ class ImageViewer(QMainWindow):
 
         # Refresh the external stereo alignment export now that calibration is loaded.
         self._export_stereo_alignment_snapshot()
+        self._warn_unreadable_cache()
 
     def _show_placeholder_if_all_trashed(self) -> None:
         """A dataset or collection with every pair in the trash opens with nothing to show."""
@@ -2406,7 +2458,8 @@ class ImageViewer(QMainWindow):
         messages = {
             "pending": f"⏳ Pending {entity_type.lower()} save...",
             "saving": f"💾 Saving {entity_type.lower()}...",
-            "saved": f"✓ {entity_type} saved"
+            "saved": f"✓ {entity_type} saved",
+            "error": f"{entity_type} summary not saved (the log says why)",
         }
         msg = messages.get(status, status)
         duration = 2000 if status == "saved" else 0  # Permanent for pending/saving
@@ -2415,17 +2468,20 @@ class ImageViewer(QMainWindow):
     def _load_collection(self, dir_path: Path, *, take_over_foreign: bool = False) -> None:
         log_debug(f"_load_collection called: {dir_path}", "VIEWER")
         self._cancel_locked_open(reopening=dir_path)
-        if self._defer_load_during_workspace_write(dir_path, is_collection=True):
+        if (self._defer_load_during_workspace_write(dir_path, is_collection=True)
+                or self._defer_load_during_delete_job(dir_path, is_collection=True)):
             return
 
         # CRITICAL: Flush pending cache before switching to collection
         # This ensures outliers and other changes are saved before state.reset() clears them,
         # and that a save in flight ends before the switch releases this dataset's lock.
         self._flush_cache(wait=True)
+        failed = self.session.failed_cache_files()
 
         loaded = self._locked_session_load(dir_path, is_collection=True, take_over_foreign=take_over_foreign)
         if loaded is None:
-            return  # in use or not lockable: the open dataset stays
+            return  # in use or not lockable: the open dataset stays (a failed save is retried)
+        self._warn_unsaved_changes_lost(failed)
         self._update_calibration_status()
         self.current_index = 0
         if not loaded:
@@ -2472,6 +2528,7 @@ class ImageViewer(QMainWindow):
         if self.filter_controller.filter_mode != FILTER_ALL:
             self.filter_controller.reconcile_filter_state(show_warning=False)
         self._show_placeholder_if_all_trashed()
+        self._warn_unreadable_cache()
 
     # ------------------------------------------------------------------
     # Datasets held by another process (dataset_lock)
@@ -2548,7 +2605,8 @@ class ImageViewer(QMainWindow):
           marked, ...) would act on the newly opened dataset;
         - a workspace operation: it reopens what it holds when it ends;
         - a detection (it processes events) or "Run labelling on dataset…" (in the background);
-        - "Delete by reason" moving files, or a cache save in flight (its wait processes events);
+        - a data operation (OperationGuard: "Delete by reason" moving files in the background,
+          or one that processes events), or a cache save in flight (its wait processes events);
         - a sweep, "Auto calibration search" or calibration solve the user started on the
           open dataset (a switch cancels it). The duplicate sweep counts only when the user
           ran it (Dataset > Run duplicate sweep): the one that starts by itself when a
@@ -2558,7 +2616,7 @@ class ImageViewer(QMainWindow):
                 or QApplication.activePopupWidget() is not None
                 or self._workspace_write_count > 0
                 or self.labelling_workflow.busy
-                or self.dataset_actions.delete_job_active
+                or self.operation_guard.running is not None
                 or not self._cache_flush_coordinator.is_idle()
                 or self._calib_search_task_id is not None
                 or self.signature_manager.forced_sweep_running
@@ -2791,7 +2849,7 @@ class ImageViewer(QMainWindow):
                 if handler:
                     handler.force_flush()
 
-            self._safe_status_message("Dataset status saved.", 3000)
+            self._report_save_state("Dataset status saved.", 3000)
         finally:
             self.progress_tracker.finish(config.progress_task_save)
 
@@ -2819,12 +2877,14 @@ class ImageViewer(QMainWindow):
             # A collection writes its children here (Collection.distribute_to_children).
             for outcome in self.session.distribute_to_children():
                 self._notify_if_conflict(outcome)
+            self._report_save_state(None)
             return
         payload = self.session.snapshot_cache_payload()
         if not payload:
             return
         if wait:
             self._notify_if_conflict(write_cache_payload(payload))
+            self._report_save_state(None)
         else:
             self._dispatch_cache_flush(payload)
 
@@ -2844,20 +2904,44 @@ class ImageViewer(QMainWindow):
         return []
 
     def _conflicted_cache_files(self) -> Dict[Path, Optional[Path]]:
-        """Cache files of what is open whose saves are refused after a conflict -> their
-        conflict copy (None: it could not be written). Never waits for a save in progress.
+        """Cache files of what is open whose saves are refused (after a conflict, or unreadable
+        when opened) -> their conflict copy (None: not written). Never waits for a save in progress.
 
         The state belongs to what holds the entries here (cache_service.SaveBase): only
         reading the files again (a reload) clears it.
         """
-        if self.session.loaded_kind == "collection" and self.session.collection is not None:
-            return self.session.collection.not_saving()
-        if self.session.dataset_path:
-            return self.session.cache_service.not_saving()
-        return {}
+        return not_saving(self.session.save_bases())
 
     def _not_saving_title_suffix(self) -> str:
+        if self.session.unreadable_cache_files():
+            return f" · {TITLE_NOT_SAVING_UNREADABLE}"
         return f" · {TITLE_NOT_SAVING}" if self._conflicted_cache_files() else ""
+
+    def _report_save_state(self, saved_text: Optional[str], duration: int = 0) -> None:
+        """Status bar after a save: ``saved_text`` (if any) only when what is open is saved. A
+        save that could not be written says so (it is kept and retried by the next save); a
+        refused save (after a conflict, or an unreadable file) says nothing here: the title says it."""
+        failed = self.session.failed_cache_files()
+        if failed:
+            self._safe_status_message(save_failed_message([path.parent.name for path in failed]), 8000)
+        elif saved_text is not None and not self._conflicted_cache_files():
+            self._safe_status_message(saved_text, duration)
+
+    def _warn_unreadable_cache(self) -> None:
+        """What was just opened has cache files that cannot be read: name them, and say that
+        they are kept and not saved (DatasetSession.unreadable_cache_files)."""
+        unreadable = self.session.unreadable_cache_files()
+        if unreadable:
+            QMessageBox.warning(self, TITLE_CACHE_UNREADABLE,
+                                cache_unreadable_message([(str(path), why) for path, why in unreadable.items()]))
+
+    def _warn_unsaved_changes_lost(self, failed: Sequence[Path]) -> None:
+        """Datasets closed (another one opened, another workspace, a workspace operation took
+        them) whose last save could not be written: their changes are lost; say so. Closing the
+        app says it with the other datasets not saved (_warn_not_saved_on_close)."""
+        if failed:
+            QMessageBox.warning(self, TITLE_NOT_SAVED,
+                                unsaved_changes_lost_message([path.parent.name for path in failed]))
 
     def _handle_disk_conflict(self, cache_path: str, conflict_path: str) -> None:
         """A save found a dataset cache file changed by another program (save_dataset_cache_file).
@@ -2915,16 +2999,23 @@ class ImageViewer(QMainWindow):
         self._refresh_window_title()
 
     def _warn_not_saved_on_close(self) -> None:
-        """Closing while datasets are refused after a conflict: say where the changes made here
-        are (the last save refreshed each conflict copy), once, without offering to reload."""
-        conflicts = self._conflicted_cache_files()
-        if not conflicts:
+        """Closing while datasets are not saved, once, without offering to reload: those refused
+        after a conflict and those whose file could not be read when opened (where the changes
+        made here are: the last save refreshed each conflict copy; an unreadable one that never
+        saved anything is left out), and those whose last save, at close included, failed."""
+        bases = self.session.save_bases()
+        refused = [(cache.parent.name, base.conflict_path.name if base.conflict_path is not None else None,
+                    base.unreadable is not None)
+                   for cache, base in bases.items() if base.conflicted and base.copy_target is not None]
+        conflicts = [(name, copy) for name, copy, unreadable in refused if not unreadable]
+        unreadable = [(name, copy) for name, copy, unreadable in refused if unreadable]
+        failed = [path.parent.name for path in self.session.failed_cache_files()]
+        if not (conflicts or unreadable or failed):
             return
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle(TITLE_DATASET_CHANGED_ON_DISK)
-        box.setText(not_saved_on_close_message(
-            [(cache.parent.name, copy.name if copy is not None else None) for cache, copy in conflicts.items()]))
+        box.setWindowTitle(TITLE_DATASET_CHANGED_ON_DISK if conflicts else TITLE_NOT_SAVED)
+        box.setText(not_saved_on_close_message(conflicts, unreadable, failed))
         box.exec()
 
     def _refresh_window_title(self) -> None:
@@ -2957,10 +3048,8 @@ class ImageViewer(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             log_warning(f"Workspace cache flush on save failed: {exc}", "VIEWER")
 
-        # Show notification that workspace was saved (not while the open dataset is not saving:
-        # the flush ended in a conflict or was refused, and the title says so)
-        if not self._conflicted_cache_files():
-            self._safe_status_message("Workspace saved", 2000)
+        # Show notification that workspace was saved, only if it was (_report_save_state)
+        self._report_save_state("Workspace saved", 2000)
         # Check if there's pending work and start it
         pending = self._cache_flush_coordinator.mark_completed()
         if pending is not None:
@@ -3048,7 +3137,11 @@ class ImageViewer(QMainWindow):
         self.calibration_queue.defer(base, force=force)
 
     def cancel_deferred_calibration(self, base: Optional[str]) -> None:
+        """Stop the detection of ``base``, queued or running: a candidate the person unmarks
+        stays unmarked, so a result that arrives later is dropped (CalibrationController.cancel)."""
         self.calibration_queue.cancel(base)
+        if base:
+            self.calibration_controller.cancel(base)
 
     def _handle_signature_ready(
         self,
@@ -3505,10 +3598,7 @@ class ImageViewer(QMainWindow):
 
         self._is_closing = True
         self._cancel_locked_open()  # nothing opens while closing (the waits below process events)
-
-        log_info("Flushing pending handler changes...", "VIEWER")
-        # Flush any pending handler changes before shutdown
-        get_handler_registry().flush_all()
+        self._open_after_delete = None
 
         log_info("Shutting down label service...", "VIEWER")
         self.labelling_workflow.shutdown()
@@ -3518,6 +3608,10 @@ class ImageViewer(QMainWindow):
 
         log_info("Flushing cache...", "VIEWER")
         self._flush_cache(wait=True)
+        # The summaries last: the dataset saves above mark their handlers dirty
+        # (HandlerRegistry.notify_cache_changed), so .summary_cache.yaml gets their changes.
+        log_info("Flushing pending handler changes...", "VIEWER")
+        get_handler_registry().flush_all()
         self._warn_not_saved_on_close()
 
         # Saved: release the dataset locks, so a CLI can take the datasets at once.
@@ -4247,7 +4341,6 @@ class ImageViewer(QMainWindow):
         if debug:
             log_debug(f"delete_marked_images: {len(self.state.cache_data['marks'])} images marked", "VIEWER")
         self.dataset_actions.delete_marked_images()
-        self.filter_controller.reconcile_filter_state(show_warning=True)
         if debug:
             log_debug("delete_marked_images completed", "VIEWER")
 
@@ -4256,12 +4349,14 @@ class ImageViewer(QMainWindow):
         if debug:
             log_debug(f"restore_images: {self.session.count_trash_pairs()} images in trash", "VIEWER")
         self.dataset_actions.restore_images()
-        self.filter_controller.reconcile_filter_state(show_warning=True)
         if debug:
             log_debug("restore_images completed", "VIEWER")
 
     def _untag_by_reason(self, reason: Optional[str], reason_label: str) -> None:
         """Untag (remove marks for) images with specific reason in current dataset."""
+        self.operation_guard.run(OP_DATASET_UNTAG, self._dataset_untag_by_reason, reason, reason_label)
+
+    def _dataset_untag_by_reason(self, reason: Optional[str], reason_label: str) -> None:
         if not self.session.has_images():
             self._safe_status_message("No dataset loaded", 3000)
             return
@@ -4290,7 +4385,6 @@ class ImageViewer(QMainWindow):
     def _restore_by_reason(self, reason: str, reason_label: str) -> None:
         """Restore the trashed pairs of the current dataset that were deleted with one reason."""
         self.dataset_actions.restore_images(reason, reason_label)
-        self.filter_controller.reconcile_filter_state(show_warning=True)
 
     def show_help_dialog(self):
         dialog = HelpDialog(self)

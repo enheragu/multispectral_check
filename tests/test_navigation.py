@@ -183,3 +183,23 @@ class TestCollectionNavigation:
 
         assert len(collection.image_bases) == manual_count
 
+
+
+# ---------------------------------------------------------------------------
+# The image shown after pairs left for the trash or came back (index_after_change)
+# ---------------------------------------------------------------------------
+from backend.services.navigation_controller import index_after_change  # noqa: E402
+
+
+@pytest.mark.parametrize("bases, previous, expected", [
+    (["b1", "b3", "b5"], "b3", 1),        # still there: the same image, at its new index
+    (["b1", "b2", "b3", "b4", "b5"], "b3", 2),  # pairs restored before it
+    (["b1", "b3", "b4", "b5"], "b2", 1),  # gone: the next and the previous are as near, the next wins
+    (["b1", "b4", "b5"], "b2", 0),        # gone with the next one: the previous is nearer
+    (["b1", "b2", "b3"], "b5", 2),        # the last one gone: the previous one left
+    (["b4"], "b1", 0),
+    ([], "b1", None),
+    (["b1", "b2"], "zz", None),           # unknown image: the caller decides
+])
+def test_index_after_change(bases, previous, expected):
+    assert index_after_change(bases, ["b1", "b2", "b3", "b4", "b5"], previous) == expected

@@ -196,6 +196,9 @@ class AppConfig:
     # writes its own version next to it as "<name><infix><time>" (cache_service.save_dataset_cache_file).
     dataset_conflict_infix: str = ".conflict-"
     dataset_conflict_time_format: str = "%Y%m%d-%H%M%S"
+    # Next to a conflict copy, the corner files its holder could not write into the dataset,
+    # as "<conflict copy name><suffix>" (calibration_corners_io.save_conflict_corners).
+    dataset_conflict_corners_suffix: str = ".corners"
     summary_cache_filename: str = ".summary_cache.yaml"
     labels_summary_cache_filename: str = ".labels_summary_cache.yaml"
     stereo_alignment_filename: str = ".stereo_alignment.yaml"

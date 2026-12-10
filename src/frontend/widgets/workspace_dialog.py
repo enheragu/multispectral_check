@@ -22,8 +22,8 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                              QVBoxLayout, QWidget)
 
 from backend.dataset_layout import discover_workspace, is_dataset_dir
-from backend.services.cache_service import SAVE_WRITTEN
-from backend.services.dataset_session import (LOCKED_OUT, DatasetSession, DatasetsWriteOutcome,
+from backend.services.cache_service import SAVE_UNREADABLE, SAVE_WRITTEN
+from backend.services.dataset_session import (SKIPPED, DatasetSession, DatasetsWriteOutcome,
                                               DatasetWriteOutcome, DatasetWriteStatus,
                                               write_dataset)
 from backend.services.patterns.pattern_matcher import PatternMatcher
@@ -37,10 +37,13 @@ from backend.services.workspace_inspector import (WorkspaceDatasetInfo,
                                                   scan_workspace)
 from backend.services.workspace_manager import WorkspaceManager
 from common.log_utils import log_debug, log_error, log_info, log_perf, log_warning
-from common.ui_messages import (dataset_display_name, dataset_skipped_label, lock_unavailable_message,
-                                note_not_saved_message, reset_warning_message)
+from common.ui_messages import (OP_WORKSPACE_RESET, OP_WORKSPACE_RESET_SELECTED, OP_WORKSPACE_SWEEP,
+                                dataset_display_name, dataset_skipped_label, lock_unavailable_message,
+                                note_not_saved_message, note_unreadable_message,
+                                reset_warning_message)
 from config import REPO_URL, get_config
 from frontend.resources import icon_path
+from frontend.services.operation_guard import OperationGuard
 from frontend.widgets import style
 
 GETTING_STARTED_URL = f"{REPO_URL}/blob/main/docs/GETTING_STARTED.md"
@@ -414,7 +417,7 @@ class _WorkspaceResetWorker(QRunnable):
                     writes.add(outcome)  # skipped (locked) datasets are reported, not failures
                     if outcome.status is DatasetWriteStatus.WRITTEN:
                         success += 1
-                    elif outcome.status not in LOCKED_OUT:
+                    elif outcome.status not in SKIPPED:
                         failures += 1  # not loaded, or the reset did not complete
                 try:
                     self.signals.progress.emit(completed, total,
@@ -495,8 +498,14 @@ class WorkspacePanel(QWidget):
         on_cancel_state: Optional[Callable[[], None]] = None,
         *,
         autoload: bool = True,
+        operation_guard: Optional[OperationGuard] = None,
     ) -> None:
         super().__init__(parent)
+        # The viewer's one data operation at a time; a panel on its own has its own.
+        self.operation_guard = operation_guard if operation_guard is not None else OperationGuard(self)
+        # The guard's tokens of the sweep and the reset that run (ended when their worker ends).
+        self._sweep_token = None
+        self._reset_token = None
         self.workspace_dir = workspace_dir
         self._on_open = on_open
         self._progress_tracker = progress_tracker
@@ -508,7 +517,12 @@ class WorkspacePanel(QWidget):
         self.progress_placeholder: Optional[QWidget] = None
         self.setMinimumWidth(820)
         self._infos: List[WorkspaceDatasetInfo] = []
+        # The dataset of the selected table row, as an index of _infos (None: no row, or the
+        # workspace total). Every action of the table (note, reset, open) acts on it; only
+        # _handle_selection_changed sets it, through _row_to_info_index.
         self._selected_index: Optional[int] = None
+        self._row_to_info_index: Dict[int, Optional[int]] = {}
+        self._reselect_path: Optional[Path] = None  # selected before a refresh: selected again after it
         self._workers: List[_ScanWorker] = []
         self._labels_workers: List[_LabelsTotalsWorker] = []
         self._sweep_workers: List[_WorkspaceSweepWorker] = []
@@ -863,11 +877,18 @@ class WorkspacePanel(QWidget):
         self._has_loaded = True
         if self.refresh_button:
             self.refresh_button.setEnabled(False)
+        # The rows go: save the note being typed, then drop the selection (its row no longer
+        # shows its dataset) without taking the cleared editor for an edit of that dataset.
+        self._save_pending_note()
+        self._reselect_path = self._selected_path() or self._reselect_path
+        self._selected_index = None
         self.table.setRowCount(1)
         self.table.setItem(0, 0, QTableWidgetItem("Scanning workspace..."))
         for col in range(1, self.table.columnCount()):
             self.table.setItem(0, col, QTableWidgetItem(""))
+        self.note_edit.blockSignals(True)
         self.note_edit.clear()
+        self.note_edit.blockSignals(False)
         self._note_status("Workspace saved")
         self.note_edit.setEnabled(False)
         if self.progress_placeholder:
@@ -994,6 +1015,8 @@ class WorkspacePanel(QWidget):
         dlg.exec()
 
     def _open_sweep_dialog(self) -> None:
+        if not self.operation_guard.check_free():
+            return  # refused before asking (the sweep itself is refused too, _start_sweep)
         dialog = _SweepConfirmDialog(self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1006,8 +1029,6 @@ class WorkspacePanel(QWidget):
         if not any([run_missing, run_duplicates, run_quality, run_patterns, delete_marked, restore_all]):
             return
 
-        # Mark sweep as in progress
-        self._sweep_in_progress = True
         self._start_sweep(
             run_missing=run_missing,
             run_duplicates=run_duplicates,
@@ -1027,9 +1048,15 @@ class WorkspacePanel(QWidget):
         delete_marked: bool,
         restore_all: bool,
     ) -> None:
+        """Start a workspace sweep in the background, as the one data operation (it may delete
+        or restore): refused while another runs, a sweep included, even a cancelled one that
+        has not ended yet. It ends in _handle_sweep_finished."""
+        token = self.operation_guard.begin(OP_WORKSPACE_SWEEP)
+        if token is None:
+            return
+        self._sweep_token = token
+        self._sweep_in_progress = True  # no table refresh until it ends
         self.writeStarted.emit([self.workspace_dir])
-        # Cancel any existing sweep before starting a new one
-        self._cancel_sweep()
         worker = _WorkspaceSweepWorker(
             self.workspace_dir,
             run_missing=run_missing,
@@ -1059,9 +1086,14 @@ class WorkspacePanel(QWidget):
             self.thread_pool.start(worker)
 
     def _start_reset(self) -> None:
+        """Reset every dataset of the workspace in the background, as the one data operation
+        (refused while another runs); it ends in _handle_reset_finished."""
+        token = self.operation_guard.begin(OP_WORKSPACE_RESET)
+        if token is None:
+            return
+        self._reset_token = token
+        total = len(discover_workspace(self.workspace_dir).dataset_dirs())
         self.writeStarted.emit([self.workspace_dir])
-        self._cancel_reset()
-        leaves = [info for info in self._infos if not info.is_collection]
         worker = _WorkspaceResetWorker(self.workspace_dir)
         worker.signals.progress.connect(self._handle_reset_progress)
         worker.signals.failed.connect(self._handle_operation_failed)
@@ -1071,9 +1103,8 @@ class WorkspacePanel(QWidget):
         if self.refresh_button:
             self.refresh_button.setEnabled(False)
         if self._progress_tracker:
-            total = max(1, len(leaves)) if leaves else 1
             self._reset_updater = self._progress_tracker.start_task(
-                self._reset_task_id, "Workspace reset", total
+                self._reset_task_id, "Workspace reset", max(1, total)
             )
         if self.progress_placeholder:
             self.progress_placeholder.setVisible(True)
@@ -1108,6 +1139,8 @@ class WorkspacePanel(QWidget):
               f"deleted={deleted}, duplicates={duplicates}, blurry={blurry}, motion={motion}, patterns={patterns}", "WORKSPACE")
 
         self._cleanup_sweep_state()
+        token, self._sweep_token = self._sweep_token, None
+        self.operation_guard.end(token)
         self.writeFinished.emit()
         self.path_label.setText(f"Workspace: {self.workspace_dir}")
         if self._show_operation_error("Workspace sweep"):
@@ -1145,6 +1178,8 @@ class WorkspacePanel(QWidget):
 
     def _handle_reset_finished(self, success: int, failures: int, writes: DatasetsWriteOutcome) -> None:
         self._cleanup_reset_state()
+        token, self._reset_token = self._reset_token, None
+        self.operation_guard.end(token)
         self.writeFinished.emit()
         self.path_label.setText(f"Workspace: {self.workspace_dir}")
         if self._show_operation_error("Reset workspace"):
@@ -1309,6 +1344,8 @@ class WorkspacePanel(QWidget):
             clipboard.setText("\t".join(parts))
 
     def _handle_selection_changed(self) -> None:
+        # A note typed for the row being left is saved to that row's dataset first.
+        self._save_pending_note()
         sel_model = self.table.selectionModel()
         if sel_model is None:
             return
@@ -1318,19 +1355,20 @@ class WorkspacePanel(QWidget):
             self.note_edit.clear()
             return
         table_row = selected[0].row()
-        # Account for "Workspace total" row at index 0
-        # Table rows: [0=Workspace total, 1=_infos[0], 2=_infos[1], ...]
-        if table_row == 0:
+        # The rows are not in _infos order (the workspace total, then lone datasets, then each
+        # collection and its children): the one map from a row to its dataset.
+        info_index = self._row_to_info_index.get(table_row)
+        if info_index is None or not 0 <= info_index < len(self._infos):
             # Workspace total row selected - can't open
             self._selected_index = None
+            self.note_edit.blockSignals(True)
             self.note_edit.clear()
+            self.note_edit.blockSignals(False)
             self.open_button.setEnabled(False)
             self.note_edit.setEnabled(False)
             return
-        self._selected_index = table_row - 1
+        self._selected_index = info_index
         log_debug(f"_handle_selection_changed: table_row={table_row}, _selected_index={self._selected_index}", "WORKSPACE")
-        if self._selected_index < 0 or self._selected_index >= len(self._infos):
-            return
         info = self._infos[self._selected_index]
         log_debug(f"Selected info: name={info.name}, is_collection={info.is_collection}, parent={info.parent}", "WORKSPACE")
         self.note_edit.blockSignals(True)
@@ -1349,6 +1387,18 @@ class WorkspacePanel(QWidget):
         else:
             self._note_status("Workspace saved")
 
+    def _selected_path(self) -> Optional[Path]:
+        """The folder of the dataset or collection of the selected row (_selected_index)."""
+        if self._selected_index is None or not 0 <= self._selected_index < len(self._infos):
+            return None
+        return self._infos[self._selected_index].path
+
+    def _save_pending_note(self) -> None:
+        """Save the note being typed (its timer still running) before the selection or the
+        rows change, while _selected_index is still the row it was typed for."""
+        if self._note_timer.isActive():
+            self._save_note()
+
     def _save_note(self) -> None:
         if self._selected_index is None:
             return
@@ -1356,9 +1406,10 @@ class WorkspacePanel(QWidget):
             self._note_timer.stop()
         info = self._infos[self._selected_index]
         note = self.note_edit.toPlainText()
-        if save_dataset_note(info.path, note).status != SAVE_WRITTEN:
+        status = save_dataset_note(info.path, note).status
+        if status != SAVE_WRITTEN:
             # Kept in the editor: the next edit tries again (save_dataset_cache_file logged why).
-            self._note_status(note_not_saved_message())
+            self._note_status(note_unreadable_message() if status == SAVE_UNREADABLE else note_not_saved_message())
             return
         self.noteSaved.emit(info.path, note.strip())  # save_dataset_note stores it stripped
         # replace() preserves every other field (labels_total, stats, …); rebuilding the dataclass
@@ -1371,6 +1422,10 @@ class WorkspacePanel(QWidget):
             self.note_status.setText(text)
 
     def _reset_selected_dataset(self) -> None:
+        """Workspace › Reset selected dataset, as the one data operation (OperationGuard)."""
+        self.operation_guard.run(OP_WORKSPACE_RESET_SELECTED, self._reset_selected)
+
+    def _reset_selected(self) -> None:
         if self._selected_index is None or self._selected_index >= len(self._infos):
             QMessageBox.information(self, "Reset dataset", "Select a dataset first.")
             return
@@ -1404,7 +1459,7 @@ class WorkspacePanel(QWidget):
             QMessageBox.warning(self, "Reset dataset",
                                 lock_unavailable_message(dataset_name, outcome.detail, action="reset"))
             return
-        if outcome.status in LOCKED_OUT:
+        if outcome.status in SKIPPED:
             skipped = DatasetsWriteOutcome()
             skipped.add(outcome)
             QMessageBox.warning(self, "Reset dataset", skipped.with_skipped("Dataset not reset", self.workspace_dir))
@@ -1426,8 +1481,10 @@ class WorkspacePanel(QWidget):
         self._refresh()
 
     def reset_workspace(self) -> None:
-        leaves = [info for info in self._infos if not info.is_collection]
-        if not leaves:
+        if not self.operation_guard.check_free():
+            return  # refused before asking (the reset itself is refused too, _start_reset)
+        # From disk, as the reset worker finds them: the table may still be scanning.
+        if not discover_workspace(self.workspace_dir).dataset_dirs():
             QMessageBox.information(self, "Reset workspace", "No datasets loaded from this workspace.")
             return
         msg = QMessageBox(self)
@@ -1452,6 +1509,9 @@ class WorkspacePanel(QWidget):
     def _apply_scan_results(self, infos: List[WorkspaceDatasetInfo]) -> None:
         if self._closing:
             return
+        self._save_pending_note()  # to the dataset it was typed for, before the rows change
+        selected_path = self._selected_path() or self._reselect_path
+        self._reselect_path = None
         self._infos = infos or []
 
         debug = os.environ.get("DEBUG_WORKSPACE", "").lower() in {"1", "true", "on"}
@@ -1564,13 +1624,18 @@ class WorkspacePanel(QWidget):
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     item.setToolTip(str(info.path))
         if self._infos:
+            # The same dataset stays selected, else the first row; through the one row map.
+            row = next((row for row, index in self._row_to_info_index.items()
+                        if index is not None and selected_path is not None
+                        and self._infos[index].path == selected_path), 0)
             self.table.blockSignals(True)
-            self.table.selectRow(0)
+            self.table.selectRow(row)
             self.table.blockSignals(False)
+            self._handle_selection_changed()
         else:
             self.note_edit.clear()
             self._selected_index = None
-        self.note_edit.setEnabled(bool(self._infos))
+            self.note_edit.setEnabled(False)
         if self.refresh_button:
             self.refresh_button.setEnabled(True)
         if self.sweep_button:
@@ -1583,31 +1648,9 @@ class WorkspacePanel(QWidget):
         self._adjust_column_widths()
 
     def _open_selected(self) -> None:
-        if not self._on_open or self._selected_index is None:
+        if not self._on_open or self._selected_index is None or self._selected_index >= len(self._infos):
             return
-
-        # Get selected row from table
-        selected_row = self.table.currentRow()
-        if selected_row < 0:
-            log_debug("No row selected in table", "WORKSPACE")
-            return
-
-        # Use mapping from row to info index
-        if not hasattr(self, '_row_to_info_index'):
-            log_debug("No row_to_info_index mapping available", "WORKSPACE")
-            return
-
-        actual_index = self._row_to_info_index.get(selected_row)
-
-        if actual_index is None:
-            log_debug(f"Selected row {selected_row} has no corresponding info (workspace total?)", "WORKSPACE")
-            return
-
-        if actual_index < 0 or actual_index >= len(self._infos):
-            log_debug(f"Invalid index: actual_index={actual_index}, infos_len={len(self._infos)}", "WORKSPACE")
-            return
-
-        info = self._infos[actual_index]
+        info = self._infos[self._selected_index]
         log_debug(f"Opening: name={info.name}, path={info.path}, is_collection={info.is_collection}", "WORKSPACE")
         self._on_open(info)
 

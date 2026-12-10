@@ -8,12 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.dataset_layout import (WORKSPACE_SIGNATURE_PATHS, WORKSPACE_SIGNATURE_TREES,
-                                    WorkspaceLayout, discover_workspace, is_dataset_dir)
+from backend.dataset_layout import (CHANNEL_DIR_NAMES, MANAGED_SUBDIRS, WORKSPACE_SIGNATURE_PATHS,
+                                    WORKSPACE_SIGNATURE_TREES, WorkspaceLayout, discover_workspace,
+                                    has_channel_dir, is_dataset_dir, is_reserved_dir_name)
 from backend.dataset_loader import list_channel_bases
-from backend.services.cache_service import (SaveBase, SaveOutcome, empty_dataset_entry,
-                                            load_dataset_cache_file,
-                                            save_dataset_cache_file)
+from backend.services.cache_service import (SaveOutcome, load_dataset_cache_file,
+                                            save_dataset_note_entry)
 from backend.services.stats_manager import DatasetStats
 from backend.services.summary_derivation import derive_summary_from_entry
 from backend.services.thread_pool_manager import get_thread_pool_manager
@@ -116,18 +116,19 @@ def collect_dataset_info(dataset_dir: Path, parent: Optional[str] = None) -> Wor
 
 
 def save_dataset_note(dataset_dir: Path, note: str) -> SaveOutcome:
-    """Save a dataset's note on top of its cache file as it is on disk now.
-
-    The entry is read here just before the save and is its own holder (SaveBase): a viewer
-    that stopped saving the dataset after a conflict stays refused, and the note lands on
-    top of the other program's version.
+    """Save a dataset's note, and only the note, on top of its cache file as it is on disk now
+    (cache_service.save_dataset_note_entry): the saves of the entries held elsewhere in this
+    process keep it, a viewer that stopped saving the dataset after a conflict stays refused,
+    and a file that cannot be read is kept as it is ('unreadable', nothing written).
     """
-    cache_path = dataset_dir / get_config().dataset_cache_filename
-    entry, stamp = load_dataset_cache_file(cache_path)
-    if not isinstance(entry, dict):
-        entry = empty_dataset_entry()
-    entry["note"] = note.strip()
-    return save_dataset_cache_file(cache_path, entry, SaveBase(stamp))
+    return save_dataset_note_entry(dataset_dir / get_config().dataset_cache_filename, note.strip())
+
+
+def _cache_file_removable(cache_path: Path) -> bool:
+    """Whether a dataset cache file holds nothing of a person's: it can be read and has no note.
+    One that cannot be read may hold anything (a note, marks), so it stays."""
+    entry, base = load_dataset_cache_file(cache_path)
+    return base.unreadable is None and not entry["note"].strip()
 
 
 def _load_dataset_note(dataset_dir: Path) -> str:
@@ -135,6 +136,110 @@ def _load_dataset_note(dataset_dir: Path) -> str:
     entry, _ = load_dataset_cache_file(cache_path)
     note = entry.get("note") if isinstance(entry, dict) else ""
     return note if isinstance(note, str) else ""
+
+
+@dataclass(frozen=True)
+class RemovableDatasetDir:
+    """A dataset folder that "Clear empty dataset folders" may delete, and its entries
+    ("lwir/", ".image_labels.yaml"): what deleting it removes, as the confirmation lists it."""
+    path: Path
+    contents: Tuple[str, ...]
+
+
+def _removable_app_files() -> frozenset:
+    """The files the app writes in a dataset folder that hold only derived state, regenerated
+    when the dataset opens: deleting them loses nothing. The cache file also holds the
+    dataset note, checked on its own (removable_dataset_contents)."""
+    config = get_config()
+    return frozenset({
+        config.dataset_cache_filename,
+        config.summary_cache_filename,
+        config.labels_summary_cache_filename,
+        config.calibration_errors_filename,
+        config.calibration_report_cache_filename,
+        config.dataset_lock_filename,
+    })
+
+
+def _holds_only_empty_folders(folder: Path, *, datasets_allowed: bool) -> bool:
+    """True if ``folder`` holds no file and no link at any depth, and, unless
+    ``datasets_allowed`` (a folder the dataset manages, such as to_delete/ with its channel
+    subfolders), no folder in it is a dataset folder."""
+    for current, dirs, files in os.walk(folder):
+        if files:
+            return False
+        current_path = Path(current)
+        if any((current_path / name).is_symlink() for name in dirs):
+            return False
+        if not datasets_allowed and any(name in CHANNEL_DIR_NAMES for name in dirs):
+            return False
+    return True
+
+
+def removable_dataset_contents(folder: Path) -> Optional[Tuple[str, ...]]:
+    """The entries of dataset folder ``folder`` when deleting it loses nothing; None otherwise.
+
+    Deleting it loses nothing when everything in it is the app's: empty folders (channel,
+    trash, labels or calibration folders left empty) and the cache files that are rebuilt
+    when a dataset opens (_removable_app_files), the dataset cache without a note. Anything
+    else keeps it: an image of any format, a metadata or label file, a computed calibration, a
+    trash record, a conflict copy, a link, a file of another program, a note (or a dataset
+    cache that cannot be read, which may hold one), or a child dataset (even an empty one: its
+    own folder is offered on its own).
+    """
+    app_files = _removable_app_files()
+    contents: List[str] = []
+    try:
+        entries = sorted(folder.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if entry.is_symlink():
+            return None
+        if entry.is_dir():
+            if not _holds_only_empty_folders(entry, datasets_allowed=entry.name in MANAGED_SUBDIRS):
+                return None
+            contents.append(f"{entry.name}/")
+        elif entry.name in app_files:
+            if entry.name == get_config().dataset_cache_filename and not _cache_file_removable(entry):
+                return None
+            contents.append(entry.name)
+        else:
+            return None
+    return tuple(contents)
+
+
+def find_removable_dataset_dirs(root: Path) -> List[RemovableDatasetDir]:
+    """The dataset folders (an lwir/ or visible/ subfolder) under ``root``, ``root`` included,
+    that "Clear empty dataset folders" may delete (removable_dataset_contents).
+
+    A dataset folder that must stay is searched for removable child datasets; reserved and
+    linked folders and the folders a dataset manages (channels, trash, labels, calibration)
+    are not searched. A removable folder is listed alone, whatever it holds.
+    """
+    found: List[RemovableDatasetDir] = []
+    stack: List[Path] = [Path(root)]
+    visited: set = set()
+    while stack:
+        current = stack.pop()
+        if current in visited or not current.is_dir():
+            continue
+        visited.add(current)
+        is_dataset = has_channel_dir(current)
+        if is_dataset:
+            contents = removable_dataset_contents(current)
+            if contents is not None:
+                found.append(RemovableDatasetDir(current, contents))
+                continue
+        try:
+            children = list(current.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if (child.is_dir() and not child.is_symlink() and not is_reserved_dir_name(child.name)
+                    and not (is_dataset and child.name in MANAGED_SUBDIRS)):
+                stack.append(child)
+    return sorted(found, key=lambda item: item.path)
 
 
 def _workspace_signature(layout: WorkspaceLayout) -> float:

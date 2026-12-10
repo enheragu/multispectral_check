@@ -58,7 +58,8 @@ def _trash_with_marks(ds: Path, marks):
 
 
 def _workspace_host(workspace: Path) -> SimpleNamespace:
-    """The attributes the workspace menu handlers use from the viewer."""
+    """The attributes the workspace menu handlers use from the viewer (their bodies are
+    called on it, without the viewer's OperationGuard around them)."""
     return SimpleNamespace(
         _workspace_path_or_warn=lambda: workspace,
         _safe_status_message=lambda *args, **kwargs: None,
@@ -216,7 +217,7 @@ def test_workspace_restore_by_reason(tmp_path, monkeypatch):
         _trash_with_marks(ds, {"b1": REASON_BLURRY, "b2": REASON_DUPLICATE})
     _answer_yes(monkeypatch)
 
-    ImageViewer._run_workspace_restore_by_reason(_workspace_host(workspace), REASON_BLURRY, "blurry")
+    ImageViewer._workspace_restore_by_reason(_workspace_host(workspace), REASON_BLURRY, "blurry")
 
     for ds in datasets:
         assert (ds / "lwir" / "b1.png").exists()
@@ -242,7 +243,7 @@ def test_workspace_delete_by_reason_keeps_the_other_marks(tmp_path, monkeypatch)
     write_cache_payload(session.snapshot_cache_payload())
     _answer_yes(monkeypatch)
 
-    ImageViewer._run_workspace_delete_by_reason(_workspace_host(workspace), REASON_PATTERN, "pattern-match")
+    ImageViewer._workspace_delete_by_reason(_workspace_host(workspace), REASON_PATTERN, "pattern-match")
 
     assert (ds / "to_delete" / "lwir" / "b3.png").exists()
     reloaded = DatasetSession()

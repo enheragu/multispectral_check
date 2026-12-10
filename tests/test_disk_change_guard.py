@@ -147,8 +147,8 @@ def test_a_collection_child_changed_on_disk_gets_a_conflict_copy_and_the_others_
 
 def test_two_saves_within_one_mtime_tick_have_different_stamps(ds):
     path = _cache(ds)
-    entry, stamp = load_dataset_cache_file(path)
-    assert save_dataset_cache_file(path, entry, SaveBase(stamp)).status == SAVE_WRITTEN
+    entry, base = load_dataset_cache_file(path)
+    assert save_dataset_cache_file(path, entry, base).status == SAVE_WRITTEN
     first = file_stamp(path)
     assert save_dataset_cache_file(path, entry, SaveBase(first)).status == SAVE_WRITTEN
     os.utime(path, ns=(first[1], first[1]))  # both saves within one mtime tick

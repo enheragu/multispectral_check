@@ -1,32 +1,42 @@
 """High-level dataset operations wired to menu actions and context menus.
 
 Handles import/export of calibration data, delete/restore flows, and dataset maintenance actions.
+Each one that deletes, moves, restores or resets data runs as the viewer's one data operation
+(OperationGuard): another one asked for meanwhile is refused with a message.
 """
 
 from __future__ import annotations
 
 import shutil
+import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 from PyQt6.QtCore import Qt, QRunnable, QThreadPool, pyqtSignal, QObject
 from PyQt6.QtWidgets import QFileDialog, QMessageBox, QInputDialog
 
-from backend.dataset_layout import has_channel_dir, is_reserved_dir_name
 from backend.dataset_loader import DatasetLoader
 from backend.services import dataset_lock
 from backend.services.calibration.calibration_resolver import (IMPORT_EXTRINSIC_KEY, INTRINSIC_CHANNELS_KEY,
                                                                CalibrationReadError)
-from backend.services.dataset_lock import LockState, LockUnavailableError
+from backend.services.dataset_lock import DatasetLocks, LockState, LockUnavailableError
 from backend.services.dataset_session import DatasetSession, same_folder, write_datasets
+from backend.services.navigation_controller import index_after_change
+from backend.services.workspace_inspector import find_removable_dataset_dirs, removable_dataset_contents
+from common.log_utils import log_warning
 from common.provenance import ORIGIN_MANUAL
 from common.ui_messages import (
     MSG_DATASET_CHANGED_WHILE_ASKING,
     MSG_LOAD_DATASET_FIRST,
     MSG_RESET_IS_PER_DATASET,
+    OP_CLEAR_EMPTY,
+    OP_DATASET_DELETE,
+    OP_DATASET_RESET,
+    OP_DATASET_RESTORE,
     calibration_import_refused_message,
     calibration_removed_message,
     dataset_display_name,
+    dataset_skip_reason,
     format_move_confirmation,
     format_move_failure,
     format_move_success,
@@ -36,11 +46,11 @@ from common.ui_messages import (
     restored_pairs_message,
     with_skipped_datasets,
 )
-from common.reasons import reason_matches
 from config import get_config
 
 if TYPE_CHECKING:  # pragma: no cover - import guard
     from image_viewer import ImageViewer
+    from frontend.services.operation_guard import OperationGuard
 
 
 class _DeleteByReasonSignals(QObject):
@@ -49,35 +59,52 @@ class _DeleteByReasonSignals(QObject):
 
 
 class _DeleteByReasonWorker(QRunnable):
-    """Move the ``marks`` ({base: mark entry}) to the trash, each recorded with its own mark."""
+    """Move the ``marks`` ({base: mark entry}) of the dataset at ``dataset_path`` to the trash,
+    each recorded with its own mark.
 
-    def __init__(self, loader: Any, marks: Dict[str, Dict[str, Any]], reason: str) -> None:
+    It moves them through a loader of its own: the session's loader and its image list belong
+    to the GUI thread, which records the moved pairs in the session when the worker ends
+    (DatasetActions._record_delete_job). ``moved`` and ``failed`` are complete once ``done``
+    is set, for a viewer that closes and cannot wait for the finished signal.
+    """
+
+    def __init__(self, dataset_path: Path, marks: Dict[str, Dict[str, Any]], reason: str) -> None:
         super().__init__()
-        self.loader = loader
+        self.dataset_path = Path(dataset_path)
         self.marks = marks
         self.reason = reason
         self.signals = _DeleteByReasonSignals()
+        self.moved: List[str] = []
+        self.failed: List[str] = []
+        self.done = threading.Event()
         self._cancelled = False
 
     def cancel(self) -> None:
+        """Stop after the pair being moved (a pair is never left half moved)."""
         self._cancelled = True
 
     def run(self) -> None:  # pragma: no cover - thread worker
-        moved: List[str] = []
-        failed: List[str] = []
-        total = len(self.marks)
-        for idx, (base, mark) in enumerate(self.marks.items(), start=1):
-            if self._cancelled:
-                break
+        try:
+            loader = DatasetLoader(str(self.dataset_path))
+            loader.load_dataset()  # its companion folders, moved with each pair
+            total = len(self.marks)
+            for idx, (base, mark) in enumerate(self.marks.items(), start=1):
+                if self._cancelled:
+                    break
+                try:
+                    moved = loader.delete_entry(base, mark)
+                except Exception:  # noqa: BLE001 - one pair's error does not stop the others
+                    moved = False
+                (self.moved if moved else self.failed).append(base)
+                self.signals.progress.emit(idx, total)
+        except Exception as exc:  # noqa: BLE001 - the job still ends (finished below)
+            log_warning(f"Delete by reason stopped: {exc}", "DELETE")
+        finally:
+            self.done.set()
             try:
-                if self.loader.delete_entry(base, mark):
-                    moved.append(base)
-                else:
-                    failed.append(base)
-            except Exception:  # noqa: BLE001
-                failed.append(base)
-            self.signals.progress.emit(idx, total)
-        self.signals.finished.emit(self.reason, moved, failed)
+                self.signals.finished.emit(self.reason, self.moved, self.failed)
+            except RuntimeError:
+                pass
 
 
 class DatasetActions:
@@ -85,16 +112,25 @@ class DatasetActions:
         self.viewer = viewer
         self.default_dataset_dir = default_dataset_dir
         self.thread_pool: QThreadPool = getattr(viewer, "thread_pool", QThreadPool.globalInstance())
+        # "Delete by reason" in the background: the worker, the session loader it reports
+        # to, the lock reference that keeps the dataset locked until its result is recorded,
+        # and its turn as the running data operation.
         self._delete_job_active = False
         self._active_delete_worker: Optional[_DeleteByReasonWorker] = None
         self._active_delete_loader: Any = None
-        self._ignore_delete_results = False
+        self._delete_job_locks: Optional[DatasetLocks] = None
+        self._delete_job_token: Any = None
         self._teardown_cursor_reset = getattr(viewer, "unsetCursor", lambda: None)
         self._delete_task_id = "delete-by-reason"
 
     # ------------------------------------------------------------------
     # Public entry points wired from ImageViewer
     # ------------------------------------------------------------------
+    @property
+    def operation_guard(self) -> "OperationGuard":
+        """The viewer's one data operation at a time (OperationGuard)."""
+        return self.viewer.operation_guard
+
     @property
     def delete_job_active(self) -> bool:
         """True while "Delete by reason" moves the open dataset's files on a pool thread."""
@@ -125,6 +161,12 @@ class DatasetActions:
         viewer._mark_cache_dirty()
 
     def clear_empty_datasets(self) -> None:
+        """Workspace › Clear empty dataset folders: delete, after a confirmation that lists
+        them with what they hold, the dataset folders under a root that hold nothing to lose
+        (find_removable_dataset_dirs): only empty folders and the app's cache files."""
+        self.operation_guard.run(OP_CLEAR_EMPTY, self._clear_empty_datasets)
+
+    def _clear_empty_datasets(self) -> None:
         viewer = self.viewer
         root_dir = QFileDialog.getExistingDirectory(
             viewer,
@@ -137,37 +179,36 @@ class DatasetActions:
         if not root_path.exists():
             QMessageBox.warning(viewer, "Cleanup", "Selected directory does not exist anymore.")
             return
-        empty_dirs = self._find_empty_dataset_dirs(root_path)
-        if not empty_dirs:
+        candidates = find_removable_dataset_dirs(root_path)
+        if not candidates:
             QMessageBox.information(viewer, "Cleanup", "No empty dataset folders found.")
             return
 
-        preview_lines = [f"- {dataset_display_name(path, root_path)}" for path in empty_dirs[:10]]
-        if len(empty_dirs) > 10:
-            preview_lines.append(f"... and {len(empty_dirs) - 10} more")
-        message = "\n".join(
-            [
-                f"Found {len(empty_dirs)} dataset folder(s) without images:",
-                *preview_lines,
-                "",
-                "Delete these folders permanently?",
-            ]
-        )
-        reply = QMessageBox.question(
-            viewer,
-            "Cleanup",
-            message,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        listed = [f"- {dataset_display_name(item.path, root_path)}: {', '.join(item.contents) or 'nothing'}"
+                  for item in candidates]
+        box = QMessageBox(viewer)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Cleanup")
+        box.setText("\n".join([
+            f"Found {len(candidates)} dataset folder(s) with no data, only empty folders and "
+            "cache files of this app:",
+            *listed[:10],
+            *([f"... and {len(listed) - 10} more (Show Details)"] if len(listed) > 10 else []),
+            "",
+            "Delete these folders permanently, with what they hold?",
+        ]))
+        box.setDetailedText("\n".join(listed))
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
             return
         removed: List[Path] = []
         failures: List[str] = []
         in_use: List[str] = []
         foreign: List[str] = []
         open_here: List[str] = []
-        for dataset_dir in empty_dirs:
+        for item in candidates:
+            dataset_dir = item.path
             # A folder some process holds (this viewer included) is left alone.
             try:
                 lock_state = dataset_lock.probe(dataset_dir)[0]
@@ -175,6 +216,10 @@ class DatasetActions:
                            LockState.FOREIGN: foreign}.get(lock_state)
                 if skipped is not None:
                     skipped.append(dataset_display_name(dataset_dir, root_path))
+                    continue
+                # Checked again: something may have been written into it while asking.
+                if removable_dataset_contents(dataset_dir) is None:
+                    failures.append(f"{dataset_dir.name}: it holds data now, kept")
                     continue
                 shutil.rmtree(dataset_dir)
                 removed.append(dataset_dir)
@@ -203,6 +248,10 @@ class DatasetActions:
         return False
 
     def reset_dataset(self) -> None:
+        """Dataset › Reset dataset (DatasetSession.reset_dataset_pristine), after confirmations."""
+        self.operation_guard.run(OP_DATASET_RESET, self._reset_dataset)
+
+    def _reset_dataset(self) -> None:
         viewer = self.viewer
         session = viewer.session
         if session.collection is not None:
@@ -213,6 +262,10 @@ class DatasetActions:
             return
         if not session.loader or not session.dataset_path:
             QMessageBox.information(viewer, "Reset dataset", MSG_LOAD_DATASET_FIRST)
+            return
+        if session.unreadable_cache_files():
+            # The reset would delete it, and the note it may hold (reset_dataset_pristine refuses).
+            QMessageBox.warning(viewer, "Reset dataset", f"Dataset not reset: {dataset_skip_reason('unreadable')}.")
             return
         dataset_path = Path(session.dataset_path)
         dataset_name = dataset_path.name
@@ -242,9 +295,17 @@ class DatasetActions:
         viewer.statusBar().showMessage("Dataset reset to pristine state.", 6000)
 
     def delete_marked_images(self) -> None:
+        """Delete selected (N) / Dataset › Delete marked › Delete selected pairs: move every
+        tagged pair to the trash, after a confirmation."""
+        self.operation_guard.run(OP_DATASET_DELETE, self._delete_marked_images)
+
+    def _delete_marked_images(self) -> None:
         viewer = self.viewer
         session = viewer.session
         state = viewer.state
+        if session.collection is not None:
+            self._delete_marked_in_collection(None)
+            return
         if not session.loader or not state.cache_data["marks"]:
             return  # a dataset only (DatasetSession.delete_entries)
         dataset_path = session.dataset_path
@@ -264,23 +325,10 @@ class DatasetActions:
         total = len(state.cache_data["marks"])
         updater = viewer.progress_tracker.start_task(task_id, f"Deleting selected images ({total})", total)
 
+        previous_bases, previous_base = session.get_all_bases(), viewer._current_base()
         outcome = session.delete_marked_entries(progress_cb=lambda done, overall: updater(done, overall))
         viewer.progress_tracker.finish(task_id)
-        viewer.invalidate_overlay_cache()
-        viewer._bump_signature_epoch()
-        viewer._update_delete_button()
-        if outcome.dataset_available and session.loader:
-            total = session.total_pairs()
-            if total:
-                viewer.current_index = min(viewer.current_index, total - 1)
-                viewer.current_index = max(viewer.current_index, 0)
-                viewer.load_current()
-            else:
-                viewer.current_index = 0
-                viewer._show_empty_state()
-        else:
-            viewer.current_index = 0
-            viewer._show_empty_state()
+        self._show_after_change(previous_bases, previous_base)
         if outcome.failed:
             QMessageBox.warning(
                 viewer,
@@ -294,26 +342,85 @@ class DatasetActions:
                 "Moved successfully",
                 format_move_success(outcome.moved, str(destination)),
             )
-        viewer._update_restore_menu()
         viewer._mark_cache_dirty()
 
+    def _delete_marked_in_collection(self, reason: Optional[str]) -> None:
+        """Delete marked with a collection open: the pairs tagged ``reason`` (every tagged pair
+        when None), each child dataset moving its own in a session of its own
+        (DatasetSession.delete_marked_entries through write_datasets), as its trash and
+        archive are its own. As in _restore_collection, the collection is saved first and read
+        again afterwards, at the same image or the nearest one."""
+        viewer = self.viewer
+        collection = viewer.session.collection
+        count = len(viewer.state.marked_bases(reason))
+        if not count:
+            QMessageBox.information(viewer, "Delete", "No images marked with that reason." if reason
+                                    else "No images marked.")
+            return
+        reply = QMessageBox.question(
+            viewer,
+            "Move to to_delete",
+            format_move_confirmation(count),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes or not self._still_open(collection.path, "Move to to_delete"):
+            return
+        held = viewer._hold_open_dataset([collection.path])
+        written: List[Path] = []
+        try:
+            outcome = write_datasets(collection.child_dirs.values(),
+                                     lambda child: child.delete_marked_entries(reason=reason).moved)
+            written = outcome.written + outcome.not_saved  # both changed: reload
+        finally:
+            viewer._finish_workspace_write(held, written)
+        trash = get_config().to_delete_dir
+        message = format_move_success(outcome.changed, f"the {trash} folder of each dataset")
+        if outcome.changed < count:
+            message += f"\n{count - outcome.changed} tagged pair(s) not moved."
+        message = outcome.with_skipped(message, collection.path, separator="\n\n")
+        if outcome.changed < count:
+            QMessageBox.warning(viewer, "Move failed", message)
+        else:
+            QMessageBox.information(viewer, "Moved successfully", message)
+
     def delete_by_reason(self, reason: str) -> None:
+        """Dataset › Delete marked › <reason>: move the pairs tagged ``reason`` to the trash.
+
+        A dataset moves them in the background (_DeleteByReasonWorker), and stays the running
+        data operation until the job's result is recorded (_record_delete_job). A collection
+        moves them child by child, as Delete selected does.
+        """
+        token = self.operation_guard.begin(OP_DATASET_DELETE)
+        if token is None:
+            return
+        try:
+            if self.viewer.session.collection is not None:
+                self._delete_marked_in_collection(reason)
+            elif self._start_delete_job(reason, token):
+                token = None  # the job ends the operation (_teardown_delete_job)
+        finally:
+            self.operation_guard.end(token)
+
+    def _start_delete_job(self, reason: str, token: Any) -> bool:
+        """Ask, then start moving the dataset's pairs tagged ``reason``; True once started.
+
+        The job keeps its own reference to the dataset's lock (DatasetSession.hold_locks) until
+        its result is recorded: its files never move without the lock, whatever the viewer does
+        meanwhile. The viewer does not switch datasets under it either: an open waits for it
+        (ImageViewer._defer_load_during_delete_job), and a close stops it and records what it
+        moved (cancel_background_jobs).
+        """
         viewer = self.viewer
         session = viewer.session
         state = viewer.state
-        if self._delete_job_active:
-            viewer.statusBar().showMessage("Deletion already in progress", 3000)
-            return
-        if not session.loader:
-            return  # a dataset only: the worker moves files through the dataset's loader
-        marks = state.cache_data["marks"]
-        targets = []
-        for base, entry in marks.items():
-            if isinstance(entry, dict) and reason_matches(entry.get("reason"), reason):
-                targets.append(base)
+        if not session.loader or not session.dataset_path:
+            return False  # nothing open
+        targets = state.marked_bases(reason)
         if not targets:
             QMessageBox.information(viewer, "Delete", "No images marked with that reason.")
-            return
+            return False
+        dataset_path = session.dataset_path
         reply = QMessageBox.question(
             viewer,
             "Move to to_delete",
@@ -321,49 +428,43 @@ class DatasetActions:
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
+        if reply != QMessageBox.StandardButton.Yes or not self._still_open(dataset_path, "Move to to_delete"):
+            return False
         total = len(targets)
         # Copies: the worker reads them off the GUI thread.
-        target_marks = {base: dict(marks[base]) for base in targets}
-        self._ignore_delete_results = False
+        target_marks = {base: dict(state.cache_data["marks"][base]) for base in targets}
+        self._delete_job_token = token
+        self._delete_job_locks = session.hold_locks()
+        self._active_delete_loader = session.loader
         self._delete_job_active = True
         viewer.setCursor(Qt.CursorShape.BusyCursor)
         viewer.statusBar().showMessage(f"Deleting {total} marked image(s)...", 0)
         updater = viewer.progress_tracker.start_task(self._delete_task_id, f"Deleting {total} images ({reason})", total)
-        worker = _DeleteByReasonWorker(session.loader, target_marks, reason)
-        worker.signals.finished.connect(self._handle_delete_by_reason_finished)
+        worker = _DeleteByReasonWorker(Path(dataset_path), target_marks, reason)
+
+        def finished(reason: str, moved: list, failed: list) -> None:
+            self._handle_delete_by_reason_finished(worker, reason, moved, failed)
+
+        worker.signals.finished.connect(finished)
         worker.signals.progress.connect(lambda done, overall: updater(done, overall))
         self._active_delete_worker = worker
-        self._active_delete_loader = session.loader
         self.thread_pool.start(worker)
+        return True
 
-    def _handle_delete_by_reason_finished(self, reason: str, moved: List[str], failed: List[str]) -> None:
+    def _handle_delete_by_reason_finished(self, worker: _DeleteByReasonWorker, reason: str,
+                                          moved: List[str], failed: List[str]) -> None:
+        if worker is not self._active_delete_worker:
+            return  # already recorded: the viewer closed meanwhile (cancel_background_jobs)
         viewer = self.viewer
         session = viewer.session
-        if getattr(viewer, "_is_closing", False) or self._ignore_delete_results:
-            self._teardown_delete_job()
-            return
-        loader_ref = self._active_delete_loader
-        self._teardown_delete_job()
-        if not session.loader or loader_ref is not session.loader:
+        previous_bases, previous_base = session.get_all_bases(), viewer._current_base()
+        if not self._record_delete_job(moved):
             viewer.statusBar().showMessage("Dataset changed before deletion completed", 6000)
+            viewer._open_after_delete_job()
             return
-        # Archive and clear the moved pairs as "Delete selected pairs" does, so a restore
-        # brings their tags back.
-        session.record_deleted_entries(moved)
         for base in moved:
             viewer.invalidate_overlay_cache(base)
-        viewer._bump_signature_epoch()
-        viewer._update_delete_button()
-        total = session.total_pairs()
-        if total:
-            viewer.current_index = min(viewer.current_index, total - 1)
-            viewer.current_index = max(viewer.current_index, 0)
-            viewer.load_current()
-        else:
-            viewer.current_index = 0
-            viewer._show_empty_state()
+        self._show_after_change(previous_bases, previous_base)
         if failed:
             QMessageBox.warning(viewer, "Move failed", format_move_failure(failed))
             viewer.statusBar().showMessage(f"Moved {len(moved)}; failed {len(failed)}", 8000)
@@ -373,31 +474,78 @@ class DatasetActions:
             viewer.statusBar().showMessage(f"Moved {len(moved)} marked image(s) to {destination}", 5000)
         else:
             viewer.statusBar().showMessage("No images moved", 5000)
-        viewer._update_restore_menu()
         viewer._mark_cache_dirty()
+        viewer._open_after_delete_job()
+
+    def _record_delete_job(self, moved: List[str]) -> bool:
+        """Archive the pairs the job moved in the open session, as "Delete selected pairs" does
+        (so a restore brings their tags back), then end the job: its lock reference and its
+        turn as the data operation go only now. False when the session no longer holds the
+        job's dataset (the viewer prevents it; nothing can be recorded then)."""
+        session = self.viewer.session
+        try:
+            if session.loader is None or session.loader is not self._active_delete_loader:
+                log_warning(f"Delete by reason: the dataset changed, {len(moved)} moved pair(s) not "
+                            "recorded", "DELETE")
+                return False
+            session.record_deleted_entries(moved)
+            return True
+        finally:
+            self._teardown_delete_job()
 
     def cancel_background_jobs(self) -> None:
-        """Best-effort cancellation when the UI is closing."""
-        self._ignore_delete_results = True
-        if self._active_delete_worker:
-            try:
-                self._active_delete_worker.cancel()
-            except Exception:
-                pass
-        self._teardown_delete_job()
+        """When the viewer closes: stop "Delete by reason" after the pair it is moving and
+        record what it moved in the open session, which the close saves next: the moved pairs
+        keep their tags in the archive, and the dataset stays locked until then."""
+        worker = self._active_delete_worker
+        if worker is None:
+            return
+        worker.cancel()
+        worker.done.wait()
+        self._record_delete_job(list(worker.moved))
 
     def _teardown_delete_job(self) -> None:
         self._delete_job_active = False
         self._active_delete_loader = None
         self._active_delete_worker = None
+        locks, self._delete_job_locks = self._delete_job_locks, None
+        if locks is not None:
+            locks.release()
+        token, self._delete_job_token = self._delete_job_token, None
+        self.operation_guard.end(token)
         try:
             self.viewer.progress_tracker.finish(self._delete_task_id)
         except Exception:
             pass
         self._teardown_cursor_reset()
 
+    def _show_after_change(self, previous_bases: Sequence[str], previous_base: Optional[str]) -> None:
+        """Show the dataset again after pairs left for the trash or came back from it.
+
+        The viewer stays on the image it showed (``previous_base``, in ``previous_bases``), or
+        moves to the nearest one left (index_after_change). The filter is reconciled, as the
+        images it matched may be gone.
+        """
+        viewer = self.viewer
+        viewer.invalidate_overlay_cache()
+        viewer._bump_signature_epoch()
+        viewer._update_delete_button()
+        viewer._update_restore_menu()
+        bases = viewer.session.get_all_bases()
+        if bases:
+            index = index_after_change(bases, previous_bases, previous_base)
+            viewer.current_index = index if index is not None else min(viewer.current_index, len(bases) - 1)
+            viewer.load_current()
+        else:
+            viewer.current_index = 0
+            viewer._show_empty_state()
+        viewer.filter_controller.reconcile_filter_state(show_warning=True)
+
     def restore_images(self, reason: Optional[str] = None, reason_label: str = "") -> None:
         """Restore the trashed pairs of the dataset, or only those deleted with ``reason``."""
+        self.operation_guard.run(OP_DATASET_RESTORE, self._restore_images, reason, reason_label)
+
+    def _restore_images(self, reason: Optional[str], reason_label: str) -> None:
         viewer = self.viewer
         session = viewer.session
         if session.collection is not None:
@@ -406,6 +554,7 @@ class DatasetActions:
         if not session.loader:
             QMessageBox.information(viewer, "Restore", restore_prompt_message())
             return
+        previous_bases, previous_base = session.get_all_bases(), viewer._current_base()
         if reason is None:
             restored_pairs = session.restore_from_trash()
         else:
@@ -414,18 +563,7 @@ class DatasetActions:
             QMessageBox.information(viewer, "Restore", no_restore_items_message(reason_label))
             viewer._update_restore_menu()
             return
-        viewer.invalidate_overlay_cache()
-        viewer._bump_signature_epoch()
-        total = session.total_pairs()
-        if total:
-            viewer.current_index = min(viewer.current_index, total - 1)
-            viewer.current_index = max(viewer.current_index, 0)
-            viewer.load_current()
-        else:
-            viewer.current_index = 0
-            viewer._show_empty_state()
-        viewer._update_delete_button()
-        viewer._update_restore_menu()
+        self._show_after_change(previous_bases, previous_base)
         QMessageBox.information(viewer, "Restore", restored_pairs_message(restored_pairs, reason_label))
         viewer._mark_cache_dirty()
 
@@ -476,31 +614,3 @@ class DatasetActions:
         viewer.statusBar().showMessage(calibration_removed_message(base), 3000)
         viewer.invalidate_overlay_cache(base)
         return True
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
-    def _find_empty_dataset_dirs(self, root: Path) -> List[Path]:
-        empty_dirs: List[Path] = []
-        stack: List[Path] = [root]
-        visited: Set[Path] = set()
-        while stack:
-            current = stack.pop()
-            if current in visited or not current.exists():
-                continue
-            visited.add(current)
-            if has_channel_dir(current):
-                loader = DatasetLoader(str(current))
-                # The loader ignores to_delete/. A dataset whose pairs are all in the trash is not
-                # empty: deleting it would also delete the trashed images, labels and calibration.
-                if not loader.load_dataset() and not loader.has_trashed_images():
-                    empty_dirs.append(current)
-                continue
-            try:
-                for child in current.iterdir():
-                    if child.is_dir() and not is_reserved_dir_name(child.name):
-                        stack.append(child)
-            except OSError:
-                continue
-        empty_dirs.sort()
-        return empty_dirs

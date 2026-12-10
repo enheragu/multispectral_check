@@ -201,36 +201,33 @@ class MarkingController:
                 self.status_message(f"Copied {channel.upper()} path to clipboard", 3000)
 
     # Marking actions ----------------------------------------------
-    def apply_mark_reason(self, base: str, reason: Optional[str]) -> None:
+    def apply_mark_reason(self, base: str, reason: Optional[str]) -> bool:
+        """Tag ``base`` by hand with ``reason`` (None untags it); return whether it changed.
+
+        The filter is reconciled, as the image may have left the delete filter shown.
+        """
         if not self.state.set_mark_reason(base, reason, REASON_USER):
-            return
+            return False
         self.invalidate_overlay_cache(base)
         self.update_delete_button()
         self.load_image_pair(base)
         self.update_stats()
         self.mark_cache_dirty()
+        self.reconcile_filter_state()
+        return True
 
-    def handle_reason_shortcut(self, reason: str) -> None:
+    def handle_reason_shortcut(self, reason: str) -> bool:
+        """A tag key: give the current image tag ``reason``, replacing its tag, or remove
+        it when the image already has it; return whether the tag changed."""
         base = self.get_current_base()
         if not base:
-            return
+            return False
         if self.state.get_mark_reason(base) == reason:
             # Toggle off: same reason pressed again
-            self.apply_mark_reason(base, None)
-        else:
-            self.apply_mark_reason(base, reason)
+            return self.apply_mark_reason(base, None)
+        return self.apply_mark_reason(base, reason)
 
     def toggle_mark_current(self) -> None:
-        base = self.get_current_base()
-        if not base:
-            return
-        if not self.state.toggle_manual_mark(base, REASON_USER):
-            return
-        self.invalidate_overlay_cache(base)
-        self.update_delete_button()
-        self.load_image_pair(base)
-        self.update_stats()
-        self.mark_cache_dirty()
-        # Refresh workspace table if available
-        if self.refresh_workspace:
+        """The Del key: the tag key of "Manual delete" (handle_reason_shortcut)."""
+        if self.handle_reason_shortcut(REASON_USER) and self.refresh_workspace:
             self.refresh_workspace()

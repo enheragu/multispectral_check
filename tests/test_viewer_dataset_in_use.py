@@ -761,7 +761,7 @@ def test_workspace_untag_skips_a_dataset_held_by_another_process(workspace):
         patch.setattr(QMessageBox, "question",
                       staticmethod(lambda *args, **kwargs: QMessageBox.StandardButton.Yes))
         with hold_in_subprocess([held]):
-            ImageViewer._run_workspace_untag_by_reason(host, REASON_BLURRY, "blurry")
+            ImageViewer._workspace_untag_by_reason(host, REASON_BLURRY, "blurry")  # the menu entry's body
 
     assert held_cache.read_bytes() == before
     for ds in others:

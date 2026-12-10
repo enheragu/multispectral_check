@@ -99,17 +99,17 @@ def test_overrides_round_trip_per_child(collection):
 
     # A person unmarks an automatic mark in the collection view: the child remembers it
     session.state.set_mark_reason("night/b/000001", None, "user_marked")
-    # A manual mark discards the override of child 'a'
+    # A manual mark keeps the override of child 'a': no sweep marks it again once untagged
     session.state.set_mark_reason("a/000003", "motion", "user_marked")
     _save(session)
 
-    assert _read_cache(collection / "a")["overrides"] == []
+    assert _read_cache(collection / "a")["overrides"] == ["000003"]
     b = _read_cache(collection / "night" / "b")
     assert b["overrides"] == ["000001", "000002"]
     assert b["marks"] == {}
 
     reopened = _open(collection)
-    assert reopened.state.cache_data["overrides"] == {"night/b/000001", "night/b/000002"}
+    assert reopened.state.cache_data["overrides"] == {"a/000003", "night/b/000001", "night/b/000002"}
 
 
 def test_collection_level_auto_mark_skips_a_child_override(collection):

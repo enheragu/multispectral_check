@@ -153,6 +153,21 @@ class CalibrationController(BaseQueueController[str, CalibrationTask]):
     # Public API extensions
     # --------------------------------------------------------------
 
+    def cancel(self, base: str) -> None:
+        """Drop the detection of ``base``, queued or running: a result it has not delivered yet
+        is discarded (_is_current), even one already on its way to the GUI thread.
+
+        For a candidate the person unmarks: what the person did wins, so a late result does not
+        make the image a candidate again nor write its corner file. The cancelled task still
+        ends on its own (it checks the cancel between its stages).
+        """
+        self._remove_from_queue(base)
+        task = self._running.pop(base, None)
+        if task is not None:
+            self._cancel_task(task)
+            self._maybe_dispatch()
+        self._emit_activity()
+
     def prefetch(
         self,
         bases: Iterable[str],
@@ -177,6 +192,13 @@ class CalibrationController(BaseQueueController[str, CalibrationTask]):
     # Signal handlers
     # --------------------------------------------------------------
 
+    def _is_current(self, epoch: int, base: str) -> bool:
+        """Whether a task's signal still counts: it was created for the open source (epoch) and
+        its base is still running, i.e. not cancelled (cancel) unless asked for again since (a
+        detection of the same image). A task emits its result before 'finished', so while its
+        result is delivered its base is still running, unless it was cancelled."""
+        return epoch == self._epoch and base in self._running
+
     def _handle_task_completed(
         self,
         epoch: int,
@@ -184,17 +206,17 @@ class CalibrationController(BaseQueueController[str, CalibrationTask]):
         results: Dict,
         corners: Dict,
     ) -> None:
-        if epoch != self._epoch:
+        if not self._is_current(epoch, base):
             return
         self.calibrationReady.emit(base, results, corners)
 
     def _handle_task_channel_errors(self, epoch: int, base: str, errors: Dict) -> None:
-        if epoch != self._epoch:
+        if not self._is_current(epoch, base):
             return
         self.calibrationChannelErrors.emit(base, errors)
 
     def _handle_task_failed(self, epoch: int, base: str, message: str) -> None:
-        if epoch != self._epoch:
+        if not self._is_current(epoch, base):
             return
         self.calibrationFailed.emit(base, message)
 

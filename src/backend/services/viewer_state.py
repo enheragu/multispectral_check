@@ -547,7 +547,10 @@ class ViewerState:
           (the first automatic mark wins, and a re-sweep keeps its stamp).
         - The same reason again is a no-op, and never turns a manual mark into an automatic one.
         - A manual mark replaces any mark (an automatic mark promoted to manual is stamped
-          again) and discards the override.
+          again). Replacing an automatic mark records an override, and an existing override
+          is kept: a person overrode a sweep there, so once the manual mark is removed too
+          (say an automatic mark turned into "Manual delete", then untagged), no later sweep
+          marks the base again.
         - Removing a mark whose reason is not ``manual_reason`` records an override, so a
           later sweep does not mark the base again (a single image untagged by a person; a
           bulk untag is a reset instead, see remove_marks).
@@ -588,7 +591,8 @@ class ViewerState:
             log_info(f"MANUAL mark set: {base} -> {reason} (manual_reason={manual_reason})", "MARK")
 
         self._adjust_reason_count(existing_reason, -1)
-        self.cache_data["overrides"].discard(base)
+        if existing_auto:  # only a manual mark gets here over an automatic one
+            self.cache_data["overrides"].add(base)
         marks[base] = self._new_mark(reason, stamp if stamp is not None else new_stamp(origin))
         self._adjust_reason_count(reason, 1)
         return True
@@ -618,9 +622,3 @@ class ViewerState:
         for base in bases:
             self._adjust_reason_count(self.cache_data["marks"].pop(base)["reason"], -1)
         return bases
-
-    def toggle_manual_mark(self, base: str, manual_reason: str) -> bool:
-        """Toggle the manual deletion flag used by the Delete key."""
-        if base in self.cache_data["marks"]:
-            return self.set_mark_reason(base, None, manual_reason)
-        return self.set_mark_reason(base, manual_reason, manual_reason)

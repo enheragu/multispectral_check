@@ -200,22 +200,6 @@ def derive_summary_from_entry(entry: DatasetCache) -> Dict[str, Any]:
     return summary
 
 
-def update_summary_sweep_flags(summary: Dict[str, Any], sweep_flags: Dict[str, bool]) -> None:
-    """Update sweep flags in summary dict (helper for incremental updates).
-
-    Args:
-        summary: Summary dict to update (modified in place)
-        sweep_flags: Sweep flags from image_labels.yaml
-    """
-    if "stats" not in summary:
-        summary["stats"] = empty_stats_dict()
-
-    summary["stats"]["sweep"]["duplicates"] = bool(sweep_flags.get("duplicates", False))
-    summary["stats"]["sweep"]["quality"] = bool(sweep_flags.get("quality", False))
-    summary["stats"]["sweep"]["patterns"] = bool(sweep_flags.get("patterns", False))
-
-
 __all__ = [
     "derive_summary_from_entry",
-    "update_summary_sweep_flags",
 ]

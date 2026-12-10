@@ -9,9 +9,10 @@ import pytest
 pytest.importorskip("PyQt6")
 
 import viewer_harness as vh
-from backend.services.dataset_session import LOCKED_OUT, DatasetWriteStatus
+from backend.services.dataset_session import SKIPPED, DatasetWriteStatus
 from common.ui_messages import (dataset_skipped_label, datasets_foreign_lock_summary, datasets_in_use_summary,
-                                datasets_unavailable_summary, format_move_confirmation, format_move_success)
+                                datasets_unavailable_summary, datasets_unreadable_summary, format_move_confirmation,
+                                format_move_success)
 
 
 def test_save_status_shown_once_for_the_open_dataset(tmp_path, monkeypatch):
@@ -46,7 +47,7 @@ def test_move_messages_singular_and_plural():
 
 
 # A workspace sweep labels the datasets it did not run on; the others show the sweep's results.
-_SKIPPED_BY_SWEEP = [DatasetWriteStatus.NOT_LOADED, *sorted(LOCKED_OUT, key=lambda status: status.value)]
+_SKIPPED_BY_SWEEP = [DatasetWriteStatus.NOT_LOADED, *sorted(SKIPPED, key=lambda status: status.value)]
 
 
 @pytest.mark.parametrize("status", _SKIPPED_BY_SWEEP)
@@ -60,6 +61,7 @@ def test_a_skipped_dataset_label_uses_words_not_the_status_value(status):
     (DatasetWriteStatus.IN_USE, datasets_in_use_summary),
     (DatasetWriteStatus.FOREIGN, datasets_foreign_lock_summary),
     (DatasetWriteStatus.UNAVAILABLE, datasets_unavailable_summary),
+    (DatasetWriteStatus.UNREADABLE, datasets_unreadable_summary),
 ])
 def test_the_skip_label_and_the_final_summary_give_the_same_reason(status, summary):
     reason = dataset_skipped_label("ds", status.value).removeprefix("Skip ds: ")

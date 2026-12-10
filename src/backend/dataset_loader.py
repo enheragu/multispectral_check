@@ -51,7 +51,6 @@ def list_channel_bases(dataset_dir: Path, channel: str) -> Set[str]:
     so this costs no stat per file. A missing channel folder gives an empty set.
     """
     channel_dir = Path(dataset_dir) / channel
-    prefix = f"{channel}_"
     trash_name = get_config().to_delete_dir
     bases: Set[str] = set()
     for current, dirs, files in os.walk(channel_dir):
@@ -59,12 +58,18 @@ def list_channel_bases(dataset_dir: Path, channel: str) -> Set[str]:
         rel_parent = Path(current).relative_to(channel_dir)
         for name in files:
             stem, ext = os.path.splitext(name)
-            if ext.lower() not in IMAGE_EXTS:
-                continue
-            if stem.startswith(prefix):
-                stem = stem[len(prefix):]
-            bases.add(stem if rel_parent == Path(".") else str(rel_parent / stem))
+            if ext.lower() in IMAGE_EXTS:
+                bases.add(_channel_base(rel_parent, stem, channel))
     return bases
+
+
+def _channel_base(rel_parent: Path, stem: str, channel: str) -> str:
+    """The base of the image ``stem`` in the subfolder ``rel_parent`` of a channel folder (or of
+    its trash): the channel's "<channel>_" file-name prefix is stripped (see list_channel_bases)."""
+    prefix = f"{channel}_"
+    if stem.startswith(prefix):
+        stem = stem[len(prefix):]
+    return stem if rel_parent == Path(".") else str(rel_parent / stem)
 
 
 class DatasetLoader:
@@ -273,22 +278,35 @@ class DatasetLoader:
                     self.metadata_cache.pop(cache_key, None)
         except OSError as exc:
             logger.error("Failed to move files for %s: %s", base, exc)
-            for step in reversed(performed):
-                try:
-                    step["dst"].rename(step["src"])
-                except OSError as rollback_exc:
-                    logger.error("Rollback failed for %s: %s", step["dst"], rollback_exc)
+            self._undo_moves(performed)
+            return False
+        # A pair is in the trash only with its delete record: without it, restoring by reason
+        # would never find the pair, and the caller would report it moved with nothing to
+        # bring its tag back. A record that cannot be written moves the pair back.
+        if not self._write_delete_reason(base, mark, [step["dst"] for step in performed]):
+            self._undo_moves(performed)
             return False
         if base in self.image_bases:
             self.image_bases.remove(base)
         self._missing_counts_cache = None
-        self._write_delete_reason(base, mark, [step["dst"] for step in performed])
         return True
 
+    @staticmethod
+    def _undo_moves(performed: List[Dict[str, Any]]) -> None:
+        """Move back the files of a delete_entry that did not complete, last moved first."""
+        for step in reversed(performed):
+            try:
+                step["dst"].rename(step["src"])
+            except OSError as rollback_exc:
+                logger.error("Rollback failed for %s: %s", step["dst"], rollback_exc)
+
     def restore_from_trash(self) -> int:
-        lwir_restored = self._restore_category("lwir")
-        vis_restored = self._restore_category("visible")
-        restored_pairs = min(lwir_restored, vis_restored)
+        """Move every trashed file back; return how many pairs came back.
+
+        A pair counts when an image of either channel came back, so a missing pair (one
+        image only) counts too: it is back, and its archived state must come back with it.
+        """
+        restored = self._restore_category("lwir") | self._restore_category("visible")
 
         # Restore companion dirs: any to_delete subdir that is not a managed channel
         _managed_trash = {"lwir", "visible", "reasons"}
@@ -297,9 +315,9 @@ class DatasetLoader:
                 if entry.is_dir() and entry.name not in _managed_trash:
                     self._restore_companion(entry.name)
 
-        if lwir_restored or vis_restored:
+        if restored:
             self.load_dataset()
-        return restored_pairs
+        return len(restored)
 
     def restore_from_trash_by_reason(self, reason: str) -> int:
         """Restore only the trashed bases whose recorded delete reason matches ``reason``.
@@ -329,9 +347,37 @@ class DatasetLoader:
         )
 
     def count_trash_pairs(self) -> int:
-        lwir_count = self._count_trash_images("lwir")
-        vis_count = self._count_trash_images("visible")
-        return min(lwir_count, vis_count)
+        """Trashed pairs: the bases with an image of either channel in the trash (as
+        restore_from_trash counts them, a missing pair included)."""
+        return len({self._trash_base(path, channel)
+                    for channel in CHANNEL_DIR_NAMES for path in self._trash_images(channel)})
+
+    def remove_trash_records(self) -> int:
+        """After a full restore (a reset): delete the delete records and the empty folders of
+        to_delete/; return how many files are left in it.
+
+        Nothing else is deleted: a file that could not be restored stays, with the record that
+        names it, so a later restore can still bring it back. to_delete/ goes only when empty.
+        """
+        reasons_dir = self.to_delete_dir / "reasons"
+        if reasons_dir.is_dir():
+            for record_path in list(reasons_dir.rglob("*.yaml")):
+                if any(path.is_file() for path in self._record_paths(load_yaml(record_path))):
+                    continue
+                try:
+                    record_path.unlink()
+                except OSError as exc:
+                    logger.error("Failed to remove delete record %s: %s", record_path, exc)
+        left = 0
+        if self.to_delete_dir.is_dir():
+            for current, dirs, files in os.walk(self.to_delete_dir, topdown=False):
+                left += len(files)
+                if not files and not os.listdir(current):
+                    try:
+                        os.rmdir(current)
+                    except OSError as exc:
+                        logger.error("Failed to remove empty trash folder %s: %s", current, exc)
+        return left
 
     def _compute_to_delete_destination(self, file_path: Path, category: str) -> Optional[Path]:
         # Keep the subfolder that the file has inside its channel or companion folder
@@ -358,8 +404,8 @@ class DatasetLoader:
             counter += 1
         return destination
 
-    def _write_delete_reason(self, base: str, mark: Dict[str, Any], files: List[Path]) -> None:
-        """Write the delete record of ``base`` under to_delete/reasons/.
+    def _write_delete_reason(self, base: str, mark: Dict[str, Any], files: List[Path]) -> bool:
+        """Write the delete record of ``base`` under to_delete/reasons/; False if it could not.
 
         The record holds the whole ``mark`` (its provenance kept as it is) and the ``deleted``
         stamp. reason, source and timestamp repeat them for versions up to 0.11.2, which read
@@ -373,7 +419,7 @@ class DatasetLoader:
             (reasons_dir / base).parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             logger.error("Failed to create reasons dir %s: %s", reasons_dir, exc)
-            return
+            return False
         deleted = stamp(ORIGIN_MANUAL)
         payload = {
             "base": base,
@@ -392,7 +438,12 @@ class DatasetLoader:
         }
         reason_path = reasons_dir / f"{base}.yaml"
         reason_path = self._unique_destination(reason_path)
-        save_yaml(reason_path, payload)
+        try:
+            written = save_yaml(reason_path, payload)  # False on a write error (it logs it)
+        except OSError as exc:
+            logger.error("Failed to write delete record %s: %s", reason_path, exc)
+            return False
+        return written
 
     def _relative_or_str(self, path: Path) -> str:
         try:
@@ -461,17 +512,15 @@ class DatasetLoader:
             if target_dir is not None:
                 self._restore_file(src, target_dir)
 
-    def _restore_category(self, category: str) -> int:
-        src_dir = self.to_delete_dir / category
-        if not src_dir.exists():
-            return 0
-        restored = 0
+    def _restore_category(self, category: str) -> Set[str]:
+        """Move the images of channel ``category`` back from the trash; return their bases."""
+        restored: Set[str] = set()
         for image_path in self._trash_images(category):
             target_dir = self._restore_dir_for(image_path)
             if target_dir is None:
                 continue
             if self._restore_image(image_path, image_path.with_suffix('.yaml'), target_dir):
-                restored += 1
+                restored.add(self._trash_base(image_path, category))
         return restored
 
     def _trash_images(self, category: str) -> List[Path]:
@@ -480,6 +529,29 @@ class DatasetLoader:
         if not src_dir.is_dir():
             return []
         return [p for p in src_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+
+    def _trash_base(self, image_path: Path, channel: str) -> str:
+        """The base of a trashed image of ``channel`` (to_delete/<channel>/<subfolders>/<file>)."""
+        rel = image_path.relative_to(self.to_delete_dir / channel)
+        return _channel_base(rel.parent, rel.stem, channel)
+
+    def _record_paths(self, payload: Any) -> List[Path]:
+        """The trash files a delete record names (to_delete/<category>/.../<file>), whether or
+        not they are still there; none for a record that cannot be read."""
+        paths: List[Path] = []
+        items = payload.get("files") if isinstance(payload, dict) else None
+        for item in items or []:
+            rel = item.get("path") if isinstance(item, dict) else None
+            if not isinstance(rel, str):
+                continue
+            path = Path(rel) if Path(rel).is_absolute() else self.root_dir / rel
+            try:
+                parts = path.relative_to(self.to_delete_dir).parts
+            except ValueError:
+                continue
+            if len(parts) >= 2 and parts[0] != "reasons":
+                paths.append(path)
+        return paths
 
     def _trash_records_for_reason(self, reason: str) -> List[Tuple[Path, List[Path]]]:
         """Return (record path, trashed files) for each trashed base deleted with ``reason``.
@@ -504,18 +576,8 @@ class DatasetLoader:
         matching: List[Tuple[Path, List[Path]]] = []
         for _timestamp, record_path, payload in records:
             files: List[Path] = []
-            for item in payload.get("files") or []:
-                rel = item.get("path") if isinstance(item, dict) else None
-                if not isinstance(rel, str):
-                    continue
-                path = Path(rel) if Path(rel).is_absolute() else self.root_dir / rel
-                # Only to_delete/{category}/.../{file} entries that are still in the trash.
-                try:
-                    parts = path.relative_to(self.to_delete_dir).parts
-                except ValueError:
-                    continue
-                if len(parts) < 2 or parts[0] == "reasons":
-                    continue
+            # Only the files that are still in the trash.
+            for path in self._record_paths(payload):
                 if path in claimed or not path.is_file():
                     continue
                 claimed.add(path)
@@ -544,6 +606,3 @@ class DatasetLoader:
                 if target_dir is not None and self._restore_image(image_path, yaml_path, target_dir):
                     image_restored = True
         return image_restored
-
-    def _count_trash_images(self, category: str) -> int:
-        return len(self._trash_images(category))

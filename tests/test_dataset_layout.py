@@ -127,13 +127,13 @@ def test_symlinked_child_dataset_is_found(tmp_path: Path) -> None:
 
 def test_empty_folder_cleanup_skips_reserved_names(tmp_path: Path) -> None:
     pytest.importorskip("PyQt6")
-    from frontend.services.dataset_actions import DatasetActions
+    from backend.services.workspace_inspector import find_removable_dataset_dirs
 
     empty = tmp_path / "empty"
     for root in (empty, tmp_path / "results" / "empty", tmp_path / "labels"):
         for channel in ("lwir", "visible"):
             (root / channel).mkdir(parents=True)
-    assert DatasetActions._find_empty_dataset_dirs(None, tmp_path) == [empty]
+    assert [item.path for item in find_removable_dataset_dirs(tmp_path)] == [empty]
 
 
 def test_system_names_are_a_subset_of_reserved_names() -> None:

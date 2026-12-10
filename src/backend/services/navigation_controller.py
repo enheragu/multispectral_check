@@ -1,7 +1,7 @@
 """Navigation controller for browsing dataset images with filtering support."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
@@ -10,6 +10,28 @@ from common.log_utils import log_debug
 
 if TYPE_CHECKING:
     from backend.services.dataset_session import DatasetSession
+
+
+def index_after_change(bases: Sequence[str], previous_bases: Sequence[str],
+                       previous: Optional[str]) -> Optional[int]:
+    """Index in ``bases`` of the image to show once pairs left for the trash or came back.
+
+    The image shown before (``previous``, in the list ``previous_bases``) when it is still
+    in ``bases``; else the nearest one of the previous list that still is, the next one on a
+    tie (the one that takes its place). Kept by image, not by index: a restore puts pairs
+    before it, a delete takes pairs away. None when there is no such image (``previous`` in
+    neither list, or nothing of the previous list left).
+    """
+    position = {base: index for index, base in enumerate(bases)}
+    if previous in position:
+        return position[previous]
+    try:
+        old = list(previous_bases).index(previous)
+    except ValueError:
+        return None
+    survivors = [(abs(index - old), index < old, base)
+                 for index, base in enumerate(previous_bases) if base in position]
+    return position[min(survivors)[2]] if survivors else None
 
 
 class NavigationController(QObject):

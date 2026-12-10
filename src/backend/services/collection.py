@@ -14,7 +14,8 @@ from backend.dataset_layout import (classify_path, iter_dataset_dirs, namespaced
                                     split_namespaced_base)
 from backend.dataset_loader import DatasetLoader
 from backend.services.cache_service import (SAVE_FAILED, SAVE_WRITTEN, SaveBase, SaveOutcome,
-                                            load_dataset_cache_file, save_dataset_cache_file)
+                                            keep_corners_with_conflict_copy, load_dataset_cache_file,
+                                            not_saving, save_dataset_cache_file, save_refused)
 from backend.services.handler_registry import get_handler_registry
 from backend.services.image_source import ImageSource
 from backend.services.stats_manager import DatasetStats
@@ -171,9 +172,9 @@ class Collection:
             try:
                 # Load child's cache
                 child_cache_path = child_dir / get_config().dataset_cache_filename
-                child_cache, stamp = load_dataset_cache_file(child_cache_path)
-                # A new read: a new base, which saves again even after a conflict.
-                self._child_bases[child_key] = SaveBase(stamp)
+                # A new read: a new base, which saves again even after a conflict (unless the
+                # file cannot be read: load_dataset_cache_file).
+                child_cache, self._child_bases[child_key] = load_dataset_cache_file(child_cache_path)
 
                 if not isinstance(child_cache, dict):
                     log_warning(f"Collection {self.name}: Invalid cache for child {child_key}", "COLLECTION")
@@ -224,7 +225,9 @@ class Collection:
     def distribute_to_children(self, marks: Dict[str, Dict[str, Any]],
                                calibration: Dict[str, Dict[str, Any]],
                                overrides: Set[str],
-                               sweep_flags: Dict[str, bool]) -> List[SaveOutcome]:
+                               sweep_flags: Dict[str, bool],
+                               unsaved_corners: Optional[Dict[Path, Dict[str, Dict[str, Any]]]] = None,
+                               ) -> List[SaveOutcome]:
         """
         Write the collection's state back to its child datasets.
 
@@ -241,14 +244,19 @@ class Collection:
         A child's save is based on aggregate_from_children's read of it (its SaveBase), so a
         child changed on disk by another program since then is kept and gets a conflict copy
         (save_dataset_cache_file), and its later saves are refused until the collection reads
-        it again; the other children are still written. A child aggregate_from_children could
-        not read is not saved (outcome 'failed').
+        it again; the other children are still written. So are the saves of a child whose file
+        could not be read (it is kept as it is). A child aggregate_from_children could not read
+        at all is not saved (outcome 'failed').
 
         Args:
             marks: base -> mark entry ({reason, auto, ...})
             calibration: base -> calibration candidate entry
             overrides: bases whose automatic mark a person removed
             sweep_flags: sweep type -> done (duplicates, quality, patterns, ...)
+            unsaved_corners: child folder -> its corner files the session could not write into
+                it (local base -> corners). A child that refuses writes and has some is saved
+                even if its entry is unchanged, so the refused save keeps them next to its
+                conflict copy (cache_service.keep_corners_with_conflict_copy).
 
         Returns:
             The outcome of every child save attempted (children left unchanged have none).
@@ -299,11 +307,17 @@ class Collection:
 
                 child_cache = {**on_disk, "marks": new_marks, "calibration": new_calibration,
                                "overrides": new_overrides, "sweep_flags": new_sweep}
+                child_corners = (unsaved_corners or {}).get(child_dir, {})
+                # Corners refused by the child go with a save, which keeps them with its copy.
+                keep_corners = bool(child_corners) and save_refused(child_cache_path, base)
                 # Compared in the persisted form (overrides as a sorted list)
-                if (without_metadata(serialize_dataset_entry(child_cache))
+                if (not keep_corners and without_metadata(serialize_dataset_entry(child_cache))
                         == without_metadata(serialize_dataset_entry(on_disk))):
+                    if base.failed:
+                        base.drop_failed()  # the file already holds this slice: nothing left to save
                     continue
                 outcome = save_dataset_cache_file(child_cache_path, child_cache, base)
+                keep_corners_with_conflict_copy(outcome, child_corners)
                 outcomes.append(outcome)
                 if outcome.status != SAVE_WRITTEN:
                     log_warning(f"Collection {self.name}: {child_key} not saved ({outcome.status})", "COLLECTION")
@@ -415,13 +429,26 @@ class Collection:
         """Child datasets (child key -> folder), including those with every pair in the trash."""
         return dict(self._child_dirs)
 
-    def not_saving(self) -> Dict[Path, Optional[Path]]:
-        """Children's cache files whose saves are refused after a conflict -> their conflict
-        copy (None: it could not be written). Never waits for a save in progress."""
+    def save_bases(self) -> Dict[Path, SaveBase]:
+        """Each child's cache file -> the collection's read of it (SaveBase): the save state
+        the viewer asks about (not_saving, ...). Never waits for a save in progress."""
         name = get_config().dataset_cache_filename
-        return {self._child_dirs[key] / name: base.conflict_path
-                for key, base in list(self._child_bases.items())
-                if base.conflicted and key in self._child_dirs}
+        return {self._child_dirs[key] / name: base
+                for key, base in list(self._child_bases.items()) if key in self._child_dirs}
+
+    def not_saving(self) -> Dict[Path, Optional[Path]]:
+        """Children's cache files whose saves are refused (a conflict, or unreadable) -> their
+        conflict copy (None: it could not be written). Never waits for a save in progress."""
+        return not_saving(self.save_bases())
+
+    def refuses_writes(self, child_dir: Path) -> bool:
+        """Whether nothing is written into child ``child_dir`` now: its cache file's save would
+        be refused (cache_service.save_refused), or the collection could not read it."""
+        for key, path in self._child_dirs.items():
+            if path == child_dir:
+                base = self._child_bases.get(key)
+                return base is None or save_refused(path / get_config().dataset_cache_filename, base)
+        return True
 
     @property
     def marks(self) -> Dict[str, Dict[str, Any]]:

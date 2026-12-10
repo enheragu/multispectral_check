@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from backend.dataset_layout import CHANNEL_DIR_NAMES
 from backend.services.worker_limits import WorkerLimits
@@ -36,33 +36,24 @@ def get_corners_file(dataset_dir: Path, local_base: str) -> Path:
 
 
 
-def save_corners(
-    dataset_dir: Path,
-    local_base: str,
-    corners: Dict[str, Optional[List[List[float]]]],
-    image_sizes: Optional[Dict[str, Tuple[int, int]]] = None,
-    provenance: Optional[Dict[str, str]] = None,
-) -> None:
-    """Save corners for a specific image to its individual file.
+def serialize_corners(
+    corners: Mapping[str, Any],
+    image_sizes: Optional[Mapping[str, Tuple[int, int]]] = None,
+    provenance: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """The content of an image's corner file (what save_corners writes, load_corners reads).
 
     Args:
-        dataset_dir: Path to the dataset
-        local_base: Image base inside that dataset (e.g., "IMG_001" or "seq1/IMG_001")
         corners: Dict with corner keys:
             - "lwir": LWIR corners (list of [x, y])
             - "visible": Visible corners
+            - "<channel>_meta": per-corner interpolation data, when some were interpolated
         image_sizes: Optional dict with image sizes per channel:
             - "lwir": (width, height) of LWIR image
             - "visible": (width, height) of visible image
         provenance: Stamp of the detection that found the corners (common.provenance.stamp);
             None writes none (load_corners returns it under "provenance")
     """
-    corners_file = get_corners_file(dataset_dir, local_base)
-
-    # Create parent directory (including calibration dir)
-    corners_file.parent.mkdir(parents=True, exist_ok=True)
-
-    # Serialize corners (convert tuples to lists for YAML)
     serialized: Dict[str, Any] = {}
     for channel in CHANNEL_DIR_NAMES:
         corner_list = corners.get(channel)
@@ -82,13 +73,61 @@ def save_corners(
             serialized["image_size"] = sizes_dict
     if provenance:
         serialized["provenance"] = dict(provenance)
+    return serialized
+
+
+def save_corners(
+    dataset_dir: Path,
+    local_base: str,
+    corners: Dict[str, Optional[List[List[float]]]],
+    image_sizes: Optional[Dict[str, Tuple[int, int]]] = None,
+    provenance: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Save corners for a specific image to its individual file (serialize_corners).
+
+    Returns whether the file was written: False when it could not be (logged), so the
+    caller keeps the corners to write again.
+    """
+    corners_file = get_corners_file(dataset_dir, local_base)
+    serialized = serialize_corners(corners, image_sizes, provenance)
 
     log_debug(f"💾 Saving corners for {local_base} in {dataset_dir.name} → {corners_file.relative_to(dataset_dir)}", "CORNERS")
     lwir_count = len(serialized.get('lwir', []) or [])
     vis_count = len(serialized.get('visible', []) or [])
     log_debug(f"   LWIR: {lwir_count} corners, VIS: {vis_count} corners", "CORNERS")
 
-    save_yaml(corners_file, serialized)
+    try:
+        # Create parent directory (including calibration dir)
+        corners_file.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log_warning(f"Cannot create {corners_file.parent}: {exc}", "CORNERS")
+        return False
+    return save_yaml(corners_file, serialized)
+
+
+def conflict_corners_file(conflict_copy: Path) -> Path:
+    """The file that keeps, next to a dataset cache conflict copy, the corner files its holder
+    could not write into the dataset: ``<conflict copy name><dataset_conflict_corners_suffix>``."""
+    return conflict_copy.with_name(conflict_copy.name + get_config().dataset_conflict_corners_suffix)
+
+
+def save_conflict_corners(conflict_copy: Path, corners: Mapping[str, Mapping[str, Any]]) -> Optional[Path]:
+    """Keep corners that were not written into a dataset next to its cache conflict copy.
+
+    ``corners``: local base -> corners as the session holds them ("image_size" and
+    "provenance" included). The file (conflict_corners_file) is one YAML mapping, local base
+    -> the content of that image's corner file (serialize_corners): copying a value to
+    calibration/<local base>.yaml restores it. Hidden and without a .yaml suffix, like the
+    copy, so nothing that reads the dataset picks it up. Each call rewrites it whole.
+    Returns its path, None when it could not be written (logged).
+    """
+    target = conflict_corners_file(conflict_copy)
+    content = {base: serialize_corners(data, data.get("image_size"), data.get("provenance"))
+               for base, data in sorted(corners.items())}
+    if save_yaml(target, content):
+        log_warning(f"{len(content)} corner file(s) not written into the dataset were kept in {target}", "CORNERS")
+        return target
+    return None
 
 
 def load_corners(dataset_dir: Path, local_base: str) -> Optional[Dict[str, Any]]:

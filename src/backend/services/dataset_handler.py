@@ -19,7 +19,6 @@ from common.yaml_utils import (get_metadata_fields, load_yaml, save_yaml,
 from config import get_config
 
 if TYPE_CHECKING:
-    from backend.services.dataset_session import DatasetSession
     from backend.services.workspace_manager import WorkspaceManager
 
 
@@ -152,7 +151,6 @@ class DatasetHandler(QObject):
         super().__init__()
         self.dataset_path = dataset_path
         self.workspace_manager = workspace_manager
-        self.session: Optional[DatasetSession] = None
         self.summary: Optional[SummaryCache] = None
 
         # Debounce timer for saving
@@ -272,14 +270,20 @@ class DatasetHandler(QObject):
             self.workspace_manager.notify_dataset_changed(self.dataset_path)
 
     def _flush_cache(self) -> None:
-        """Actually save summary and full cache to disk. Collections are skipped."""
+        """Write .summary_cache.yaml from .image_labels.yaml as it is on disk. Collections are skipped.
+
+        The dirty flag is taken before reading the disk: a dataset save that lands meanwhile
+        (mark_dirty from its thread) leaves the handler dirty, and its queued timer flushes
+        again. A summary that could not be written stays dirty, so the next flush (after the
+        next save, or flush_all at close) writes it, and the status is 'error', never 'saved'.
+        """
         if not self._dirty:
             log_debug(f"_flush_cache called but not dirty for {self.dataset_path.name}", "HANDLER")
             return
+        self._dirty = False
 
         if self._collection:
             log_debug(f"{self.dataset_path.name} is a COLLECTION - skipping cache save", "HANDLER")
-            self._dirty = False
             self._save_status = "saved"
             self.saveStatusChanged.emit("saved")
             return
@@ -289,34 +293,26 @@ class DatasetHandler(QObject):
 
         log_info(f"*** FLUSHING CACHE for {self.dataset_path.name} ***", "HANDLER")
 
-        # Update summary from session if loaded, otherwise rebuild from disk
-        if self.session is not None:
-            log_debug("Updating summary from active session", "HANDLER")
-            self.update_summary_from_session()
+        # Rebuilt from disk (.image_labels.yaml, which a save here or another program wrote)
+        self.summary = self._rebuild_summary_from_full_cache()
+
+        config = get_config()
+        summary_path = self.dataset_path / config.summary_cache_filename
+        # Rewritten only when the summary changed: an unchanged one keeps its file and timestamp.
+        if (without_metadata(load_yaml(summary_path), "dataset_info")
+                == without_metadata(self.summary.data, "dataset_info")):
+            log_debug(f"{config.summary_cache_filename} already up to date", "HANDLER")
+            self._save_status = "saved"
         else:
-            # No active session - rebuild from disk (.image_labels.yaml may have been updated externally)
-            log_debug("No active session - rebuilding summary from disk", "HANDLER")
-            self.summary = self._rebuild_summary_from_full_cache()
-
-        if self.summary is not None:
-            config = get_config()
-            summary_path = self.dataset_path / config.summary_cache_filename
-            # Rewritten only when the summary changed: an unchanged one keeps its file and timestamp.
-            if (without_metadata(load_yaml(summary_path), "dataset_info")
-                    == without_metadata(self.summary.data, "dataset_info")):
-                log_debug(f"{config.summary_cache_filename} already up to date", "HANDLER")
+            self.summary.update_timestamp()
+            if save_yaml(summary_path, self.summary.to_dict()):
+                log_info(f"✓ Saved summary to {config.summary_cache_filename}", "HANDLER")
                 self._save_status = "saved"
-            else:
-                try:
-                    self.summary.update_timestamp()
-                    save_yaml(summary_path, self.summary.to_dict())
-                    log_info(f"✓ Saved summary to {config.summary_cache_filename}", "HANDLER")
-                    self._save_status = "saved"
-                except Exception as e:
-                    log_error(f"Failed to save summary cache: {e}", "HANDLER")
-                    self._save_status = "error"
+            else:  # save_yaml logged why
+                log_error(f"Failed to save summary cache {summary_path}", "HANDLER")
+                self._save_status = "error"
+                self._dirty = True
 
-        self._dirty = False
         self.saveStatusChanged.emit(self._save_status)
 
     def force_flush(self) -> None:
@@ -324,23 +320,6 @@ class DatasetHandler(QObject):
         if self._save_timer.isActive():
             self._save_timer.stop()
         self._flush_cache()
-
-    def update_summary_from_session(self) -> None:
-        """Update summary cache from active session state."""
-        if self.session is None or self.summary is None:
-            return
-
-        # Rebuild from full cache to get latest state
-        self.summary = self._rebuild_summary_from_full_cache()
-
-        # Update sweep_flags from live session state (not from disk)
-        # This ensures sweep flags set after the last disk save are preserved
-        sweep_flags = self.session.state.cache_data.get("sweep_flags", {})
-        if sweep_flags:
-            from backend.services.summary_derivation import update_summary_sweep_flags
-            summary_dict = self.summary.to_dict()
-            update_summary_sweep_flags(summary_dict, sweep_flags)
-            self.summary = SummaryCache(summary_dict)
 
     def update_from_workspace_info(self, info: 'WorkspaceDatasetInfo') -> None:
         """Update summary from WorkspaceDatasetInfo (used during workspace refresh)."""

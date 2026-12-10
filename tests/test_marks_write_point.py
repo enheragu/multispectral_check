@@ -3,7 +3,8 @@
 - An automatic mark is skipped when the base has an override, a manual mark, or an
   automatic mark with another reason (the first automatic mark wins).
 - The same reason again is a no-op and never turns a manual mark into an automatic one.
-- A manual mark replaces any mark and discards the override.
+- A manual mark replaces any mark. Replacing an automatic mark records an override, and an
+  existing override is kept: a sweep never marks again an image where a person overrode one.
 - Untagging one image records an override; a bulk untag (untag all / by reason, in the
   dataset or the workspace) is a reset: no override, so a later sweep may mark it again.
 - Trash and restore go through ViewerState too (archive_base / forget_base / restore_base),
@@ -92,7 +93,7 @@ def test_manual_mark_replaces_any_mark():
     assert state.cache_data["reason_counts"] == {REASON_BLURRY: 1, REASON_USER: 1}
 
 
-def test_an_override_blocks_auto_marks_until_a_manual_mark():
+def test_an_override_blocks_auto_marks_and_outlives_manual_marks():
     state = ViewerState()
     _auto(state, "b1", REASON_BLURRY)
     assert state.set_mark_reason("b1", None, REASON_USER)  # a person removes it
@@ -101,8 +102,28 @@ def test_an_override_blocks_auto_marks_until_a_manual_mark():
     assert not _auto(state, "b1", REASON_DUPLICATE)
     assert "b1" not in state.cache_data["marks"]
 
-    assert _manual(state, "b1", REASON_MOTION)
-    assert state.cache_data["overrides"] == set()
+    assert _manual(state, "b1", REASON_USER)  # tagged by hand, then untagged again
+    assert state.cache_data["overrides"] == {"b1"}
+    assert state.set_mark_reason("b1", None, REASON_USER)
+    assert not _auto(state, "b1", REASON_BLURRY)
+    assert state.cache_data["overrides"] == {"b1"}
+
+
+def test_an_automatic_mark_turned_manual_then_removed_is_remembered():
+    state = ViewerState()
+    _auto(state, "b1", REASON_BLURRY)
+    assert _manual(state, "b1", REASON_USER)  # Del, or "Manual delete" in the menu
+    assert state.cache_data["overrides"] == {"b1"}
+    assert state.set_mark_reason("b1", None, REASON_USER)  # Del again
+    assert not _auto(state, "b1", REASON_BLURRY)  # the next sweep leaves it untagged
+    assert "b1" not in state.cache_data["marks"]
+
+    # A "Manual delete" set and removed by hand where no sweep marked anything is not an
+    # override: a sweep may still mark the image.
+    assert _manual(state, "b2", REASON_USER)
+    assert state.set_mark_reason("b2", None, REASON_USER)
+    assert state.cache_data["overrides"] == {"b1"}
+    assert _auto(state, "b2", REASON_BLURRY)
 
 
 def test_apply_auto_marks_counts_only_the_marks_it_changed():
@@ -267,7 +288,7 @@ def test_single_image_untag_blocks_the_next_sweep_but_untag_by_reason_does_not(w
     assert session.load(ds)  # the missing-pair sweep marks m1 and m2
     assert set(session.state.marked_bases(REASON_MISSING_PAIR)) == {"m1", "m2"}
 
-    session.state.toggle_manual_mark("m1", REASON_USER)  # one image, untagged by a person
+    session.state.set_mark_reason("m1", None, REASON_USER)  # one image, untagged by a person
     session.cache_dirty = False
     assert session.untag_by_reason(REASON_MISSING_PAIR) == ["m2"]
     assert session.cache_dirty
