@@ -63,6 +63,16 @@ def isolated_app_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def usable_gpu(monkeypatch):
+    """The labelling models see a usable CUDA GPU (no CPU warning, nothing refused), whatever
+    the machine running the tests has; a test that needs another case patches it again."""
+    from common import compute_device
+
+    monkeypatch.setattr(compute_device, "check_compute_device",
+                        lambda: compute_device.DeviceCheck(cuda=True, nvidia_gpu=True))
+
+
+@pytest.fixture(autouse=True)
 def isolated_table_logs(tmp_path, monkeypatch):
     """Table logs (workspace sweep summary, calibration outliers) go to tmp_path, not src/logs/.
 

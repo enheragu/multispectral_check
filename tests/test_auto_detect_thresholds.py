@@ -131,3 +131,30 @@ def test_yolo_uses_explicit_zero_threshold():
     assert yolo._model.conf == 0.0
     yolo.detect(image)
     assert yolo._model.conf == 0.25
+
+
+def test_class_min_confidence_can_differ_per_channel(tmp_path):
+    """min_confidence {visible: x, lwir: y}: each run uses its channel's minimum and records it;
+    a channel left out uses the detector default."""
+    svc = _service(tmp_path, [
+        {"id": 1, "name": "person", "min_confidence": 0.30},
+        {"id": 2, "name": "car", "min_confidence": {"visible": 0.25, "lwir": 0.45}},
+        {"id": 3, "name": "bench", "min_confidence": {"visible": 0.26}},
+    ])
+    det = _FakeDetector(0.35, [_det(1, 0.32), _det(2, 0.30), _det(2, 0.50), _det(3, 0.28), _det(3, 0.40)])
+    svc.set_detector(det, ClassMapper(model_to_schema={1: 1, 2: 2, 3: 3}))
+
+    svc.suggest_once("a", "visible", origin=ORIGIN_CLI)
+    visible_called = det.called_with
+    svc.suggest_once("b", "lwir", origin=ORIGIN_CLI)
+    runs = {run.channel: run for run in SuggestionStore(svc._root).runs().values()}
+
+    assert visible_called == 0.25 and det.called_with == 0.30
+    kept = {ch: sorted((s.class_id, round(s.score, 2)) for s in svc.pending(base, ch))
+            for base, ch in (("a", "visible"), ("b", "lwir"))}
+    # visible: person 0.32 >= 0.30, car 0.30 and 0.50 >= 0.25, bench 0.28 and 0.40 >= 0.26
+    assert kept["visible"] == [("1", 0.32), ("2", 0.3), ("2", 0.5), ("3", 0.28), ("3", 0.4)]
+    # lwir: car needs 0.45, bench has no lwir minimum and uses the detector default 0.35
+    assert kept["lwir"] == [("1", 0.32), ("2", 0.5), ("3", 0.4)]
+    assert runs["visible"].thresholds == {"default": 0.35, "classes": {"1": 0.30, "2": 0.25, "3": 0.26}}
+    assert runs["lwir"].thresholds == {"default": 0.35, "classes": {"1": 0.30, "2": 0.45}}

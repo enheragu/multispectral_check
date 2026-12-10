@@ -31,7 +31,7 @@ import shutil
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 from config import get_config
@@ -58,6 +58,69 @@ class AttributeType(Enum):
 # field is built for them and no label is saved with them as attributes.
 RESERVED_ATTRIBUTE_NAMES = frozenset({"source", "confidence"})
 
+# Keys of an attribute's ``suggest`` block (AttributeSuggestion).
+_SUGGEST_KEYS = ("phrases", "channels", "min_probability", "min_height")
+
+
+@dataclass(frozen=True)
+class AttributeSuggestion:
+    """How the attribute model suggests an enum attribute: its ``suggest`` block in the schema.
+
+    The model compares the crop of a box with one phrase per option and suggests the most
+    likely option when its probability reaches *min_probability* and the box is at least
+    *min_height* pixels high in the original image. A suggested value stays unconfirmed
+    (``suggested_attrs``) until a person reviews it, and only an empty attribute is filled.
+
+    Attributes:
+        phrases: Option -> text the crop is compared with (two or more options; an option
+            without a phrase is never suggested).
+        channels: Channels it is suggested on.
+        min_probability: Lowest probability of the most likely option, in (0, 1].
+        min_height: Lowest box height, in pixels of the original image.
+    """
+    phrases: Dict[str, str]
+    channels: Tuple[str, ...]
+    min_probability: float
+    min_height: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Any, options: Sequence[str]) -> "AttributeSuggestion":
+        """The ``suggest`` block of an enum attribute with *options*.
+
+        Raises:
+            ValueError: naming what is malformed: an unknown key, ``phrases`` not a mapping
+                of two or more options to a text, ``channels`` not a list of channel names,
+                ``min_probability`` not in (0, 1], ``min_height`` not a non-negative integer.
+        """
+        _require_mapping(data, "suggest")
+        unknown = set(data) - set(_SUGGEST_KEYS)
+        if unknown:
+            raise ValueError(f"suggest: unknown key(s) {', '.join(sorted(map(str, unknown)))} "
+                             f"(expected {', '.join(_SUGGEST_KEYS)})")
+        phrases = data.get("phrases")
+        if (not isinstance(phrases, dict) or len(phrases) < 2
+                or not all(key in options and isinstance(text, str) and text.strip()
+                           for key, text in phrases.items())):
+            raise ValueError(f"suggest: phrases must map two or more options "
+                             f"({', '.join(options)}) to a text, not {phrases!r}")
+        channels = data.get("channels")
+        if (not isinstance(channels, list) or not channels
+                or not all(channel in CHANNEL_DIR_NAMES for channel in channels)):
+            raise ValueError(f"suggest: channels must be a list of channels "
+                             f"({', '.join(CHANNEL_DIR_NAMES)}), not {channels!r}")
+        min_probability = data.get("min_probability")
+        if not _is_number(min_probability) or not 0 < min_probability <= 1:
+            raise ValueError(f"suggest: min_probability must be a number in (0, 1], not {min_probability!r}")
+        min_height = data.get("min_height", 0)
+        if not isinstance(min_height, int) or isinstance(min_height, bool) or min_height < 0:
+            raise ValueError(f"suggest: min_height must be a whole number of pixels >= 0, not {min_height!r}")
+        return cls(
+            phrases={key: text.strip() for key, text in phrases.items()},
+            channels=tuple(dict.fromkeys(channels)),
+            min_probability=float(min_probability),
+            min_height=min_height,
+        )
+
 
 @dataclass
 class AttributeDefinition:
@@ -69,12 +132,14 @@ class AttributeDefinition:
         options: For enum type, list of valid options
         range: For float type, [min, max] range
         description: Optional description
+        suggest: How the attribute model suggests it (enum only); None: never suggested
     """
     name: str
     attr_type: AttributeType
     options: Optional[List[str]] = None
     range: Optional[Tuple[float, float]] = None
     description: Optional[str] = None
+    suggest: Optional[AttributeSuggestion] = None
 
     def validate_value(self, value: Any) -> bool:
         """Check if a value is valid for this attribute."""
@@ -99,7 +164,9 @@ class AttributeDefinition:
 
         Raises:
             ValueError: naming the attribute and what is malformed (not a mapping, an
-                unknown ``type``, ``options`` not a list, ``range`` not two numbers).
+                unknown ``type``, ``options`` not a list, ``range`` not two numbers, a
+                ``suggest`` block on an attribute that is not an enum with options, or a
+                malformed one, AttributeSuggestion.from_dict).
         """
         _require_mapping(data, f"attribute {name!r}")
         try:
@@ -114,12 +181,21 @@ class AttributeDefinition:
         if raw_range is not None and not (
                 isinstance(raw_range, list) and len(raw_range) == 2 and all(_is_number(v) for v in raw_range)):
             raise ValueError(f"attribute {name!r}: range must be two numbers [min, max], not {raw_range!r}")
+        suggest = None
+        if data.get("suggest") is not None:
+            if attr_type != AttributeType.ENUM or not options:
+                raise ValueError(f"attribute {name!r}: suggest needs an enum attribute with options")
+            try:
+                suggest = AttributeSuggestion.from_dict(data["suggest"], options)
+            except ValueError as exc:
+                raise ValueError(f"attribute {name!r}: {exc}") from None
         return cls(
             name=name,
             attr_type=attr_type,
             options=options,
             range=(float(raw_range[0]), float(raw_range[1])) if raw_range is not None else None,
             description=data.get("description"),
+            suggest=suggest,
         )
 
 
@@ -136,6 +212,24 @@ def _kind(value: Any) -> str:
 def _is_number(value: Any) -> bool:
     """True for an int or a float (a YAML bool is not a number)."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _parse_min_confidence(value: Any) -> Dict[str, float]:
+    """A class's ``min_confidence`` as channel -> score: one number applies to every channel,
+    a mapping gives it per channel (a channel left out uses the detector default).
+
+    Raises:
+        ValueError: neither a number nor a non-empty mapping of channel names to numbers.
+    """
+    if value is None:
+        return {}
+    if _is_number(value):
+        return {channel: float(value) for channel in CHANNEL_DIR_NAMES}
+    if (isinstance(value, dict) and value
+            and all(key in CHANNEL_DIR_NAMES and _is_number(score) for key, score in value.items())):
+        return {key: float(score) for key, score in value.items()}
+    raise ValueError(f"min_confidence must be a number or a mapping of channel "
+                     f"({', '.join(CHANNEL_DIR_NAMES)}) to number, not {value!r}")
 
 
 def _require_mapping(value: Any, what: str) -> Dict[str, Any]:
@@ -188,9 +282,10 @@ class ClassDefinition:
         description: Optional description
         aliases: Alternative names for matching (e.g., ["pedestrian"] for person)
         attributes: Dict of attribute name -> AttributeDefinition
-        min_confidence: Per-class minimum confidence threshold for auto-detection.
-            Annotations below this threshold are discarded after detection.
-            When *None*, the detector's global threshold is used.
+        min_confidence: Per-class minimum detection score, by channel (channel -> score).
+            The YAML gives one number for every channel or one per channel
+            (``{visible: 0.35, lwir: 0.45}``). Detections below it are discarded; a
+            channel without one uses the detector's default (min_confidence_for).
         prompt: Exact phrases sent to open-vocabulary detectors (Grounding DINO).
             When *None*, the phrases are derived from name, aliases and sub-type
             attributes.  An empty list keeps the class out of auto-detection
@@ -202,13 +297,17 @@ class ClassDefinition:
     description: Optional[str] = None
     aliases: List[str] = field(default_factory=list)
     attributes: Dict[str, AttributeDefinition] = field(default_factory=dict)
-    min_confidence: Optional[float] = None
+    min_confidence: Dict[str, float] = field(default_factory=dict)
     prompt: Optional[List[str]] = None
 
     @property
     def class_id(self) -> str:
         """Alias for id to match Annotation.class_id naming - always string."""
         return str(self.id)
+
+    def min_confidence_for(self, channel: str) -> Optional[float]:
+        """The class's minimum detection score on *channel*, or None (the detector default applies)."""
+        return self.min_confidence.get(channel)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ClassDefinition":
@@ -217,8 +316,8 @@ class ClassDefinition:
         Raises:
             ValueError: naming what is malformed: not a mapping, ``id`` missing or not an
                 integer, ``name`` missing or not a string, ``aliases`` not a list of
-                strings, ``min_confidence`` not a number, a malformed ``prompt`` or
-                attribute.
+                strings, ``min_confidence`` not a number or a mapping of channel to number,
+                a malformed ``prompt`` or attribute.
         """
         _require_mapping(data, "a class")
         class_id = data.get("id")
@@ -232,9 +331,7 @@ class ClassDefinition:
             aliases = data.get("aliases") or []
             if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
                 raise ValueError(f"aliases must be a list of strings, not {aliases!r}")
-            min_confidence = data.get("min_confidence")
-            if min_confidence is not None and not _is_number(min_confidence):
-                raise ValueError(f"min_confidence must be a number, not {min_confidence!r}")
+            min_confidence = _parse_min_confidence(data.get("min_confidence"))
             attrs = _schema_attributes(data, "attributes")
             prompt = _parse_prompt(data.get("prompt"))
         except ValueError as exc:
@@ -363,6 +460,19 @@ class LabelConfig:
             "schema_version": self.schema_version,
             "sha256": self.sha256,
         }
+
+    def suggested_attributes(self, channel: str) -> Dict[str, Dict[str, AttributeSuggestion]]:
+        """The attributes the attribute model suggests on *channel*, per class id: the
+        universal and class attributes whose ``suggest`` lists the channel (a class with
+        none is left out)."""
+        suggested: Dict[str, Dict[str, AttributeSuggestion]] = {}
+        for class_id, class_def in self.classes.items():
+            definitions = {**self.universal_attrs, **class_def.attributes}
+            rules = {name: d.suggest for name, d in definitions.items()
+                     if d.suggest is not None and channel in d.suggest.channels}
+            if rules:
+                suggested[class_id] = rules
+        return suggested
 
     def check_prompt_phrases(self) -> None:
         """Check that every detector prompt phrase belongs to one class.
@@ -541,6 +651,47 @@ class SuggestionOrigin:
 
 
 @dataclass
+class AttributeOrigin:
+    """The attribute model that suggested some of an annotation's attribute values.
+
+    Written when a suggestion with suggested values is accepted, and when "Suggest
+    attributes for labels" fills a label (LabelService.suggest_label_attributes). It keeps
+    what the model proposed even after a person changes a value.
+
+    Attributes:
+        model: The model (``key``, ``id``, ``revision``, ``runtime``), as an autolabel run
+            records it
+        values: Attribute -> the value the model suggested (the label may hold another
+            one since, if a person changed it)
+        scores: Attribute -> probability of that value
+        at: When it last suggested a value (the run's start, for a suggestion's values)
+    """
+    model: Dict[str, Optional[str]]
+    values: Dict[str, Any]
+    scores: Dict[str, float]
+    at: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize to YAML-compatible dict (unset fields omitted)."""
+        return _without_none({
+            "model": dict(self.model),
+            "values": dict(self.values),
+            "scores": {key: float(value) for key, value in self.scores.items()},
+            "at": self.at,
+        })
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AttributeOrigin":
+        """Create from YAML dict."""
+        return cls(
+            model=dict(data["model"]),
+            values=dict(data.get("values") or {}),
+            scores={str(key): float(value) for key, value in (data.get("scores") or {}).items()},
+            at=data.get("at"),
+        )
+
+
+@dataclass
 class LabelProvenance:
     """Who created and last modified an annotation, and the suggestion behind it.
 
@@ -548,10 +699,12 @@ class LabelProvenance:
         created: Stamp of the creation (``{at, by, app_version, origin}``)
         modified: Stamp of the last modification, same shape
         suggestion: Machine suggestion the annotation came from, if any
+        attributes: Attribute model that suggested some of its attribute values, if any
     """
     created: Optional[Dict[str, Any]] = None
     modified: Optional[Dict[str, Any]] = None
     suggestion: Optional[SuggestionOrigin] = None
+    attributes: Optional[AttributeOrigin] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to YAML-compatible dict (empty when nothing is known)."""
@@ -559,16 +712,19 @@ class LabelProvenance:
             "created": dict(self.created) if self.created else None,
             "modified": dict(self.modified) if self.modified else None,
             "suggestion": self.suggestion.to_dict() if self.suggestion else None,
+            "attributes": self.attributes.to_dict() if self.attributes else None,
         })
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "LabelProvenance":
         """Create from YAML dict."""
         suggestion = data.get("suggestion")
+        attributes = data.get("attributes")
         return cls(
             created=data.get("created"),
             modified=data.get("modified"),
             suggestion=SuggestionOrigin.from_dict(suggestion) if suggestion else None,
+            attributes=AttributeOrigin.from_dict(attributes) if attributes else None,
         )
 
 
@@ -919,6 +1075,8 @@ class Suggestion:
         label_id: Id of the label created from an ACCEPTED/EDITED suggestion
         run: Run of a rejection or a reclassified suggestion carried over from an
             older run (None when the suggestion belongs to the channel's current run)
+        attribute_scores: Attribute -> probability of the value the attribute model
+            suggested (its run's ``attributes`` model); empty when it suggested none
     """
     suggestion_id: int
     class_id: str
@@ -930,6 +1088,7 @@ class Suggestion:
     covers: Optional[Dict[str, Any]] = None
     label_id: Optional[int] = None
     run: Optional[str] = None
+    attribute_scores: Dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Guarantee class_id is always stored as str."""
@@ -959,6 +1118,8 @@ class Suggestion:
             "covers": dict(self.covers) if self.covers else None,
             "label_id": self.label_id,
             "run": self.run,
+            "attribute_scores": ({key: float(value) for key, value in self.attribute_scores.items()}
+                                 if self.attribute_scores else None),
         })
 
     @classmethod
@@ -979,6 +1140,8 @@ class Suggestion:
             covers=dict(data["covers"]) if data.get("covers") else None,
             label_id=data.get("label_id"),
             run=data.get("run"),
+            attribute_scores={str(key): float(value)
+                              for key, value in (data.get("attribute_scores") or {}).items()},
         )
 
 
@@ -1076,13 +1239,15 @@ class ImageSuggestions:
 # Autolabel Run (the record suggestions and accepted labels cite)
 # =============================================================================
 
-# Fields of SuggestionRun.model: factory key, model id (HuggingFace id or weights
-# path), weights revision and inference runtime, as in detection.base.ModelInfo.
+# Fields of SuggestionRun.model and SuggestionRun.attributes: factory key, model id
+# (HuggingFace id or weights path), weights revision and inference runtime, as in
+# detection.base.ModelInfo.
 _RUN_MODEL_FIELDS = ("key", "id", "revision", "runtime")
 # Fields of SuggestionRun.config: schema file name, its schema_version and sha256.
 _RUN_CONFIG_FIELDS = ("file", "schema_version", "sha256")
 # Fields of SuggestionRun.thresholds: the detector's default threshold and the per-class
-# minimums of the schema (class id -> min_confidence), as LabelService.begin_run writes them.
+# minimums of the schema on the run's channel (class id -> min_confidence_for(channel)), as
+# LabelService.begin_run writes them.
 _RUN_THRESHOLD_FIELDS = ("default", "classes")
 # The image channels that are labelled (labels/<channel>/, suggestions per channel): the
 # dataset's channels, dataset_layout.CHANNEL_DIR_NAMES.
@@ -1123,6 +1288,9 @@ class SuggestionRun:
         images: Images processed
         errors: Images that failed
         cancelled: True when the run was cancelled before the end
+        attributes: Attribute model that suggested attribute values (``key``, ``id``,
+            ``revision``, ``runtime``, as *model*); None when the run suggested none (no
+            attribute model, or the schema suggests no attribute on its channel)
     """
     run_id: str
     started: str
@@ -1138,16 +1306,20 @@ class SuggestionRun:
     images: int = 0
     errors: int = 0
     cancelled: bool = False
+    attributes: Optional[Dict[str, Optional[str]]] = None
 
     def __post_init__(self) -> None:
-        """Keep model, config and thresholds to their fixed fields (unknown keys raise ValueError)."""
+        """Keep model, config, thresholds and attributes to their fixed fields (unknown keys
+        raise ValueError)."""
         self.model = _structured("model", self.model, _RUN_MODEL_FIELDS)
         self.config = _structured("config", self.config, _RUN_CONFIG_FIELDS)
         self.thresholds = _structured("thresholds", self.thresholds, _RUN_THRESHOLD_FIELDS)
+        if self.attributes is not None:
+            self.attributes = _structured("attributes", self.attributes, _RUN_MODEL_FIELDS)
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serialize to YAML-compatible dict."""
-        return {
+        """Serialize to YAML-compatible dict (``attributes`` only when the run has them)."""
+        data = {
             "run_id": self.run_id,
             "started": self.started,
             "finished": self.finished,
@@ -1163,6 +1335,9 @@ class SuggestionRun:
             "errors": self.errors,
             "cancelled": self.cancelled,
         }
+        if self.attributes is not None:
+            data["attributes"] = dict(self.attributes)
+        return data
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SuggestionRun":
@@ -1182,4 +1357,5 @@ class SuggestionRun:
             images=int(data.get("images", 0)),
             errors=int(data.get("errors", 0)),
             cancelled=bool(data.get("cancelled", False)),
+            attributes=dict(data["attributes"]) if data.get("attributes") else None,
         )

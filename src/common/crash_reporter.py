@@ -45,6 +45,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
+from common import compute_device
 from common.log_utils import get_log_file_path, log_error, log_info, set_log_file
 from common.provenance import host_name
 
@@ -184,6 +185,10 @@ def _system_info(version: str, commit: str) -> str:
     if session:
         lines.append(f"display: {', '.join(session)}")
     lines.append(f"cpus: {os.cpu_count()}")
+    try:  # whether the labelling models can use CUDA, and why not (torch is not imported here)
+        lines.append(f"gpu: {compute_device.describe_compute_device()}")
+    except Exception:  # noqa: BLE001 - never let the GPU check break the bundle
+        pass
     memory = _memory_info()
     if memory:
         lines.append(f"memory: {memory}")

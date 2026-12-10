@@ -74,7 +74,7 @@ Run it from the root directory of the repository:
 3. **Browse images**: use ← / → or Space to move between LWIR/visible pairs.
 4. **Filter and clean**: the sweeps in *Workspace › Detect delete candidates* (or *Dataset › Detect delete candidates* for the open dataset) flag duplicates, blurry images, and test patterns. Missing pairs are flagged automatically when a dataset loads. Tag images by hand with right-click or the keyboard shortcuts. ⚠ The blur/motion sweep is still experimental.
 5. **Calibrate**: with chessboard images, the Calibration menu detects the corners, computes the intrinsic and extrinsic matrices, and shows the calibration report. After calibration, the undistorted and stereo-aligned views become available.
-6. **Label**: configure a detection model and a labels YAML file in the Labelling menu, then run automatic labeling on one image or on the whole dataset, and accept, edit, or reject its suggestions with right-click. *Manual labelling mode* (Ctrl+L) lets you draw and edit bounding boxes directly.
+6. **Label**: configure a detection model and a labels YAML file in the Labelling menu, then run automatic labeling on one image or on the whole dataset, and accept, edit, or reject its suggestions with right-click. By default the suggestions also carry the attribute values that the labels YAML marks as suggested (such as a person's role), from SigLIP 2. *Manual labelling mode* (Ctrl+L) lets you draw and edit bounding boxes directly.
 
 ### Command-line tools
 
@@ -82,6 +82,7 @@ Run it from the root directory of the repository:
 
 ```sh
 .venv/bin/python scripts/autolabel_cli.py /data/workspace --channel visible --model gdino-base
+.venv/bin/python scripts/autolabel_cli.py /data/workspace --channel visible --attributes-only
 .venv/bin/python scripts/detect_chessboards_cli.py /data/calibration_collection --dry-run
 ```
 
@@ -129,7 +130,7 @@ rsync -a --exclude=.dataset.lock --exclude='.*.tmp' --exclude='*.conflict-*' sou
 - ✅ Compute the intrinsic and extrinsic calibration, and refine it by excluding outliers (detected automatically or selected by hand).
 - ✅ Several views to check the rectification that matches the field of view of both images through the calibration.
 - ✅ Manual labeling with bounding box drawing (crosshair guides), class selection (autocomplete), and editing or deletion of each label. `config/labels_multispectral_dataset.yaml` is an example of label configuration.
-- ✅ Automatic label suggestions from configurable detection models, on one image, on the whole dataset in the background, or from the command line (overnight runs). The models are based on [Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-base) and [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), and a template helps integrate other detectors. An ensemble mode combines GDINO and YOLO with IoU fusion. The suggestions are saved apart from the labels until a person accepts, edits, or rejects them; rejections are remembered across runs, and only validated labels (reviewed and manual) are kept as labels.
+- ✅ Automatic label suggestions from configurable detection models, on one image, on the whole dataset in the background, or from the command line (overnight runs). The models are based on [Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-base) and [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), and a template helps integrate other detectors. An ensemble mode combines GDINO and YOLO with IoU fusion. An attribute model ([SigLIP 2](https://huggingface.co/google/siglip2-so400m-patch14-384)) can also suggest attribute values, with the boxes or for the labels already there, only where the labels YAML says how (`suggest`) and only when it is sure; the values stay unconfirmed until a person reviews them. Without a usable GPU, the app and the command line say why and ask before running the models on the CPU. The suggestions are saved apart from the labels until a person accepts, edits, or rejects them; rejections are remembered across runs, and only validated labels (reviewed and manual) are kept as labels.
 - ✅ Provenance: each label, tag, calibration candidate, and calibration records when, by whom (`user@host` or a labeller name), with which app version, and how it was set, and a label accepted from a suggestion keeps the model, labels YAML, score, and run it came from. Versions before 0.12.0 do not know these fields and remove them if they save the file, so update every machine that opens the dataset first.
 - ✅ Label report with per-class statistics, channel and source breakdown, attribute distributions, the review of the suggestions per class (accepted, edited, rejected, saved with another class, and the acceptance rate), and YOLO-style charts (class histogram, bbox overlay, center heatmap, and size distribution heatmap). It is available for a dataset and for the whole workspace, with a filter per class.
 - ✅ Dataset export (*File › Export…*) of undistorted and aligned images, with their labels in the project's own YAML format.

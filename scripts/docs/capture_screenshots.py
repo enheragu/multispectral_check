@@ -604,14 +604,18 @@ def _row_of(name: str) -> int:
 
 def wait_background_idle(timeout: float = 900.0) -> None:
     """Wait for the background sweeps a dataset load starts (duplicate scan, detection queue)
-    and for a "Run labelling on dataset…" run."""
-    wait_until(
-        lambda: (viewer.signature_manager.controller.is_idle() and viewer.calibration_controller.is_idle()
-                 and not viewer.labelling_workflow.busy),
-        "background sweeps to finish",
-        timeout=timeout,
-    )
-    pump(1500)
+    and for a "Run labelling on dataset…" run, until they are still idle after a pause: on a
+    busy machine a sweep can start a moment after the load looks finished."""
+    def idle() -> bool:
+        return (viewer.signature_manager.controller.is_idle() and viewer.calibration_controller.is_idle()
+                and not viewer.labelling_workflow.busy)
+
+    deadline = time.monotonic() + timeout
+    while True:
+        wait_until(idle, "background sweeps to finish", timeout=max(1.0, deadline - time.monotonic()))
+        pump(1500)
+        if idle():
+            return
 
 
 def open_dataset(name: str) -> None:

@@ -16,6 +16,14 @@ Each release links to its git tag.
 
 Versioning note: minor releases mark visible feature jumps; patch releases cover bugfixes and maintenance updates, including docs/help polish that does not change behavior.
 
+## [Unreleased]
+
+## [0.12.2](https://github.com/enheragu/multispectral_check/releases/tag/v0.12.2) - 2026-12-10
+- Feature: attribute suggestions with SigLIP 2, together with the detector (recommended, on by default in *Configure model…* and the CLI) or for the labels already there (*Labelling › Suggest attributes for labels…*, `--attributes-only`). Only empty attributes that the labels YAML marks with `suggest` are filled, when the model is sure, and they stay unconfirmed until someone reviews them; runs and labels record the model and its probabilities, which older versions drop when they save.
+- Feature: a class's `min_confidence` can differ per channel, so it can be stricter in LWIR than in visible.
+- Feature: without a usable GPU, the app says why (no NVIDIA GPU, or one CUDA cannot use) and asks before running the labelling models on the CPU; the CLI stops unless `--allow-cpu`, and problem reports include the GPU check.
+- Feature: labels YAML 2.1.0, with stricter per-channel thresholds and attribute rules for persons, tuned on our dataset. Versions before 0.12.2 refuse it (and any labels YAML with per-channel thresholds), so update every machine that opens a dataset using it.
+
 ## [0.12.1](https://github.com/enheragu/multispectral_check/releases/tag/v0.12.1) - 2026-12-03
 - Bugfix: with an older label schema, boxes drawn or edited by hand were saved with a confidence of 0 and shown as detector output.
 

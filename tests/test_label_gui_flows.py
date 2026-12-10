@@ -34,7 +34,7 @@ from backend.services.labels.detection.base import (
 from backend.services import dataset_lock
 from backend.services.collection import DatasetRef
 from backend.services.dataset_lock import LockHolder, LockRefusal, LockSkip
-from backend.services.labels.autolabel_runner import AutolabelReport, AutolabelRequest, TargetPlan
+from backend.services.labels.autolabel_runner import AutolabelReport, TargetPlan
 from backend.services.labels.label_service import LabelService
 from backend.services.labels.suggestion_store import SuggestionStore
 from backend.services.overlay_orchestrator import OverlayOrchestrator
@@ -42,6 +42,7 @@ from backend.utils.stereo_alignment import AlignmentTransform
 from config import get_config
 from frontend.services.labelling_workflow import AutolabelRunnable
 from frontend.widgets.autolabel_dialog import AutolabelDialog
+from frontend.widgets.label_model_dialog import LabelModelDialog
 from lock_helpers import hold_in_subprocess
 
 CHANNEL = "visible"
@@ -268,10 +269,10 @@ def _set_detector(viewer, detector):
 
 def _no_picker(monkeypatch, picked):
     """Record each opening of the model picker and cancel it."""
-    def _get_item(*_args, **_kwargs):
+    def _ask(*_args, **_kwargs):
         picked.append(True)
-        return "", False
-    monkeypatch.setattr(QInputDialog, "getItem", staticmethod(_get_item))
+        return None
+    monkeypatch.setattr(LabelModelDialog, "ask", staticmethod(_ask))
 
 
 def _status(viewer):
@@ -393,6 +394,56 @@ def test_saved_weights_file_is_loaded_with_the_model_that_takes_one(two_datasets
 
     assert loaded == [("yolo-custom", str(weights))]
     assert picked == []
+
+
+def test_the_model_dialog_sets_the_detector_and_the_attribute_model(two_datasets, monkeypatch):
+    from backend.services.labels.detection.detector_factory import list_available_models
+
+    viewer, _ds_a, _ds_b = two_datasets
+    workflow = viewer.labelling_workflow
+    spec = next(s for s in list_available_models() if s.key == "yolo26s")
+    answers = [(spec, False), (spec, True)]
+    monkeypatch.setattr(LabelModelDialog, "ask", staticmethod(lambda *_args, **_kwargs: answers.pop(0)))
+    monkeypatch.setattr(LabelService, "load_detector", lambda service, key, **_kwargs: service.set_detector(
+        _FakeDetector(), ClassMapper(model_to_schema={1: 1, 2: 2})))
+
+    workflow.handle_configure_label_model()  # detector only
+    assert viewer.label_service.attribute_model is None
+    assert viewer.session.cache_service.get_preferences()["label_attributes"] is False
+
+    workflow.handle_configure_label_model()  # detector + attributes (recommended)
+    assert viewer.label_service.attribute_model.key == "siglip2-so400m"
+    assert not viewer.label_service.attribute_model.is_loaded  # loaded by a run that needs it
+    prefs = viewer.session.cache_service.get_preferences()
+    assert (prefs["label_model"], prefs["label_attributes"]) == ("yolo26s", True)
+
+
+def test_without_a_usable_gpu_the_person_decides_before_any_model_loads(two_datasets, monkeypatch):
+    from common import compute_device
+
+    viewer, _ds_a, _ds_b = two_datasets
+    workflow = viewer.labelling_workflow
+    picked, loaded, warned = [], [], []
+    _no_picker(monkeypatch, picked)
+    monkeypatch.setattr(compute_device, "check_compute_device", lambda: compute_device.DeviceCheck(
+        cuda=False, nvidia_gpu=True, reason="nvidia-smi: Driver/library version mismatch"))
+    monkeypatch.setattr(LabelService, "load_detector", lambda service, key, **_kwargs: loaded.append(key) or
+                        service.set_detector(_FakeDetector(), ClassMapper(model_to_schema={1: 1, 2: 2})))
+    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+
+    def _warning(_parent, _title, text, *_args):
+        warned.append(text)
+        return answers.pop(0)
+
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(_warning))
+    workflow.label_model_path = "yolo26s"
+
+    workflow.handle_label_current()  # declined: nothing loads, no picker
+    assert (loaded, picked) == ([], [])
+    assert "version mismatch" in warned[0] and "Go on with the models on the CPU?" in warned[0]
+    workflow.handle_label_current()  # accepted: the saved model loads
+    workflow.handle_label_current()  # asked once per session
+    assert loaded == ["yolo26s"] and len(warned) == 2
 
 
 def test_picker_opens_when_the_saved_model_fails_and_auto_mode_stays_off(two_datasets, monkeypatch):
@@ -1129,9 +1180,7 @@ def test_label_dataset_reports_each_locked_out_dataset_with_its_reason(two_datas
     detector = _FakeDetector()
     _set_detector(viewer, detector)
     holder = LockHolder(kind="gui", tool="viewer", pid=7, host="elsewhere", user="ana", app_version="0")
-    request = AutolabelRequest(paths=(ds_a,), channel=CHANNEL, model_key="fake",
-                               config_path=viewer.label_service.config.source_path)
-    runnable = AutolabelRunnable(request, [], viewer.label_service.detector, ds_a)
+    runnable = AutolabelRunnable(lambda _reporter: AutolabelReport(), CHANNEL, ds_a)
     report = AutolabelReport(locked_out={
         ds_a / "copied": LockSkip(LockRefusal.FOREIGN, holder=holder),
         ds_a / "read_only": LockSkip(LockRefusal.UNAVAILABLE, detail="Read-only file system"),

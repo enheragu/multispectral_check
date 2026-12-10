@@ -374,6 +374,11 @@ class Ui_MainWindow(object):
         self.action_label_reload_config = QtGui.QAction("Reload labels config from source", MainWindow)
         self.action_label_current = QtGui.QAction("Run labelling on current", MainWindow)
         self.action_label_dataset = QtGui.QAction("Run labelling on dataset…", MainWindow)
+        self.action_label_suggest_attributes = QtGui.QAction("Suggest attributes for labels…", MainWindow)
+        self.action_label_suggest_attributes.setToolTip(
+            "Fill the empty attributes of the labels already there with the attribute model "
+            "(as suggested values to review); nothing is detected"
+        )
         self.action_label_clear_current = QtGui.QAction("Clear labels for current", MainWindow)
         self.action_label_clear_suggestions = QtGui.QAction("Clear suggestions…", MainWindow)
         self.action_label_manual_mode = QtGui.QAction("Manual labelling mode", MainWindow)
@@ -458,6 +463,7 @@ class Ui_MainWindow(object):
         self.action_label_reload_config.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_BrowserReload))
         self.action_label_current.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_MediaPlay))
         self.action_label_dataset.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_MediaPlay))
+        self.action_label_suggest_attributes.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_MediaPlay))
         self.action_label_clear_current.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogDiscardButton))
         self.action_label_clear_suggestions.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DialogDiscardButton))
         self.action_label_report.setIcon(qt_style.standardIcon(QtWidgets.QStyle.StandardPixmap.SP_FileDialogDetailedView))
@@ -611,6 +617,7 @@ class Ui_MainWindow(object):
         self.menu_labelling.addSeparator()
         self.menu_labelling.addAction(self.action_label_current)
         self.menu_labelling.addAction(self.action_label_dataset)
+        self.menu_labelling.addAction(self.action_label_suggest_attributes)
         self.menu_labelling.addSeparator()
         self.menu_labelling.addAction(self.action_label_clear_current)
         self.menu_labelling.addAction(self.action_label_clear_suggestions)

@@ -7,10 +7,14 @@ the outdated-suggestions warning and the label reports. ImageViewer only wires i
 and views here.
 
 "Run labelling on dataset…" runs the shared autolabel runner (autolabel_runner) in the
-background (AutolabelRunnable) with the loaded detector. The detector is not thread-safe,
-so nothing else detects with it or reconfigures it while the run lasts: auto mode waits,
-"Label current" and the model and schema configuration say so, and a dataset switch or
-the app's close stops the run first.
+background (AutolabelRunnable) with the loaded detector and attribute model; "Suggest
+attributes for labels…" runs its attributes-only loop the same way. The models are not
+thread-safe, so nothing else detects with them or reconfigures them while a run lasts:
+auto mode waits, "Label current" and the model and schema configuration say so, and a
+dataset switch or the app's close stops the run first.
+
+Before a model loads without a usable CUDA GPU, the person is told why (no NVIDIA GPU, or
+one CUDA cannot use: common.compute_device) and decides whether to go on on the CPU.
 """
 
 from __future__ import annotations
@@ -21,19 +25,22 @@ import traceback
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Optional, Sequence, Tuple, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Optional, Tuple, TypeVar, Union
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QInputDialog, QMenu,
                              QMessageBox, QWidget)
 
 from backend.dataset_layout import discover_workspace
-from backend.services.collection import Collection, DatasetRef, open_datasets
+from backend.services.collection import Collection, open_datasets
 from backend.services.dataset_lock import LockRefusal
 from backend.services.image_source import ImageSource
 from backend.services.labels.attribute_propagator import propagate_to_neighbours
-from backend.services.labels.autolabel_runner import (AutolabelReport, AutolabelRequest,
-                                                      plan_autolabel, run_autolabel)
+from backend.services.labels.autolabel_runner import (AttributeReport, AttributeRequest, AutolabelReport,
+                                                      AutolabelRequest, plan_autolabel, plan_label_attributes,
+                                                      run_autolabel, run_label_attributes)
+from backend.services.labels.detection.attribute_model import (DEFAULT_ATTRIBUTE_MODEL, AttributeModel,
+                                                               attribute_model_spec, create_attribute_model)
 from backend.services.labels.label_service import SuggestionGoneError
 from backend.services.labels.label_storage import LabelFileError
 from backend.services.labels.label_summary_derivation import summarize_datasets
@@ -41,6 +48,7 @@ from backend.services.labels.label_types import (LABEL_CHANNELS, LabelConfig, Su
                                                  install_workspace_labels_config, resolve_labels_config)
 from backend.services.labels.suggestion_store import SuggestionFileError
 from backend.services.progress_reporter import ProgressReporter
+from common import compute_device
 from common.cancel_controller import CancelController
 from common.log_utils import log_debug, log_error, log_info, log_warning
 from common.provenance import ORIGIN_GUI, default_author, labeller, set_labeller
@@ -48,12 +56,12 @@ from common.ui_messages import dataset_display_name, with_skipped_datasets
 from config import get_config
 from frontend.utils.ui_guards import require_dataset, require_images
 from frontend.widgets.autolabel_dialog import AutolabelDialog
+from frontend.widgets.label_model_dialog import LabelModelDialog, describe_suggested_attributes
 from frontend.widgets.label_report_dialog import LabelReportDialog
 
 if TYPE_CHECKING:
     from backend.services.dataset_session import DatasetSession
     from backend.services.labels import LabelService
-    from backend.services.labels.detection import ClassMapper, DetectionModel
     from backend.services.labels.label_service import LabelRef, SuggestResult
     from backend.services.overlay_orchestrator import OverlayOrchestrator
     from backend.services.progress_tracker import ProgressTracker
@@ -64,7 +72,8 @@ config = get_config()
 
 _T = TypeVar("_T")
 
-# Overlay warning on a channel whose suggestions came from another model or schema
+# Overlay warning on a channel whose suggestions came from another model (the detector or
+# the attribute model) or schema
 OUTDATED_SUGGESTIONS_NOTICE = "Outdated suggestions: other model or schema"
 
 
@@ -78,8 +87,8 @@ class _SessionRun:
 
 class _AutolabelSignals(QObject):
     progress = pyqtSignal(int, int, str)  # steps done, steps in the run, the image just done ('' else)
-    imageDone = pyqtSignal(str)  # an image's suggestions were written (or its detection failed)
-    finished = pyqtSignal(object)  # always: the AutolabelReport, None when the run stopped with an error
+    imageDone = pyqtSignal(str)  # an image's suggestions or labels were written (or it failed)
+    finished = pyqtSignal(object)  # always: the job's report, None when the run stopped with an error
     failed = pyqtSignal(str)  # the error that stopped the run (emitted just before finished)
 
 
@@ -98,18 +107,19 @@ class _SignalReporter(ProgressReporter):
 
 
 class AutolabelRunnable(QRunnable):
-    """One autolabel run (run_autolabel) on a worker thread, with the GUI's loaded detector.
+    """One batch job of the GUI's loaded models on a worker thread: an autolabel run
+    (run_autolabel) or an attributes-only run (run_label_attributes), as *job*, which gets
+    the progress reporter and returns the runner's report.
 
-    The run takes the lock of each target dataset as it reaches it; the viewer already holds
+    The job takes the lock of each target dataset as it reaches it; the viewer already holds
     its open dataset, so that is a no-op. cancel() stops it before its next image; finished
-    is always emitted, after failed when the run stopped with an error.
+    is always emitted, after failed when the job stopped with an error.
     """
 
     def __init__(
         self,
-        request: AutolabelRequest,
-        targets: Sequence[DatasetRef],
-        detector: Tuple[DetectionModel, ClassMapper],
+        job: Callable[[ProgressReporter], Union[AutolabelReport, AttributeReport]],
+        channel: str,
         dataset_path: Path,
     ) -> None:
         super().__init__()
@@ -117,9 +127,8 @@ class AutolabelRunnable(QRunnable):
         # QThreadPool.tryTake (_stop_batch) on a run that already returned must not touch a
         # deleted C++ object
         self.setAutoDelete(False)
-        self.request = request
-        self.targets = list(targets)
-        self.detector = detector
+        self.job = job
+        self.channel = channel
         self.dataset_path = dataset_path  # the dataset or collection open when it started
         self.signals = _AutolabelSignals()
         self._cancel = threading.Event()
@@ -140,12 +149,9 @@ class AutolabelRunnable(QRunnable):
         QTimer.singleShot(0, lambda: self._emit(self.signals.finished, None))
 
     def run(self) -> None:
-        report: Optional[AutolabelReport] = None
+        report: Optional[Union[AutolabelReport, AttributeReport]] = None
         try:
-            report = run_autolabel(
-                self.request, targets=self.targets, detector=self.detector,
-                reporter=_SignalReporter(self.signals, self._cancel.is_set),
-            )
+            report = self.job(_SignalReporter(self.signals, self._cancel.is_set))
         except Exception as exc:  # noqa: BLE001 - shown in the GUI; the runner catches per-image errors
             log_error(f"Labelling of {self.dataset_path} failed:\n{traceback.format_exc()}", "LABELS")
             self._emit(self.signals.failed, str(exc))
@@ -215,6 +221,10 @@ class LabellingWorkflow(QObject):
 
         preferences = session.cache_service.get_preferences()
         self.label_model_path = preferences.get("label_model")
+        # Suggest attributes with the boxes (the attribute model): on by default, as recommended
+        self.label_attributes_enabled = bool(preferences.get("label_attributes", True))
+        # The person agreed to run the models on the CPU this session (_confirm_compute_device)
+        self._cpu_accepted = False
         # A saved schema path that no longer exists (for example, the default schema before it was
         # renamed) falls back to the default one.
         saved_label_yaml = preferences.get("label_yaml")
@@ -389,7 +399,8 @@ class LabellingWorkflow(QObject):
     # ------------------------------------------------------------------
 
     def handle_configure_label_model(self) -> None:
-        """Let the user pick a detection model from the factory registry."""
+        """Let the user pick a detection model from the factory registry and whether the
+        attribute model suggests attribute values with the boxes (LabelModelDialog)."""
         from backend.services.labels.detection.detector_factory import (
             list_available_models,
         )
@@ -397,15 +408,13 @@ class LabellingWorkflow(QObject):
         if self._waits_for_batch("Changing the detection model"):
             return
         specs = list_available_models()
-        display_names = [s.display_name for s in specs]
-
-        choice, ok = QInputDialog.getItem(
-            self._window, "Select Detection Model", "Model:", display_names, 0, False,
+        choice = LabelModelDialog.ask(
+            self._window, specs, self._saved_model_key(), self.label_attributes_enabled,
+            attribute_model_spec(DEFAULT_ATTRIBUTE_MODEL), describe_suggested_attributes(self.label_service.config),
         )
-        if not ok:
+        if choice is None:
             return
-
-        spec = specs[display_names.index(choice)]
+        spec, attributes = choice
 
         # If the model needs a weights file, ask for it
         file_path: str | None = None
@@ -427,13 +436,17 @@ class LabellingWorkflow(QObject):
             )
             return
 
+        if not self._confirm_compute_device():
+            return
         try:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            self.end_session_runs()  # a run records the model it detects with
+            self.end_session_runs()  # a run records the models it labels with
             self.label_service.load_detector(spec.key, file_path=file_path)
+            self.label_attributes_enabled = attributes
+            self.label_service.set_attribute_model(self._attribute_model_choice())
             self.label_model_path = file_path or spec.key
-            self._persist_preferences(label_model=self.label_model_path)
-            self.statusMessage.emit(f"Model loaded: {spec.display_name}", 3000)
+            self._persist_preferences(label_model=self.label_model_path, label_attributes=attributes)
+            self.statusMessage.emit(f"Model loaded: {self._models_text(spec.display_name)}", 3000)
         except Exception as e:
             QMessageBox.warning(
                 self._window, "Model Error", f"Failed to load model:\n{e}",
@@ -533,14 +546,68 @@ class LabellingWorkflow(QObject):
             return False
         if self.label_service.has_detector:
             return True
+        if not self._confirm_compute_device():
+            return False
         if self.label_model_path and self._load_saved_detector(self.label_model_path):
             return True
         self.handle_configure_label_model()
         return self.label_service.has_detector
 
+    def _confirm_compute_device(self) -> bool:
+        """True when the models may load: CUDA is usable, or the person agreed (once per
+        session) to run them on the CPU after being told why CUDA cannot be used
+        (compute_device: no NVIDIA GPU, or one CUDA cannot use, with the reason)."""
+        if self._cpu_accepted:
+            return True
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            check = compute_device.check_compute_device()
+        except ImportError:
+            return True  # loading the model reports that torch is missing
+        finally:
+            QApplication.restoreOverrideCursor()
+        warning = check.warning()
+        if warning is None:
+            return True
+        log_warning(f"Labelling models: {check.summary}", "LABELS")
+        reply = QMessageBox.warning(
+            self._window, "Labelling models", f"{warning}\n\nGo on with the models on the CPU?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self.statusMessage.emit("Labelling models not loaded: no usable GPU.", 4000)
+            return False
+        self._cpu_accepted = True
+        return True
+
+    def _saved_model_key(self) -> Optional[str]:
+        """Registry key of the saved model: the key itself, or the model that takes the saved
+        weights file; None when nothing is saved."""
+        from backend.services.labels.detection.detector_factory import (
+            list_available_models,
+        )
+
+        if not self.label_model_path:
+            return None
+        specs = list_available_models()
+        if any(spec.key == self.label_model_path for spec in specs):
+            return self.label_model_path
+        return next((spec.key for spec in specs if spec.needs_file), None)
+
+    def _attribute_model_choice(self) -> Optional[AttributeModel]:
+        """A new attribute model when attributes are on (not loaded: runs load it when the
+        schema suggests attributes on their channel), else None."""
+        return create_attribute_model(DEFAULT_ATTRIBUTE_MODEL) if self.label_attributes_enabled else None
+
+    def _models_text(self, detector_name: str) -> str:
+        """The models labelling uses, for messages: the detector, and the attribute model when on."""
+        attribute_model = self.label_service.attribute_model
+        return detector_name + (f" + attributes ({attribute_model.spec.display_name})" if attribute_model else "")
+
     def _load_saved_detector(self, saved: str) -> bool:
-        """Load the model saved by the picker: a registry key, or the weights file of the
-        model that takes one. False (logged) when it cannot be loaded."""
+        """Load the model saved by the picker (a registry key, or the weights file of the
+        model that takes one) with the attribute model when attributes are on. False
+        (logged) when it cannot be loaded."""
         from backend.services.labels.detection.detector_factory import (
             list_available_models,
         )
@@ -556,14 +623,15 @@ class LabellingWorkflow(QObject):
             file_path = saved
         try:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            self.end_session_runs()  # a run records the model it detects with
+            self.end_session_runs()  # a run records the models it labels with
             self.label_service.load_detector(spec.key, file_path=file_path)
+            self.label_service.set_attribute_model(self._attribute_model_choice())
         except Exception as exc:
             log_warning(f"Saved detection model {saved!r} could not be loaded: {exc}", "LABELS")
             return False
         finally:
             QApplication.restoreOverrideCursor()
-        self.statusMessage.emit(f"Model loaded: {spec.display_name}", 3000)
+        self.statusMessage.emit(f"Model loaded: {self._models_text(spec.display_name)}", 3000)
         return True
 
     def _label_channel(self) -> str:
@@ -1241,16 +1309,21 @@ class LabellingWorkflow(QObject):
         channel = self._label_channel()
         detector = self.label_service.detector
         model = detector[0].get_model_info()
+        # The attribute model takes part only when the schema suggests attributes on the channel
+        attribute_model = self.label_service.attribute_model
+        if not self.label_service.config.suggested_attributes(channel):
+            attribute_model = None
         dataset_path = Path(self.session.dataset_path)
         request = AutolabelRequest(
             paths=(dataset_path,), channel=channel, model_key=model.key,
             config_path=self.label_service.config.source_path, origin=ORIGIN_GUI,
+            attribute_model_key=attribute_model.key if attribute_model else None,
         )
         # Planning reads every image's suggestion and label files
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             targets = open_datasets(dataset_path)
-            plans = plan_autolabel(request, targets, detector=detector)
+            plans = plan_autolabel(request, targets, detector=detector, attribute_model=attribute_model)
         except Exception as exc:  # noqa: BLE001 - an unreadable suggestion file or folder...
             log_error(f"Labelling of {dataset_path} could not be planned: {exc}", "LABELS")
             plans = None
@@ -1261,12 +1334,96 @@ class LabellingWorkflow(QObject):
             QMessageBox.warning(self._window, "Run labelling on dataset",
                                 f"The labelling of the dataset cannot start:\n{error}")
             return
-        choice = AutolabelDialog.ask(self._window, plans, channel, model.name, dataset_path)
+        models = model.name + (f", and {attribute_model.spec.display_name} for attributes" if attribute_model else "")
+        choice = AutolabelDialog.ask(self._window, plans, channel, models, dataset_path)
         if choice is None:
             return
         scope, forget_rejected = choice
-        runnable = AutolabelRunnable(replace(request, scope=scope, forget_rejected=forget_rejected),
-                                     targets, detector, dataset_path)
+        request = replace(request, scope=scope, forget_rejected=forget_rejected)
+        self._start_batch(
+            lambda reporter: run_autolabel(request, targets=targets, detector=detector,
+                                           attribute_model=attribute_model, reporter=reporter),
+            channel, dataset_path, "Labelling dataset…", sum(plan.total for plan in plans),
+        )
+        self.statusMessage.emit(f"Labelling channel {channel} in the background (scope {scope}).", 3000)
+
+    def handle_suggest_label_attributes(self) -> None:
+        """Fill the empty attributes the schema suggests in the labels of the open dataset or
+        collection, on the detection channel, with the attribute model (run_label_attributes
+        in the background, like "Run labelling on dataset…"). Nothing is detected; the
+        values stay suggested until a person confirms them."""
+        if self._batch is not None:
+            self.statusMessage.emit("Labelling of the dataset is already running.", 3000)
+            return
+        if self._detections_running:
+            self.statusMessage.emit("Suggesting attributes waits until the detection on the "
+                                    "current image ends.", 4000)
+            return
+        if not require_images(self._window, "Labelling"):
+            return
+        if not self.label_service.is_ready:
+            QMessageBox.information(self._window, "Labelling", "Configure a labels YAML first.")
+            return
+        channel = self._label_channel()
+        title = "Suggest attributes for labels"
+        if not self.label_service.config.suggested_attributes(channel):
+            QMessageBox.information(
+                self._window, title,
+                f"The label schema suggests no attribute on the {channel} channel.\n\n"
+                f"{describe_suggested_attributes(self.label_service.config)}",
+            )
+            return
+        if not self._schema_matches_file(title):
+            return
+        if not self._confirm_compute_device():
+            return
+        # The loaded attribute model when attributes are on; else the runner creates one for
+        # this run and unloads it at the end
+        attribute_model = self.label_service.attribute_model
+        spec = attribute_model.spec if attribute_model else attribute_model_spec(DEFAULT_ATTRIBUTE_MODEL)
+        dataset_path = Path(self.session.dataset_path)
+        request = AttributeRequest(paths=(dataset_path,), channel=channel,
+                                   config_path=self.label_service.config.source_path,
+                                   model_key=spec.key)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            targets = open_datasets(dataset_path)
+            plans = plan_label_attributes(request, targets)
+        except Exception as exc:  # noqa: BLE001 - an unreadable label file or folder...
+            log_error(f"Attribute suggestion on {dataset_path} could not be planned: {exc}", "LABELS")
+            QMessageBox.warning(self._window, title, f"The attribute suggestion cannot start:\n{exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        to_fill = sum(plan.to_fill for plan in plans if plan.locked_out is None)
+        if not to_fill:
+            QMessageBox.information(self._window, title,
+                                    f"No {channel} label lacks an attribute the schema suggests.")
+            return
+        skipped = [dataset_display_name(plan.ref.path, dataset_path) for plan in plans if plan.locked_out]
+        reply = QMessageBox.question(
+            self._window, title,
+            f"Suggest attributes with {spec.display_name} for the {channel} labels of "
+            f"{to_fill} image(s)?\n\n{describe_suggested_attributes(self.label_service.config)}\n\n"
+            "Only empty attributes are filled, and only when the model is very sure; the values stay "
+            "suggested until someone confirms them. No box is added or changed."
+            + (f"\n\nSkipped (in use): {', '.join(skipped)}" if skipped else ""),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._start_batch(
+            lambda reporter: run_label_attributes(request, targets=targets, attribute_model=attribute_model,
+                                                  reporter=reporter),
+            channel, dataset_path, "Suggesting attributes…", sum(plan.total for plan in plans),
+        )
+        self.statusMessage.emit(f"Suggesting attributes for the {channel} labels in the background.", 3000)
+
+    def _start_batch(self, job: Callable[[ProgressReporter], Union[AutolabelReport, AttributeReport]],
+                     channel: str, dataset_path: Path, progress_text: str, steps: int) -> None:
+        """Run *job* in the background (AutolabelRunnable): a progress bar of *steps* images,
+        the cancel button, a redraw of each image it writes and its end (_on_batch_finished)."""
+        runnable = AutolabelRunnable(job, channel, dataset_path)
         runnable.signals.progress.connect(self._on_batch_progress)
         runnable.signals.imageDone.connect(lambda name: self._on_batch_image_done(runnable, name))
         runnable.signals.failed.connect(
@@ -1274,13 +1431,12 @@ class LabellingWorkflow(QObject):
         runnable.signals.finished.connect(lambda report: self._on_batch_finished(runnable, report))
         self._batch = runnable
         task_id = config.progress_task_label_dataset
-        self.progress_tracker.start(task_id, "Labelling dataset…", sum(plan.total for plan in plans))
+        self.progress_tracker.start(task_id, progress_text, steps)
         self._cancel_controller.register(task_id, runnable.cancel)
         self._on_cancel_state()
         self._thread_pool.start(runnable)
-        self.statusMessage.emit(f"Labelling channel {channel} in the background (scope {scope}).", 3000)
 
-    def _schema_matches_file(self) -> bool:
+    def _schema_matches_file(self, title: str = "Run labelling on dataset") -> bool:
         """True when the label schema file is still the one loaded. The run reads the schema
         from its file (and records that file's sha256), while the detector keeps the prompts
         of the schema loaded; an edited file would make the run name a schema it did not use.
@@ -1288,7 +1444,7 @@ class LabellingWorkflow(QObject):
         loaded = self.label_service.config
         if loaded.source_path is None:
             QMessageBox.information(
-                self._window, "Run labelling on dataset",
+                self._window, title,
                 "No label schema file is loaded.\n\n"
                 "Load a label schema first (Labelling > Configure labels YAML), then run the labelling again.",
             )
@@ -1300,7 +1456,7 @@ class LabellingWorkflow(QObject):
         if on_disk == loaded.sha256:
             return True
         QMessageBox.information(
-            self._window, "Run labelling on dataset",
+            self._window, title,
             f"The label schema file changed since it was loaded:\n{loaded.source_path}\n\n"
             "Reload it first (Labelling > Reload labels config from source), then run the labelling again.",
         )
@@ -1325,7 +1481,8 @@ class LabellingWorkflow(QObject):
         if name == self._get_current_base():
             self._load_current()
 
-    def _on_batch_finished(self, runnable: AutolabelRunnable, report: Optional[AutolabelReport]) -> None:
+    def _on_batch_finished(self, runnable: AutolabelRunnable,
+                           report: Optional[Union[AutolabelReport, AttributeReport]]) -> None:
         """End of a run (always delivered): release its progress bar and cancel entry, say
         what it did and redraw (some images may have suggestions even when it failed)."""
         if self._batch is runnable:
@@ -1336,13 +1493,19 @@ class LabellingWorkflow(QObject):
             self._cancel_controller.unregister(task_id)
         self._on_cancel_state()
         if report is not None:
-            channel = runnable.request.channel
-            message = (f"Labelling {'cancelled' if report.cancelled else 'finished'} for channel {channel}: "
-                       f"{report.processed} image(s) detected, {report.suggested} suggestion(s) to review.")
-            if report.skipped:
-                message += f" {report.skipped} image(s) out of scope."
+            channel = runnable.channel
+            state = "cancelled" if report.cancelled else "finished"
+            if isinstance(report, AttributeReport):
+                message = (f"Attribute suggestion {state} for channel {channel}: {report.processed} image(s), "
+                           f"{report.filled} label(s) with suggested attributes to review.")
+            else:
+                message = (f"Labelling {state} for channel {channel}: {report.processed} image(s) detected, "
+                           f"{report.suggested} suggestion(s) to review.")
+                if report.skipped:
+                    message += f" {report.skipped} image(s) out of scope."
             if report.errors:
-                message += f" Detection failed on {len(report.errors)} image(s): see the log."
+                failed = "Attribute suggestion" if isinstance(report, AttributeReport) else "Detection"
+                message += f" {failed} failed on {len(report.errors)} image(s): see the log."
             # Only a collection's child can be locked out (the viewer holds what it opened)
             skipped = {refusal: sorted(dataset_display_name(path, runnable.dataset_path)
                                        for path, skip in report.locked_out.items() if skip.refusal is refusal)

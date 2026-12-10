@@ -557,6 +557,12 @@ def test_without_a_schema_a_collection_keeps_the_chosen_path_and_a_dataset_drops
     ("classes: [{id: 1, name: person, aliases: human}]\n", "class #1: class 1 (person): aliases must be a list"),
     ("classes: [{id: 1, name: person, min_confidence: high}]\n",
      "class #1: class 1 (person): min_confidence must be a number"),
+    ("classes: [{id: 1, name: person, min_confidence: {thermal: 0.4}}]\n",
+     "class #1: class 1 (person): min_confidence must be a number or a mapping of channel"),
+    ("classes: [{id: 1, name: person, min_confidence: {lwir: high}}]\n",
+     "class #1: class 1 (person): min_confidence must be a number or a mapping of channel"),
+    ("classes: [{id: 1, name: person, min_confidence: {}}]\n",
+     "class #1: class 1 (person): min_confidence must be a number or a mapping of channel"),
     ("classes: [{id: 1, name: person, attributes: {age: {type: float, range: [0]}}}]\n",
      "attribute 'age': range must be two numbers"),
     ("classes: [{id: 1, name: person}, {id: 1, name: car}]\n", "class id 1 is used by two classes"),
@@ -580,3 +586,18 @@ def test_a_missing_label_config_raises_a_value_error_naming_the_file(tmp_path):
     path = tmp_path / "absent.yaml"
     with pytest.raises(ValueError, match=r"^Invalid label config .*absent\.yaml: "):
         LabelConfig.from_yaml(path)
+
+
+def test_min_confidence_is_one_number_for_every_channel_or_one_per_channel(tmp_path):
+    path = tmp_path / "labels_config.yaml"
+    path.write_text("classes:\n"
+                    "  - {id: 1, name: person, min_confidence: 0.3}\n"
+                    "  - {id: 6, name: animal, min_confidence: {visible: 0.35, lwir: 0.45}}\n"
+                    "  - {id: 12, name: bench, min_confidence: {visible: 0.25}}\n"
+                    "  - {id: 2, name: car}\n", encoding="utf-8")
+    classes = LabelConfig.from_yaml(path).classes
+
+    assert [classes["1"].min_confidence_for(ch) for ch in ("visible", "lwir")] == [0.3, 0.3]
+    assert [classes["6"].min_confidence_for(ch) for ch in ("visible", "lwir")] == [0.35, 0.45]
+    assert [classes["12"].min_confidence_for(ch) for ch in ("visible", "lwir")] == [0.25, None]
+    assert [classes["2"].min_confidence_for(ch) for ch in ("visible", "lwir")] == [None, None]

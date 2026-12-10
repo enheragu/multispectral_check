@@ -843,6 +843,8 @@ class ImageViewer(QMainWindow):
             self.ui.action_label_current.triggered.connect(labelling.handle_label_current)
         if hasattr(self.ui, "action_label_dataset"):
             self.ui.action_label_dataset.triggered.connect(labelling.handle_label_dataset)
+        if hasattr(self.ui, "action_label_suggest_attributes"):
+            self.ui.action_label_suggest_attributes.triggered.connect(labelling.handle_suggest_label_attributes)
         if hasattr(self.ui, "action_label_clear_current"):
             self.ui.action_label_clear_current.triggered.connect(labelling.handle_clear_labels_current)
         if hasattr(self.ui, "action_label_clear_suggestions"):

@@ -145,7 +145,7 @@ The app starts with the label schema of `config/labels_multispectral_dataset.yam
      <img src="media/getting_started/14_draw_box.gif" alt="A box dragged over a person in the LWIR image opens the New Label dialog" width="100%">
    </p>
 
-2. To label automatically, choose a detector in *Labelling › Configure model…* (Grounding DINO, YOLO, or an ensemble of both), then *Run labelling on current* or *Run labelling on dataset…*. The detections are kept as suggestions, shown with a dash-dot border and a ⟳ mark, until you review them: in manual or auto labelling mode, right-click one to accept, edit or reject it. Rejections are remembered, so a later run does not propose the same box again. Only accepted and hand-drawn boxes become labels.
+2. To label automatically, choose a detector in *Labelling › Configure model…* (Grounding DINO, YOLO, or an ensemble of both), then *Run labelling on current* or *Run labelling on dataset…*. With "Suggest attributes with SigLIP 2" ticked (the default), the suggestions also get the attribute values the labels YAML marks as suggested, such as a person's role, when the model is sure of them; *Suggest attributes for labels…* does the same for the labels you already have. The detections are kept as suggestions, shown with a dash-dot border and a ⟳ mark, until you review them: in manual or auto labelling mode, right-click one to accept, edit or reject it. Rejections are remembered, so a later run does not propose the same box again. Only accepted and hand-drawn boxes become labels.
 
    <p align="center">
      <img src="media/getting_started/14_suggestion_menu.png" alt="Pending suggestions with the right-click menu to accept, edit or reject one" width="100%">

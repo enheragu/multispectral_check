@@ -15,8 +15,8 @@ run, and a run is pruned only when no label and no suggestion cites it.
 
 Concurrency:
     Every write is a read-modify-write of the file on disk, written atomically
-    (``save_yaml``). A module-level threading.Lock per file serialises it between
-    the threads of one process, across every SuggestionStore instance. Exclusion
+    (``save_yaml``). The file's process-wide lock (yaml_utils.file_lock) serialises it
+    between the threads of one process, across every SuggestionStore instance. Exclusion
     between processes comes from the per-dataset lock (dataset_lock): only a
     process holding the dataset writes its suggestion files or its run registry.
 
@@ -28,13 +28,12 @@ is never overwritten.
 from __future__ import annotations
 
 import dataclasses
-import threading
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from common.log_utils import log_debug, log_error
-from common.yaml_utils import YamlReadError, file_stamp, load_yaml, save_yaml, yaml_bases
+from common.yaml_utils import YamlReadError, file_lock, file_stamp, load_yaml, save_yaml, yaml_bases
 from config import get_config
 
 from backend.services.labels.label_types import (
@@ -48,12 +47,6 @@ _RUN_ID_TIME_FORMAT = "%Y%m%d-%H%M"
 # Characters of the label schema sha256 kept in a run id.
 _RUN_ID_SHA_CHARS = 6
 
-# One lock per file (resolved path), shared by every store of the process. Entries are
-# never removed: a lock is a few bytes and a dataset has a bounded number of files.
-_FILE_LOCKS: Dict[Path, threading.Lock] = {}
-_FILE_LOCKS_GUARD = threading.Lock()
-
-
 class SuggestionFileError(Exception):
     """A suggestion file or the run registry exists but cannot be read; it is never overwritten."""
 
@@ -61,16 +54,6 @@ class SuggestionFileError(Exception):
         super().__init__(f"Cannot read suggestion file {path}: {cause}")
         self.path = Path(path)
         self.cause = cause
-
-
-def _file_lock(path: Path) -> threading.Lock:
-    """The process-wide lock of *path*."""
-    key = path.resolve()
-    with _FILE_LOCKS_GUARD:
-        lock = _FILE_LOCKS.get(key)
-        if lock is None:
-            lock = _FILE_LOCKS[key] = threading.Lock()
-        return lock
 
 
 def _read_mapping(path: Path) -> Optional[Dict[str, Any]]:
@@ -164,7 +147,7 @@ class SuggestionStore:
             OSError: the file could not be written or deleted.
         """
         path = self.path_for(base)
-        with _file_lock(path):
+        with file_lock(path):
             self._cache.pop(base, None)
             suggestions = self._read(base, path)
             fn(suggestions)
@@ -339,7 +322,7 @@ class SuggestionStore:
 
     def _update_runs(self, fn: Callable[[Dict[str, SuggestionRun]], None]) -> None:
         """Read-modify-write of the registry under its lock (written only when *fn* changed it)."""
-        with _file_lock(self._runs_path):
+        with file_lock(self._runs_path):
             self._runs_cache = None
             runs = self._read_runs()
             before = [r.to_dict() for r in runs.values()]

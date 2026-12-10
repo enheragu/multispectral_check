@@ -28,6 +28,7 @@ from config import APP_VERSION
 ORIGIN_MANUAL = "manual"            # set or reviewed by a person in the GUI
 ORIGIN_DETECTOR = "detector"        # proposed by a detection model
 ORIGIN_PROPAGATION = "propagation"  # copied from a neighbouring frame
+ORIGIN_ATTRIBUTE_MODEL = "attribute-model"  # attribute values suggested by an attribute model
 ORIGIN_CLI = "cli"                  # written by a command-line tool
 # Origin of an autolabel *run* launched from the GUI (the run registry records
 # gui | cli). Never stored on a label, mark or calibration flag.

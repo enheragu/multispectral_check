@@ -6,6 +6,8 @@ One instance lives for the whole app session. It coordinates:
 - SuggestionStore: the detector suggestions waiting for review and the autolabel
   run registry (one per dataset, like the storages)
 - DetectionModel: produces the suggestions (suggest, under an autolabel run)
+- AttributeModel (optional): suggests attribute values of the boxes, the new
+  suggestions' (suggest) and the existing labels' (suggest_label_attributes)
 
 Every label change stamps its provenance (common.provenance): ``created`` on a new
 label, ``modified`` on a change, and the file header. A suggestion becomes a label
@@ -52,7 +54,7 @@ from backend.services.collection import Collection, source_refs
 from backend.services.image_source import ImageSource
 from common.log_utils import log_debug, log_info, log_warning
 from common.provenance import (
-    ORIGIN_DETECTOR, ORIGIN_MANUAL, ORIGIN_PROPAGATION, labeller, now_iso, stamp,
+    ORIGIN_ATTRIBUTE_MODEL, ORIGIN_DETECTOR, ORIGIN_MANUAL, ORIGIN_PROPAGATION, labeller, now_iso, stamp,
 )
 from common.yaml_utils import file_stamp
 from config import APP_VERSION, get_config
@@ -62,6 +64,8 @@ from .label_types import (
     RUN_SCOPES,
     Annotation,
     AnnotationSource,
+    AttributeOrigin,
+    AttributeSuggestion,
     ChannelSuggestions,
     ImageLabels,
     ImageSuggestions,
@@ -83,6 +87,7 @@ from .detection import (
     detection_to_suggestion,
     get_default_coco_mapper,
 )
+from .detection.attribute_model import AttributeGuess, AttributeModel
 
 
 class SuggestionGoneError(Exception):
@@ -307,6 +312,8 @@ class LabelService:
         # Detection model (lazy loaded)
         self._detector: Optional[DetectionModel] = None
         self._class_mapper: Optional[ClassMapper] = None
+        # Attribute model (optional, lazy loaded): suggests attribute values of the boxes
+        self._attribute_model: Optional[AttributeModel] = None
 
         self.show_covered = False
 
@@ -485,11 +492,50 @@ class LabelService:
         self.set_detector(detector, mapper)
 
     def unload_detector(self) -> None:
-        """Release the detection model (labels are already on disk)."""
+        """Release the detection model and the attribute model (labels are already on disk)."""
         if self._detector is not None:
             self._detector.unload()
             self._detector = None
             self._class_mapper = None
+        self.set_attribute_model(None)
+
+    def set_attribute_model(self, model: Optional[AttributeModel]) -> None:
+        """Set the attribute model that suggests attribute values (None: boxes only); the
+        previous one is unloaded. The runs begun after it record it (begin_run)."""
+        if self._attribute_model is not None and self._attribute_model is not model:
+            self._attribute_model.unload()
+        self._attribute_model = model
+
+    @property
+    def attribute_model(self) -> Optional[AttributeModel]:
+        """The attribute model (None without one), for an autolabel run that shares it."""
+        return self._attribute_model
+
+    def load_models(self, channel: str) -> None:
+        """Load the detector, and the attribute model when the schema suggests attributes on
+        *channel* (_attribute_rules), so their weights revisions are known (begin_run,
+        is_outdated). The attribute model is not loaded for a channel it has nothing to do on.
+
+        Raises:
+            RuntimeError: no detector.
+        """
+        if self._detector is None:
+            raise RuntimeError("No detection model to load")
+        self._detector.load()
+        if self._attribute_rules(channel):
+            self._attribute_model.load()
+
+    def _attribute_rules(self, channel: str) -> Dict[str, Dict[str, AttributeSuggestion]]:
+        """What the attribute model suggests on *channel*, per class id
+        (LabelConfig.suggested_attributes); {} without an attribute model or a schema."""
+        if self._attribute_model is None or self._config is None:
+            return {}
+        return self._config.suggested_attributes(channel)
+
+    def _attribute_record(self, channel: str) -> Optional[Dict[str, Optional[str]]]:
+        """The attribute model a run on *channel* records (SuggestionRun.attributes): None
+        when it would suggest no attribute there."""
+        return self._attribute_model.record() if self._attribute_rules(channel) else None
 
     @property
     def has_detector(self) -> bool:
@@ -1027,8 +1073,9 @@ class LabelService:
 
         Compares the run that produced them with the loaded schema (sha256) and, when a
         detector is loaded, with its model key and its weights revision (the revision
-        only once the detector knows it, i.e. it is loaded). A run missing from the
-        registry counts as outdated. False when the channel has no suggestions
+        only once the detector knows it, i.e. it is loaded), and with the attribute model
+        a run on the channel would record now (_attributes_outdated). A run missing from
+        the registry counts as outdated. False when the channel has no suggestions
         (has_suggestions).
 
         Raises:
@@ -1052,7 +1099,21 @@ class LabelService:
         info = self._detector.get_model_info()
         if run.model["key"] != info.key:
             return True
-        return info.revision is not None and run.model["revision"] != info.revision
+        if info.revision is not None and run.model["revision"] != info.revision:
+            return True
+        return self._attributes_outdated(run)
+
+    def _attributes_outdated(self, run: SuggestionRun) -> bool:
+        """True when *run* did not suggest attributes with the attribute model a new run on
+        its channel would use (_attribute_record): one of them has none, the keys differ, or
+        (once the current model is loaded) the weights revisions differ."""
+        current = self._attribute_record(run.channel)
+        recorded = run.attributes
+        if current is None or recorded is None:
+            return (current is None) != (recorded is None)
+        if recorded["key"] != current["key"]:
+            return True
+        return current["revision"] is not None and recorded["revision"] != current["revision"]
 
     def _find_suggestion(
         self, image_base: str, channel: str, suggestion_id: int,
@@ -1086,8 +1147,9 @@ class LabelService:
 
     def _annotation_from(self, suggestion: Suggestion, run: SuggestionRun, review: SuggestionStatus) -> Annotation:
         """The REVIEWED label a suggestion of *run* becomes: its attributes (all of them
-        still suggested), a created stamp (origin detector, by the labeller) and the
-        suggestion's self-contained origin (model, schema, score, phrase, run)."""
+        still suggested), a created stamp (origin detector, by the labeller), the
+        suggestion's self-contained origin (model, schema, score, phrase, run) and, when
+        the attribute model suggested some of its values, ``provenance.attributes``."""
         origin = SuggestionOrigin(
             model=str(run.model["key"]),
             model_id=run.model["id"],
@@ -1100,13 +1162,20 @@ class LabelService:
             config=dict(run.config),
             review=review.value,
         )
+        attributes_origin = None
+        if suggestion.attribute_scores and run.attributes:
+            attributes_origin = AttributeOrigin(
+                model=dict(run.attributes),
+                values={name: suggestion.attributes.get(name) for name in suggestion.attribute_scores},
+                scores=dict(suggestion.attribute_scores), at=run.started)
         return Annotation(
             class_id=suggestion.class_id,
             bbox=tuple(suggestion.bbox),
             source=AnnotationSource.REVIEWED,
             attributes=dict(suggestion.attributes),
             suggested_attrs=sorted(suggestion.attributes),
-            provenance=LabelProvenance(created=stamp(ORIGIN_DETECTOR), suggestion=origin),
+            provenance=LabelProvenance(created=stamp(ORIGIN_DETECTOR), suggestion=origin,
+                                       attributes=attributes_origin),
         )
 
     def _promote(
@@ -1176,10 +1245,11 @@ class LabelService:
     def begin_run(self, *, origin: str, channel: str, scope: str) -> str:
         """Begin an autolabel run of the loaded detector over a channel; return its id.
 
-        Loads the detector first, so the run records the exact weights revision. The
-        run records who started it (labeller), from where (*origin*: ORIGIN_GUI or
-        ORIGIN_CLI), the model, the schema and the detection thresholds that every
-        suggest() under it uses. A lone dataset registers it at once and the id is its
+        Loads the models first (load_models), so the run records the exact weights
+        revisions. The run records who started it (labeller), from where (*origin*:
+        ORIGIN_GUI or ORIGIN_CLI), the model, the schema, the detection thresholds that
+        every suggest() under it uses and the attribute model, when the schema suggests
+        attributes on the channel (``attributes``, else None). A lone dataset registers it at once and the id is its
         registry's; a collection registers it in each child when suggest() first
         stores suggestions there, and the id only addresses it in this service.
 
@@ -1192,12 +1262,12 @@ class LabelService:
             raise RuntimeError("An autolabel run needs a detector, a label schema and an open dataset")
         if scope not in RUN_SCOPES:
             raise ValueError(f"Unknown run scope {scope!r} (expected one of {', '.join(RUN_SCOPES)})")
-        self._detector.load()
+        self.load_models(channel)
         info = self._detector.get_model_info()
         thresholds = {
             "default": info.confidence_threshold,
-            "classes": {c.class_id: c.min_confidence for c in self._config.classes.values()
-                        if c.min_confidence is not None},
+            "classes": {c.class_id: c.min_confidence_for(channel) for c in self._config.classes.values()
+                        if c.min_confidence_for(channel) is not None},
         }
         template = SuggestionRun(
             run_id="",
@@ -1211,6 +1281,7 @@ class LabelService:
             config=self._config.record(),
             thresholds=thresholds,
             scope=scope,
+            attributes=self._attribute_record(channel),
         )
         active = _ActiveRun(template, {})
         if isinstance(self._source, Collection):
@@ -1276,8 +1347,11 @@ class LabelService:
 
         The image is read through the open source and detected at the run's thresholds:
         the detector runs at the lowest one, then each class keeps the boxes at or above
-        its ``min_confidence`` (the detector default for the others). A box touching
-        the image border gets ``truncation``. Each new suggestion is:
+        its ``min_confidence`` on the run's channel (the detector default for the others). A box touching
+        the image border gets ``truncation``. When the run has an attribute model, it fills
+        the attributes the schema suggests on the channel that the detector left empty
+        (_guess_attributes), with their probabilities in ``attribute_scores``. Each new
+        suggestion is:
 
         - REJECTED when it matches a rejection remembered from an earlier run (same
           class, IoU >= ``suggestion_match_iou``); it replaces that rejection;
@@ -1314,6 +1388,14 @@ class LabelService:
         default = run.thresholds["default"]
         class_minimums = run.thresholds["classes"]
         detections = self._detector.detect(image, min([default, *class_minimums.values()]))
+        candidates = [
+            s for s in (detection_to_suggestion(d, self._class_mapper, suggestion_id=0) for d in detections)
+            if s is not None and s.score >= class_minimums.get(s.class_id, default)
+        ]
+        guesses = self._guess_attributes(image, channel, [(s.class_id, s.bbox, s.attributes) for s in candidates])
+        for candidate, guess in zip(candidates, guesses):
+            candidate.attributes.update({name: g.value for name, g in guess.items()})
+            candidate.attribute_scores = {name: g.probability for name, g in guess.items()}
         dataset_run_id = self._dataset_run_id(active, key)
 
         def apply(stored: ImageSuggestions) -> None:
@@ -1324,10 +1406,8 @@ class LabelService:
             reclassified = [s for s in remembered if s.status in PROMOTED_STATUSES]
             current = ChannelSuggestions(run=dataset_run_id, next_id=previous.next_id if previous else 1)
             fresh: List[Suggestion] = []
-            for detection in detections:
-                suggestion = detection_to_suggestion(detection, self._class_mapper, suggestion_id=current.next_id)
-                if suggestion is None or suggestion.score < class_minimums.get(suggestion.class_id, default):
-                    continue
+            for candidate in candidates:
+                suggestion = dataclasses.replace(copy.deepcopy(candidate), suggestion_id=current.next_id)
                 current.next_id += 1
                 if not suggestion.attributes.get("truncation") and bbox_touches_edge(suggestion.bbox):
                     suggestion.attributes["truncation"] = True
@@ -1372,13 +1452,120 @@ class LabelService:
         return result
 
     def _check_run_matches(self, run_id: str, run: SuggestionRun) -> None:
-        """Raise RuntimeError unless the loaded detector and schema are the ones *run* records."""
+        """Raise RuntimeError unless the loaded detector, schema and attribute model are the
+        ones *run* records."""
         if self._detector is None or self._config is None:
             raise RuntimeError(f"Run {run_id} needs its detector and schema loaded")
         info = self._detector.get_model_info()
         if ((run.model["key"], run.model["revision"]) != (info.key, info.revision)
-                or run.config["sha256"] != self._config.sha256):
-            raise RuntimeError(f"Run {run_id} was begun with another detector or schema: begin a new run")
+                or run.config["sha256"] != self._config.sha256
+                or run.attributes != self._attribute_record(run.channel)):
+            raise RuntimeError(f"Run {run_id} was begun with another detector, attribute model or schema: "
+                               "begin a new run")
+
+    def _guess_attributes(
+        self, image: np.ndarray, channel: str, boxes: Sequence[Tuple[str, BBox, Mapping[str, Any]]],
+    ) -> List[Dict[str, AttributeGuess]]:
+        """The attribute values the attribute model suggests for each box (class id, bbox,
+        current attributes), in order: for the attributes of its class that the schema
+        suggests on *channel* (_attribute_rules), only those the box has no value for, and
+        only when the box is at least ``min_height`` pixels high; a value is kept when its
+        probability reaches ``min_probability``. All empty without an attribute model."""
+        rules = self._attribute_rules(channel)
+        image_height = image.shape[0]
+        queries = []  # (index of the box, its attributes to classify)
+        for index, (class_id, bbox, current) in enumerate(boxes):
+            wanted = {name: rule for name, rule in rules.get(class_id, {}).items()
+                      if current.get(name) is None and bbox[3] * image_height >= rule.min_height}
+            if wanted:
+                queries.append((index, wanted))
+        guesses: List[Dict[str, AttributeGuess]] = [{} for _ in boxes]
+        if not queries:
+            return guesses
+        results = self._attribute_model.classify(image, channel, [(boxes[i][1], wanted) for i, wanted in queries])
+        for (index, wanted), result in zip(queries, results):
+            guesses[index] = {name: guess for name, guess in result.items()
+                              if guess.probability >= wanted[name].min_probability}
+        return guesses
+
+    def has_attributes_to_suggest(self, image_base: str, channel: str) -> bool:
+        """True when a label of the image channel has no value for an attribute the schema
+        suggests on *channel* (its height is not checked); False without an attribute model
+        or when the label file cannot be read (logged by LabelStorage)."""
+        return self._missing_attributes(self.annotations(image_base, channel), channel)
+
+    def _missing_attributes(self, annotations: Sequence[Annotation], channel: str) -> bool:
+        """True when one of *annotations* lacks a value for an attribute the schema suggests
+        on *channel* (_attribute_rules)."""
+        rules = self._attribute_rules(channel)
+        return any(ann.attributes.get(name) is None
+                   for ann in annotations for name in rules.get(ann.class_id, {}))
+
+    def suggest_label_attributes(self, image_base: str, channel: str) -> int:
+        """Fill the empty attributes of an image channel's labels that the attribute model
+        suggests (_guess_attributes); return how many labels changed (one write).
+
+        A value a person or a machine already set is never changed. The filled keys join
+        ``suggested_attrs`` (unconfirmed until a person reviews them), and each changed
+        label gets a ``modified`` stamp (origin attribute-model) and
+        ``provenance.attributes``: the model, each value it suggested with its probability,
+        and when (added to what it had from the same model and weights, else replacing it).
+
+        The model runs on the labels as read first, outside the file's lock; the values
+        are then written through LabelStorage.update, which reads the file again: a label
+        a person removed, moved or gave another class meanwhile gets nothing, and their
+        change is kept. The image is read only when a label has an attribute to fill.
+        Boxes and classes do not change, so suggestion coverage stays as it is.
+
+        Raises:
+            RuntimeError: no attribute model or schema.
+            ValueError: the image cannot be read.
+            LabelFileError: the label file cannot be read (nothing is written).
+        """
+        if self._attribute_model is None or self._config is None:
+            raise RuntimeError("Suggesting attributes needs an attribute model and a label schema")
+        storage, local_base = self._route(image_base)
+        annotations = list(storage.load(channel, local_base).annotations)
+        if not self._missing_attributes(annotations, channel):
+            return 0
+        image = self._source.read_image(image_base, channel)
+        if image is None:
+            raise ValueError(f"No readable {channel} image for {image_base}")
+        guesses = self._guess_attributes(image, channel, [(a.class_id, a.bbox, a.attributes) for a in annotations])
+        # What each label was when the model saw it, and what it suggested for it
+        proposed = {ann.annotation_id: ((ann.class_id, tuple(ann.bbox)), guess)
+                    for ann, guess in zip(annotations, guesses) if guess}
+        if not proposed:
+            return 0
+        record, at = self._attribute_model.record(), now_iso()
+        changed: List[int] = []
+
+        def apply(labels: ImageLabels) -> bool:
+            for ann in labels.annotations:
+                seen, guess = proposed.get(ann.annotation_id, (None, None))
+                if guess is None or seen != (ann.class_id, tuple(ann.bbox)):
+                    continue  # removed, moved or reclassified since the model saw it
+                filled = {name: g for name, g in guess.items() if ann.attributes.get(name) is None}
+                if not filled:
+                    continue
+                ann.attributes.update({name: g.value for name, g in filled.items()})
+                ann.suggested_attrs = sorted(set(ann.suggested_attrs) | set(filled))
+                previous = ann.provenance.attributes
+                same_model = previous is not None and (previous.model.get("key"), previous.model.get("revision")) \
+                    == (record["key"], record["revision"])
+                values = dict(previous.values) if same_model else {}
+                scores = dict(previous.scores) if same_model else {}
+                values.update({name: g.value for name, g in filled.items()})
+                scores.update({name: g.probability for name, g in filled.items()})
+                ann.provenance.attributes = AttributeOrigin(model=dict(record), values=values, scores=scores, at=at)
+                ann.provenance.modified = stamp(ORIGIN_ATTRIBUTE_MODEL)
+                changed.append(ann.annotation_id)
+            return bool(changed)
+
+        storage.update(channel, local_base, apply)
+        if changed:
+            log_debug(f"Attributes suggested for {len(changed)} label(s) of {channel}:{image_base}", "LABELS")
+        return len(changed)
 
     # =========================================================================
     # Statistics

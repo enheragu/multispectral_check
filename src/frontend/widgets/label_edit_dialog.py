@@ -582,8 +582,8 @@ class LabelEditDialog(QDialog):
                 )
                 self._add_flagged_row(attr_name, f"\u26a0 {label_text}", widget, self._CONFLICT_BG, tip)
             elif own_class and attr_name in self._suggested_keys:
-                tip = "Suggested automatically (detector or adjacent frame). Verify and correct it if needed."
-                self._add_flagged_row(attr_name, label_text, widget, self._SUGGESTED_BG, tip)
+                self._add_flagged_row(attr_name, label_text, widget, self._SUGGESTED_BG,
+                                      self._suggested_tip(attr_name))
             else:
                 self._class_attrs_layout.addRow(label_text, widget)
             self._class_attr_widgets[attr_name] = widget
@@ -594,6 +594,15 @@ class LabelEditDialog(QDialog):
 
         # Connect change signals for suggested fields — after population to avoid spurious clears
         self._connect_suggestion_signals()
+
+    def _suggested_tip(self, attr_name: str) -> str:
+        """Tooltip of a suggested attribute: the attribute model and its probability when the
+        model suggested this value (provenance.attributes), else detector or adjacent frame."""
+        origin = self.annotation.provenance.attributes if self.annotation else None
+        if origin is not None and attr_name in origin.scores:
+            return (f"Suggested by the attribute model {origin.model.get('key')} "
+                    f"(probability {origin.scores[attr_name]:.2f}). Verify and correct it if needed.")
+        return "Suggested automatically (detector or adjacent frame). Verify and correct it if needed."
 
     def _add_flagged_row(
         self, key: str, label_text: str, widget: QWidget, background: str, tip: str,

@@ -28,6 +28,13 @@ Source of Truth:
     version, time), and the read cache is checked against the file's stamp (inode,
     mtime, size), so a file rewritten by another program is read again.
 
+Concurrency:
+    Every write holds the file's process-wide lock (yaml_utils.file_lock), and add,
+    remove, clear and update read and write under it, across every LabelStorage of the
+    process. A background job that changes labels (LabelService.suggest_label_attributes)
+    uses update(), so a person's change made in between is never overwritten. Exclusion
+    between processes comes from the per-dataset lock (dataset_lock).
+
     A label file that exists but cannot be read raises LabelFileError on every access,
     so a later change never overwrites it with what little the app could make of it.
 """
@@ -38,7 +45,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from common.log_utils import log_debug, log_error
 from common.provenance import now_iso
-from common.yaml_utils import YamlReadError, file_stamp, load_yaml, save_yaml, yaml_bases
+from common.yaml_utils import YamlReadError, file_lock, file_stamp, load_yaml, save_yaml, yaml_bases
 from config import APP_VERSION, get_config
 
 from backend.services.labels.label_summary_derivation import invalidate_labels_summary_cache
@@ -85,7 +92,8 @@ def read_label_file(path: Path) -> Optional[ImageLabels]:
 class LabelStorage:
     """Reads and writes the label files of a single dataset, addressed by annotation id.
 
-    Thread Safety: NOT thread-safe. Use from main thread only.
+    Thread Safety: one instance per thread (its read cache is not shared); writes to one
+    file from several instances are serialised by the file's lock (module docstring).
     """
 
     def __init__(
@@ -154,29 +162,50 @@ class LabelStorage:
 
     def add(self, channel: str, base: str, ann: Annotation) -> int:
         """Add an annotation, write it and return its id."""
-        labels = self.load(channel, base)
-        ann_id = labels.add_annotation(ann)
-        self.write(channel, base, labels)
+        with file_lock(self.label_path(channel, base)):
+            labels = self.load(channel, base)
+            ann_id = labels.add_annotation(ann)
+            self.write(channel, base, labels)
         return ann_id
 
     def remove(self, channel: str, base: str, ann_id: int) -> Optional[Annotation]:
         """Remove an annotation by id; return it, or None when no annotation has the id."""
-        labels = self.load(channel, base)
-        ann = labels.get_annotation(ann_id)
-        if ann is None:
-            return None
-        labels.remove_annotation(ann_id)
-        self.write(channel, base, labels)
+        with file_lock(self.label_path(channel, base)):
+            labels = self.load(channel, base)
+            ann = labels.get_annotation(ann_id)
+            if ann is None:
+                return None
+            labels.remove_annotation(ann_id)
+            self.write(channel, base, labels)
         return ann
 
     def clear(self, channel: str, base: str) -> int:
         """Remove every annotation of an image; return how many."""
-        labels = self.load(channel, base)
-        count = len(labels.annotations)
-        labels.annotations.clear()
-        if count:
-            self.write(channel, base, labels)
+        with file_lock(self.label_path(channel, base)):
+            labels = self.load(channel, base)
+            count = len(labels.annotations)
+            labels.annotations.clear()
+            if count:
+                self.write(channel, base, labels)
         return count
+
+    def update(self, channel: str, base: str, fn: Callable[[ImageLabels], bool]) -> bool:
+        """Read the image's labels as they are on disk now, apply *fn* and write them when it
+        returns True, all under the file's lock; return what *fn* returned.
+
+        *fn* changes the labels it receives in place. A change another thread wrote before
+        the lock is taken is read and kept.
+
+        Raises:
+            LabelFileError: the file cannot be read (nothing is written).
+            OSError: the file could not be written.
+        """
+        with file_lock(self.label_path(channel, base)):
+            labels = self.load(channel, base)
+            changed = fn(labels)
+            if changed:
+                self.write(channel, base, labels)
+        return changed
 
     def write(self, channel: str, base: str, labels: ImageLabels) -> None:
         """Write *labels* to the image's label file, header included.
@@ -193,6 +222,12 @@ class LabelStorage:
         path = self.label_path(channel, base)
         labels.channel = channel
         labels.image_file = self._image_file(channel, base)
+        with file_lock(path):
+            self._save(key, path, labels)
+        invalidate_labels_summary_cache(self.dataset_path)
+
+    def _save(self, key: Tuple[str, str], path: Path, labels: ImageLabels) -> None:
+        """Write or delete the file of *labels* and cache what was written (write())."""
         try:
             if labels.annotations:
                 labels.app_version = APP_VERSION
@@ -212,7 +247,6 @@ class LabelStorage:
             self._cache[key] = (_UNSAVED, labels)
             raise
         self._cache[key] = (file_stamp(path), labels)
-        invalidate_labels_summary_cache(self.dataset_path)
 
     def _image_file(self, channel: str, base: str) -> str:
         """Image of the label file, relative to the dataset root; "" when the loader cannot tell."""

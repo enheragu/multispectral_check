@@ -14,9 +14,23 @@
 #                   Short, concrete nouns work best; aliases are only for typing the
 #                   class name by hand and are not sent to the detector.
 #   min_confidence  Minimum detection score for the class (may be lower or higher
-#                   than the detector default).
+#                   than the detector default): one number for both channels, or one
+#                   per channel ({visible: x, lwir: y}). A channel left out uses the
+#                   detector default.
+#
+# Per-attribute key used by automatic labelling (enum attributes only):
+#   suggest         How the attribute model (SigLIP 2) suggests the attribute:
+#                   phrases (option -> text the box crop is compared with), channels,
+#                   min_probability (of the most likely option) and min_height (box
+#                   height in pixels). Only empty attributes are filled, as suggested
+#                   values a person has to confirm.
+#
+# The thresholds and the suggest rules come from the December 2026 audit of DatasetUMH
+# against its manual labels, giving priority to precision: a missing box or attribute is
+# found in review, a wrong one is worse. Activity is not suggested (standing and walking
+# need several frames), and nothing is suggested in LWIR (gender fails there).
 
-schema_version: "2.0.1"
+schema_version: "2.1.0"
 
 dataset_meta:
   name: multispectral_urban_dataset
@@ -53,14 +67,27 @@ classes:
     group: dynamic
     aliases: [pedestrian, human]
     prompt: [person]
-    min_confidence: 0.26
+    min_confidence: {visible: 0.30, lwir: 0.35}
     attributes:
       role:
         type: enum
         options: [pedestrian, rider, worker]
+        suggest:
+          phrases:
+            pedestrian: a pedestrian
+            rider: a person riding a bicycle or a scooter
+            worker: a worker wearing a high-visibility vest
+          channels: [visible]
+          min_probability: 0.95
+          min_height: 64
       age_group:
         type: enum
         options: [adult, child]
+        suggest:
+          phrases: {adult: an adult, child: a child}
+          channels: [visible]
+          min_probability: 0.95
+          min_height: 128
       activity:
         type: enum
         options: [standing, walking, running, sitting, lying, cycling, riding]
@@ -68,6 +95,11 @@ classes:
       perceived_gender:
         type: enum
         options: [male, female, unknown]
+        suggest:
+          phrases: {male: a man, female: a woman}
+          channels: [visible]
+          min_probability: 0.95
+          min_height: 64
 
   - id: 2
     name: car
@@ -147,7 +179,7 @@ classes:
     group: dynamic
     aliases: [dog, cat, bird]
     prompt: [dog, cat]
-    min_confidence: 0.35
+    min_confidence: {visible: 0.35, lwir: 0.45}
     attributes:
       type:
         type: enum
@@ -208,7 +240,7 @@ classes:
     # Street lamps are labelled by hand only: the detector boxed whole rows of poles and trees,
     # and the extra phrase lowered the scores of every other class.
     prompt: [bench, trash can]
-    min_confidence: 0.25
+    min_confidence: 0.30
     attributes:
       type:
         type: enum

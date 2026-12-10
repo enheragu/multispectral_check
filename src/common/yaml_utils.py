@@ -164,6 +164,24 @@ def load_yaml(file_path: Union[str, Path], *, raw: bool = False, strict: bool = 
     return {}
 
 
+# One lock per file (resolved path), shared by every reader and writer of the process.
+# Entries are never removed: a lock is a few bytes and a dataset has a bounded number of files.
+_FILE_LOCKS: Dict[Path, threading.RLock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def file_lock(path: Union[str, Path]) -> threading.RLock:
+    """The process-wide lock of the file at *path* (reentrant). Whoever reads, changes and
+    writes a file that several threads write (a suggestion file, a run registry, a label
+    file) holds it throughout, so no change made in between is lost."""
+    key = Path(path).resolve()
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = _FILE_LOCKS[key] = threading.RLock()
+        return lock
+
+
 def file_stamp(file_path: Union[str, Path]) -> Optional[Tuple[int, int, int]]:
     """Return ``(st_ino, st_mtime_ns, st_size)`` of a file, or None when it does not exist.
 

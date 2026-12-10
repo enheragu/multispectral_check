@@ -233,7 +233,10 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
                 "Configure model…",
                 "Choose the detection model for automatic labeling from a list of six. The list has "
                 "Grounding DINO (base or tiny), YOLO26 (large or small), a custom YOLO .pt file, "
-                "and an ensemble of Grounding DINO and YOLO26. Only the custom model asks for a file.",
+                "and an ensemble of Grounding DINO and YOLO26. Only the custom model asks for a file. "
+                "'Suggest attributes with SigLIP 2' (recommended, on by default) also suggests the "
+                "attribute values that the labels YAML defines with 'suggest'. Without a usable GPU, "
+                "the app says why and asks before running the models on the CPU.",
             ),
             (
                 "Configure labels YAML…",
@@ -258,6 +261,13 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
                 "without suggestions, with suggestions from another model or labels YAML, or all. "
                 "It runs in the background: the cancel button stops it, and each image is redrawn "
                 "as it is done. scripts/autolabel_cli.py does the same from the terminal.",
+            ),
+            (
+                "Suggest attributes for labels…",
+                "Fill the empty attributes of the labels already there, on the detection channel, with "
+                "SigLIP 2. Nothing is detected and no box changes. A value is filled only when the "
+                "model is sure, and stays highlighted as suggested until you confirm it. It runs in "
+                "the background like Run labelling on dataset…",
             ),
             (
                 "Clear labels for current",
