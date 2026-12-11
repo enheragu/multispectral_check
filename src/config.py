@@ -13,7 +13,7 @@ from typing import Tuple
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 APP_NAME = "Multispectral Dataset Viewer"
-APP_VERSION = "0.12.3"
+APP_VERSION = "0.12.4"
 APP_DESCRIPTION = "GUI for multispectral dataset review, calibration, and labelling."
 SUPPORT_EMAIL = "e.heredia@umh.es"
 REPO_URL = "https://github.com/enheragu/multispectral_check"
