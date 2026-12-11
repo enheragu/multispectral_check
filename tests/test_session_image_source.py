@@ -150,9 +150,11 @@ def test_apply_methods_only_mark_and_keep_the_reason_counts(collection, monkeypa
     import backend.services.dataset_session as dataset_session_mod
 
     session = _collection_session(collection)
+    session.state.remove_marks(REASON_MISSING_PAIR)  # dsB/b1, tagged when the collection opened
     assert session.state.set_mark_reason("dsB/b2", REASON_USER, REASON_USER)
+    found = {"dsA/a1": "blurry", "dsB/b2": "motion"}
     monkeypatch.setattr(dataset_session_mod, "classify_quality",
-                        lambda records: {"dsA/a1": "blurry", "dsB/b2": "motion"})
+                        lambda records: {r.base: found[r.base] for r in records if r.base in found})
 
     assert session.apply_quality_marks([QualityRecord("dsA/a1", None, None)], stamp(sweep_origin("quality"))) == (1, 0)
     assert session.apply_pattern_matches({"dsB/b1": "logo.png", "dsB/b2": "logo.png"},
@@ -175,5 +177,5 @@ def test_duplicate_sweep_keeps_the_reason_counts(tmp_path):
 
     assert session.run_duplicate_sweep() == 1
     kept, rebuilt = _counts_after_rebuild(session)
-    assert kept == rebuilt == {"duplicate": 2}
+    assert kept == rebuilt == {"duplicate": 1}  # d2; d1, the first copy, is kept
     assert session.state.cache_data["sweep_flags"]["duplicates"] is True

@@ -12,7 +12,7 @@ stopped it.
 """
 from __future__ import annotations
 
-from typing import Callable, ClassVar, Optional, Set
+from typing import Callable, ClassVar, List, Optional, Set
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
@@ -103,8 +103,9 @@ class PairSweepManager(QObject):
         """Report that the images of *base* could not be read."""
         raise NotImplementedError
 
-    def _sweep_ended(self, incomplete: Optional[str]) -> None:
-        """Every queued image got its result; *incomplete* summarizes the failed images (None if none)."""
+    def _sweep_ended(self, incomplete: Optional[str], failed: List[str]) -> None:
+        """Every queued image got its result; *incomplete* summarizes the *failed* images
+        (None if none)."""
         raise NotImplementedError
 
     def _has_result(self, base: str) -> bool:  # noqa: ARG002
@@ -235,7 +236,8 @@ class PairSweepManager(QObject):
         """Every queued image of a sweep over *total* images got its result."""
         failed = list(self._failed)
         self._failed.clear()
-        self._sweep_ended(incomplete_sweep_message(failed, total, sweep=self.sweep_name) if failed else None)
+        self._sweep_ended(incomplete_sweep_message(failed, total, sweep=self.sweep_name) if failed else None,
+                          failed)
 
     # Signal handlers -------------------------------------------
     # Each result is applied before the job is finalized: finalizing the last job ends the

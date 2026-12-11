@@ -2,10 +2,12 @@
 
 Each signature task reads its images through the source captured when it was scheduled (the
 collection for namespaced bases), a base is compared with the bases of the same collection
-child within the duplicate window, whatever order the results arrive in, and the 'duplicates'
-sweep flag is recorded only for a sweep in which every image was processed: a cancelled sweep,
-or one where an image fails (including a file that exists but cannot be decoded), leaves it
-unset. The session sweep skips a failed image and keeps, and saves, the marks of the others.
+child within the duplicate window, whatever order the results arrive in, only the later image
+of a duplicate pair is marked (the first copy is kept), and the 'duplicates' sweep flag is
+recorded only for a sweep in which every image was processed: a cancelled sweep, or one where
+an image fails (including a file that exists but cannot be decoded), leaves it unset (in a
+collection, the children gone through whole get it). The session sweep skips a failed image
+and keeps, and saves, the marks of the others.
 """
 import threading
 import time
@@ -92,16 +94,13 @@ def test_collection_gui_sweep_marks_duplicates_within_one_child(collection, monk
         assert sorted(signatures) == ["a/f1", "a/f2", "a/f3", "b/g1", "b/g2"]
         assert all(bucket["lwir"] and bucket["visible"] for bucket in signatures.values())
         marks = viewer.session.state.cache_data["marks"]
-        assert {b: e["reason"] for b, e in marks.items()} == {
-            "a/f1": REASON_DUPLICATE,
-            "a/f2": REASON_DUPLICATE,
-        }
+        assert {b: e["reason"] for b, e in marks.items()} == {"a/f2": REASON_DUPLICATE}  # a/f1 kept
     finally:
         vh.close_viewer(viewer)
 
     # The completed sweep reached every child, with the marks of its own images, without errors
     assert errors == []
-    assert vh.saved_marks(collection / "a") == {"f1": REASON_DUPLICATE, "f2": REASON_DUPLICATE}
+    assert vh.saved_marks(collection / "a") == {"f2": REASON_DUPLICATE}
     assert vh.saved_marks(collection / "b") == {}
     assert vh.saved_sweep_flag(collection / "a") is True
     assert vh.saved_sweep_flag(collection / "b") is True
@@ -124,7 +123,7 @@ def test_cancelled_gui_sweep_leaves_the_flag_unset(collection, monkeypatch):
     assert vh.saved_sweep_flag(collection / "b") is False
 
 
-def test_gui_sweep_with_a_failed_image_leaves_the_flag_unset(collection, monkeypatch):
+def test_gui_sweep_with_a_failed_image_leaves_the_flag_of_its_child_unset(collection, monkeypatch):
     def failing_signature(path):
         if path is not None and Path(path).stem == "g1":
             raise OSError("unreadable image")
@@ -142,9 +141,10 @@ def test_gui_sweep_with_a_failed_image_leaves_the_flag_unset(collection, monkeyp
     finally:
         vh.close_viewer(viewer)
 
-    # The images that did get their signatures are still marked
-    assert vh.saved_marks(collection / "a") == {"f1": REASON_DUPLICATE, "f2": REASON_DUPLICATE}
-    assert vh.saved_sweep_flag(collection / "a") is False
+    # The images that did get their signatures are still marked, and the child gone through
+    # whole records the sweep
+    assert vh.saved_marks(collection / "a") == {"f2": REASON_DUPLICATE}
+    assert vh.saved_sweep_flag(collection / "a") is True
     assert vh.saved_sweep_flag(collection / "b") is False
 
 
@@ -176,10 +176,7 @@ def test_gui_sweep_finds_a_pair_whose_earlier_frame_finishes_last(collection, mo
         assert _run_gui_sweep(viewer, on_ready=on_ready, max_inflight=4) == ["completed"]
         assert applied.index("a/f2") < applied.index("a/f1")
         marks = viewer.session.state.cache_data["marks"]
-        assert {b: e["reason"] for b, e in marks.items()} == {
-            "a/f1": REASON_DUPLICATE,
-            "a/f2": REASON_DUPLICATE,
-        }
+        assert {b: e["reason"] for b, e in marks.items()} == {"a/f2": REASON_DUPLICATE}
     finally:
         f2_emitted.set()
         vh.close_viewer(viewer)
@@ -194,10 +191,7 @@ def test_apply_order_does_not_change_the_pairs_found(collection, monkeypatch):
         sig = _fake_signature(Path(bases[idx]))
         session.apply_signatures(idx, sig, sig, stamp(sweep_origin("duplicates")))
     marks = session.state.cache_data["marks"]
-    assert {b: e["reason"] for b, e in marks.items()} == {
-        "a/f1": REASON_DUPLICATE,
-        "a/f2": REASON_DUPLICATE,
-    }
+    assert {b: e["reason"] for b, e in marks.items()} == {"a/f2": REASON_DUPLICATE}  # the later one
 
 
 def _dataset_with_corrupt_and_missing_images(root: Path) -> Path:
@@ -223,7 +217,7 @@ def test_session_sweep_fails_on_an_undecodable_image_but_not_on_a_missing_one(tm
     # The marks found in the other images are kept and saved
     assert session.cache_dirty
     write_cache_payload(session.snapshot_cache_payload())
-    assert vh.saved_marks(ds) == {"b1": REASON_DUPLICATE, "b3": REASON_DUPLICATE, "orphan": REASON_MISSING_PAIR}
+    assert vh.saved_marks(ds) == {"b3": REASON_DUPLICATE, "orphan": REASON_MISSING_PAIR}
     assert vh.saved_sweep_flag(ds) is False
 
     # Without the corrupt file, the missing visible image of 'orphan' is no failure
@@ -265,15 +259,12 @@ def test_session_sweep_on_a_collection(collection, monkeypatch):
     assert session.state.cache_data["sweep_flags"]["duplicates"] is False
 
     # Complete: same-child duplicates only, and the flag reaches every child
-    assert session.run_duplicate_sweep() == 1  # a/f2, marked with a/f1
+    assert session.run_duplicate_sweep() == 1  # a/f2, a copy of a/f1 (kept)
     marks = session.state.cache_data["marks"]
-    assert {b: e["reason"] for b, e in marks.items()} == {
-        "a/f1": REASON_DUPLICATE,
-        "a/f2": REASON_DUPLICATE,
-    }
+    assert {b: e["reason"] for b, e in marks.items()} == {"a/f2": REASON_DUPLICATE}
     assert session.state.cache_data["sweep_flags"]["duplicates"] is True
     session.distribute_to_children()  # a collection writes its children
-    assert vh.saved_marks(collection / "a") == {"f1": REASON_DUPLICATE, "f2": REASON_DUPLICATE}
+    assert vh.saved_marks(collection / "a") == {"f2": REASON_DUPLICATE}
     assert vh.saved_marks(collection / "b") == {}
     assert vh.saved_sweep_flag(collection / "a") is True
     assert vh.saved_sweep_flag(collection / "b") is True
@@ -319,7 +310,7 @@ def test_base_with_a_dot_is_compared_and_shows_its_reprojection_error(tmp_path, 
     assert session.load(ds)
 
     assert session.run_duplicate_sweep() == 1
-    assert session.state.get_mark_reason("1733412345.023456") == REASON_DUPLICATE
+    assert session.state.get_mark_reason("1733412345.023456") is None  # the first copy, kept
     assert session.state.get_mark_reason("1733412345.123456") == REASON_DUPLICATE
 
     # The overlay shows the error read for this base (explicit keys, not a dotted path).
@@ -370,7 +361,7 @@ def test_sweep_flag_survives_an_older_background_flush(tmp_path, monkeypatch):
         viewer._dispatch_cache_flush(stale)
         QTimer.singleShot(200, gate.set)
 
-        viewer._handle_signature_sweep_completed()
+        viewer.signature_manager._sweep_ended(None, [])  # a sweep ends: recorded, then saved
         gate.set()
         vh.wait_for_workers()
         assert vh.saved_sweep_flag(ds) is True

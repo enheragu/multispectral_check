@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
 from backend.dataset_layout import discover_workspace, is_dataset_dir
 from backend.services.cache_service import SAVE_UNREADABLE, SAVE_WRITTEN
 from backend.services.dataset_handler import DatasetHandler
+from backend.services.batch_operations import BatchSweepResult, SweepConfig, SweepResult
 from backend.services.dataset_session import (SKIPPED, DatasetSession, DatasetsWriteOutcome,
                                               DatasetWriteOutcome, DatasetWriteStatus,
                                               write_dataset)
@@ -42,6 +43,7 @@ from common.log_utils import (is_debug_enabled, log_debug, log_error, log_info, 
                               log_warning)
 from common.ui_messages import (OP_WORKSPACE_RESET, OP_WORKSPACE_RESET_SELECTED, OP_WORKSPACE_SWEEP,
                                 dataset_display_name, dataset_skipped_label, lock_unavailable_message,
+                                no_pattern_templates_message,
                                 note_kept_message, note_not_saved_message, note_unreadable_message,
                                 reset_left_in_trash_message, reset_warning_message)
 from config import REPO_URL, get_config
@@ -97,10 +99,10 @@ class _LabelsTotalsWorker(QRunnable):
 
 class _SweepSignals(QObject):
     progress = pyqtSignal(int, int, str)
-    # total, restored, deleted, duplicates, blurry, motion, patterns, one "dataset: error"
-    # line per dataset whose sweeps failed or were incomplete, and the DatasetsWriteOutcome
-    # of the datasets written, skipped (locked) or not saved
-    finished = pyqtSignal(int, int, int, int, int, int, int, list, object)
+    # The BatchSweepResult (counts, the datasets whose sweeps failed or were incomplete, notes
+    # about the run) and the DatasetsWriteOutcome of the datasets written, skipped (locked)
+    # or not saved
+    finished = pyqtSignal(object, object)
     failed = pyqtSignal(str)
 
 
@@ -163,15 +165,13 @@ class _WorkspaceSweepWorker(QRunnable):
             log_error(f"Workspace sweep failed:\n{traceback.format_exc()}", "WorkspaceSweep")
             try:
                 self.signals.failed.emit(str(exc))
-                self.signals.finished.emit(0, 0, 0, 0, 0, 0, 0, [], DatasetsWriteOutcome())
+                self.signals.finished.emit(BatchSweepResult(), DatasetsWriteOutcome())
             except RuntimeError:
                 pass
 
     def _sweep(self) -> None:
         """Execute sweep across workspace using batch_operations module."""
-        from backend.services.batch_operations import (
-            SweepConfig, run_sweeps_on_session, BatchSweepResult
-        )
+        from backend.services.batch_operations import run_sweeps_on_session
 
         sweep_start = time.perf_counter()
         layout = discover_workspace(self.workspace_dir)
@@ -180,7 +180,7 @@ class _WorkspaceSweepWorker(QRunnable):
         total_datasets = len(dataset_paths)
         if total_datasets == 0:
             try:
-                self.signals.finished.emit(0, 0, 0, 0, 0, 0, 0, [], DatasetsWriteOutcome())
+                self.signals.finished.emit(BatchSweepResult(), DatasetsWriteOutcome())
             except RuntimeError:
                 pass
             return
@@ -205,20 +205,17 @@ class _WorkspaceSweepWorker(QRunnable):
 
         # Aggregate results
         batch_result = BatchSweepResult(total_datasets=total_datasets)
+        if self.run_patterns and not matcher.has_patterns:
+            batch_result.notes.append(f"Pattern sweep not run: {no_pattern_templates_message(Path(cfg.patterns_dir))}.")
 
         # Thread-safe progress tracking
         progress_lock = Lock()
         datasets_completed = 0
         writes = DatasetsWriteOutcome()  # written, skipped (locked) and not saved datasets
 
-        # Dataset path to collection name, for the "collection/dataset" bar labels
-        dataset_to_collection: Dict[Path, str] = {
-            child: name for name, children in layout.collections.items() for child in children
-        }
-
         def dataset_label(path: Path) -> str:
-            collection_name = dataset_to_collection.get(path)
-            return f"{collection_name}/{path.name}" if collection_name else path.name
+            """The dataset's place in the workspace ("collection/dataset"), as the skip reports name it."""
+            return dataset_display_name(path, self.workspace_dir)
 
         max_workers = get_thread_pool_manager().limits.workspace_scan
 
@@ -235,7 +232,7 @@ class _WorkspaceSweepWorker(QRunnable):
             if self._cancelled:
                 return
 
-            results: List[BatchSweepResult] = []
+            results: List[SweepResult] = []
 
             def sweep(session: DatasetSession) -> int:
                 # Per-dataset bar on a free position, advanced per image by the sweeps
@@ -245,11 +242,31 @@ class _WorkspaceSweepWorker(QRunnable):
                         config,
                         cancel_check=lambda: self._cancelled,
                         reporter=reporter,
+                        name=dataset_label(path),
                     ))
                 # Saved whenever the sweep (or loading) changed the state, its sweep flags included
                 return 1 if session.cache_dirty else 0
 
-            outcome = write_dataset(path, sweep, changes_not_saved=self.changes_not_saved)
+            try:
+                outcome = write_dataset(path, sweep, changes_not_saved=self.changes_not_saved)
+            except Exception as exc:  # noqa: BLE001 - one dataset's error does not stop the others
+                # Its load raised (the sweeps catch their own errors), or its save after the
+                # sweeps: named in the summary, with what the sweeps found
+                log_warning(f"Workspace sweep: {path} failed: {exc}", "WorkspaceSweep")
+                with progress_lock:
+                    if results:
+                        results[0].fail(f"not saved: {exc}")
+                        batch_result.add(results[0])
+                    else:
+                        batch_result.add_not_opened(dataset_label(path), str(exc))
+                    datasets_completed += 1
+                progress.advance()
+                try:
+                    self.signals.progress.emit(datasets_completed, total_datasets,
+                                               f"{dataset_label(path)}: failed")
+                except RuntimeError:
+                    pass
+                return
             if outcome.status is DatasetWriteStatus.WRITTEN:
                 coordinator.mark_dataset_dirty(path)
             with progress_lock:
@@ -261,9 +278,9 @@ class _WorkspaceSweepWorker(QRunnable):
 
             # Report progress to UI
             if results:
-                label = f"{path.name}: " + (", ".join(results[0].summary_parts()) or "ok")
+                label = f"{dataset_label(path)}: " + (", ".join(results[0].summary_parts()) or "ok")
             else:
-                label = dataset_skipped_label(path.name, outcome.status.value)
+                label = dataset_skipped_label(dataset_label(path), outcome.status.value)
             try:
                 self.signals.progress.emit(datasets_completed, total_datasets, label)
             except RuntimeError:
@@ -321,17 +338,7 @@ class _WorkspaceSweepWorker(QRunnable):
             log_warning(f"Failed to save workspace table: {e}", "WorkspaceSweep")
 
         try:
-            self.signals.finished.emit(
-                total_datasets,
-                batch_result.restored,
-                batch_result.deleted,
-                batch_result.duplicates,
-                batch_result.blurry,
-                batch_result.motion,
-                batch_result.patterns,
-                batch_result.failure_lines(),
-                writes,
-            )
+            self.signals.finished.emit(batch_result, writes)
         except RuntimeError:
             pass
 
@@ -1175,23 +1182,13 @@ class WorkspacePanel(QWidget):
             self._sweep_updater(idx, total)
         self.path_label.setText(f"Workspace: {self.workspace_dir}  ·  {label}")
 
-    def _handle_sweep_finished(
-        self,
-        total: int,
-        restored: int,
-        deleted: int,
-        duplicates: int,
-        blurry: int,
-        motion: int,
-        patterns: int,
-        failure_lines: List[str],
-        writes: DatasetsWriteOutcome,
-    ) -> None:
+    def _handle_sweep_finished(self, result: BatchSweepResult, writes: DatasetsWriteOutcome) -> None:
         # Mark sweep as finished
         self._sweep_in_progress = False
 
-        log_info(f"Sweep finished: total={total}, restored={restored}, "
-              f"deleted={deleted}, duplicates={duplicates}, blurry={blurry}, motion={motion}, patterns={patterns}", "WORKSPACE")
+        log_info(f"Sweep finished: datasets={result.total_datasets}, processed={result.processed}, "
+                 f"restored={result.restored}, deleted={result.deleted}, duplicates={result.duplicates}, "
+                 f"blurry={result.blurry}, motion={result.motion}, patterns={result.patterns}", "WORKSPACE")
 
         self._cleanup_sweep_state()
         token, self._sweep_token = self._sweep_token, None
@@ -1205,23 +1202,26 @@ class WorkspacePanel(QWidget):
             log_info("Sweep was cancelled, refreshing table...", "WORKSPACE")
             self._refresh()
             return
+        failure_lines = result.failure_lines()
         summary_lines = [
-            f"Processed {total} dataset(s).",
-            f"Restored: {restored}",
-            f"Deleted: {deleted}",
-            f"Duplicates: {duplicates}",
+            f"Processed {result.processed} dataset(s).",
+            f"Restored: {result.restored}",
+            f"Deleted: {result.deleted}",
+            f"Duplicates: {result.duplicates}",
         ]
-        if blurry or motion:
-            summary_lines.append(f"Blurry: {blurry}")
-            summary_lines.append(f"Motion: {motion}")
-        if patterns:
-            summary_lines.append(f"Patterns: {patterns}")
+        if result.blurry or result.motion:
+            summary_lines.append(f"Blurry: {result.blurry}")
+            summary_lines.append(f"Motion: {result.motion}")
+        if result.patterns:
+            summary_lines.append(f"Patterns: {result.patterns}")
+        summary_lines.extend(result.notes)
         if failure_lines:
             summary_lines.append("")
             summary_lines.append(f"Failed or incomplete: {len(failure_lines)} dataset(s)")
             summary_lines.extend(failure_lines)
         summary = writes.with_skipped("\n".join(summary_lines), self.workspace_dir, separator="\n\n")
-        show = QMessageBox.warning if failure_lines or writes.has_skipped() else QMessageBox.information
+        show = (QMessageBox.warning if failure_lines or result.notes or writes.has_skipped()
+                else QMessageBox.information)
         show(self, "Workspace sweep", summary)
         log_debug("Refreshing table after sweep...", "WORKSPACE")
         self._refresh()
@@ -1722,15 +1722,12 @@ class WorkspacePanel(QWidget):
         self._on_open(info)
 
     def _workspace_totals(self) -> WorkspaceDatasetInfo:
-        """Aggregate all dataset stats into workspace total using DatasetStats.merge()."""
+        """Aggregate all dataset stats into the workspace total (DatasetStats.combine)."""
         leaves = [info for info in self._infos if not info.is_collection]
 
         from backend.services.stats_manager import DatasetStats
-        total_stats = DatasetStats()
-        labels_total = 0
-        for info in leaves:
-            total_stats.merge(info.stats)
-            labels_total += info.labels_total
+        total_stats = DatasetStats.combine(info.stats for info in leaves)
+        labels_total = sum(info.labels_total for info in leaves)
 
         return WorkspaceDatasetInfo(
             name="Workspace total",

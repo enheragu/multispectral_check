@@ -114,8 +114,8 @@ def test_a_quality_sweep_shares_one_stamp_and_a_re_sweep_keeps_it(workspace, mon
     assert all(_marks(session)[base]["auto"] for base in ("b1", "b2", "b3"))
 
     _at(monkeypatch, LATE)
-    assert session.run_quality_sweep() == (0, 0)
-    assert [_marks(session)[base]["provenance"] for base in ("b1", "b2", "b3")] == stamps
+    assert session.run_quality_sweep() == (2, 1)  # the same candidates found again ...
+    assert [_marks(session)[base]["provenance"] for base in ("b1", "b2", "b3")] == stamps  # ... not re-stamped
 
 
 def test_the_gui_quality_sweep_marks_its_run_under_one_stamp(workspace, monkeypatch):
@@ -135,7 +135,7 @@ def test_the_gui_quality_sweep_marks_its_run_under_one_stamp(workspace, monkeypa
                                  progress_tracker=_Stub(), cancel_controller=_Stub(),
                                  task_id="test", max_inflight=8, timer_interval_ms=10)
     manager._records = [QualityRecord(base, None, None) for base in ("b1", "b2", "b3")]
-    manager._sweep_ended(None)
+    manager._sweep_ended(None, [])
 
     assert set(_marks(session)) == {"b1", "b3"}
     assert _marks(session)["b1"]["provenance"] == _marks(session)["b3"]["provenance"]
@@ -181,10 +181,10 @@ def test_a_gui_duplicate_sweep_shares_one_stamp_and_a_lone_scan_gets_its_own(wor
         _run_gui_duplicate_sweep(viewer)
 
         marks = viewer.state.cache_data["marks"]
-        assert set(marks) == {"b1", "b2", "b3", "b4"}
-        run_stamp = marks["b1"]["provenance"]
+        assert set(marks) == {"b2", "b4"}  # the first copies, b1 and b3, are kept
+        run_stamp = marks["b2"]["provenance"]
         assert run_stamp["origin"] == sweep_origin("duplicates") and run_stamp["at"] == EARLY
-        assert all(marks[base]["provenance"] == run_stamp for base in ("b2", "b3", "b4"))
+        assert marks["b4"]["provenance"] == run_stamp
 
         # Outside a sweep (an image scanned on navigation) each result gets a fresh stamp.
         _at(monkeypatch, LATE)

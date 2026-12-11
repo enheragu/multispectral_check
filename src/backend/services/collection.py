@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -86,7 +86,10 @@ class Collection:
         # of the child's saves (cache_service.SaveBase, save_dataset_cache_file).
         self._child_bases: Dict[str, SaveBase] = {}
 
-        # Sweep flags (aggregated with AND logic: all children must complete)
+        # Each child's own sweep flags (child key -> sweep -> done): read by
+        # aggregate_from_children, raised by record_sweep_done, written by distribute_to_children.
+        self._child_sweep_flags: Dict[str, Dict[str, bool]] = {}
+        # The collection's sweep flags, derived from the children's (_update_sweep_flags)
         self._sweep_flags: Dict[str, bool] = dict.fromkeys(SWEEP_TYPES, False)
 
     def discover_children(self) -> bool:
@@ -156,9 +159,7 @@ class Collection:
         self._calibration.clear()
         self._overrides.clear()
         self._child_bases.clear()
-
-        # Track sweep flags from all children (for AND logic)
-        children_sweep_flags: Dict[str, List[bool]] = {sweep: [] for sweep in SWEEP_TYPES}
+        self._child_sweep_flags.clear()
 
         # Aggregate from each child
         for child_key, child_dir in self._child_dirs.items():
@@ -180,20 +181,16 @@ class Collection:
                         self._calibration[namespaced_base(child_key, base)] = entry
                 self._overrides.update(namespaced_base(child_key, base) for base in child_cache["overrides"])
 
-                # Aggregate sweep flags
                 child_sweep_flags = child_cache.get('sweep_flags', {})
                 if isinstance(child_sweep_flags, dict):
-                    for sweep, flags in children_sweep_flags.items():
-                        flags.append(bool(child_sweep_flags.get(sweep, False)))
+                    self._child_sweep_flags[child_key] = {
+                        sweep: bool(child_sweep_flags.get(sweep, False)) for sweep in SWEEP_TYPES}
 
             except Exception as e:
                 log_error(f"Collection {self.name}: Failed to aggregate from child {child_key}: {e}", "COLLECTION")
                 continue
 
-        # Set collection sweep flags: ALL children must have completed (AND logic)
-        for sweep, flags in children_sweep_flags.items():
-            if flags:
-                self._sweep_flags[sweep] = all(flags)
+        self._update_sweep_flags()
 
         # Count auto marks from unified format
         auto_mark_count = sum(1 for entry in self._marks.values() if entry.get("auto"))
@@ -207,10 +204,29 @@ class Collection:
             "COLLECTION"
         )
 
+    def child_has_pairs(self, child_key: str) -> bool:
+        """True when the child has a pair outside its trash."""
+        return bool(self._child_loaders[child_key].image_bases)
+
+    def record_sweep_done(self, sweep_type: str, child_keys: Iterable[str]) -> None:
+        """Raise the flag of ``sweep_type`` in each child of ``child_keys`` (children swept
+        whole); distribute_to_children writes it into them."""
+        for child_key in child_keys:
+            self._child_sweep_flags.setdefault(child_key, dict.fromkeys(SWEEP_TYPES, False))[sweep_type] = True
+        self._update_sweep_flags()
+
+    def _update_sweep_flags(self) -> None:
+        """A sweep is done for the collection when every child with pairs did it. A child
+        with no pair left (all in its trash) is not counted, as a sweep never records itself
+        in a dataset without pairs; with no child left, no sweep is done."""
+        with_pairs = [self._child_sweep_flags.get(key, {}) for key in self._child_dirs
+                      if self.child_has_pairs(key)]
+        self._sweep_flags = {sweep: bool(with_pairs) and all(flags.get(sweep, False) for flags in with_pairs)
+                             for sweep in SWEEP_TYPES}
+
     def distribute_to_children(self, marks: Dict[str, Dict[str, Any]],
                                calibration: Dict[str, Dict[str, Any]],
                                overrides: Set[str],
-                               sweep_flags: Dict[str, bool],
                                corner_changes: Optional[Dict[Path, Dict[str, CornerChange]]] = None,
                                ) -> List[SaveOutcome]:
         """
@@ -220,8 +236,8 @@ class Collection:
         gets its own slice: its marks, calibration entries and overrides are replaced by the
         slice (entries verbatim; calibration entries in their persisted form, see
         serialize_calibration, which drops only runtime keys), so a base missing from the slice
-        is removed from the child. Sweep flags are only raised, never
-        reset. Every other field of the child (note, archived, unknown keys) is kept.
+        is removed from the child. Its sweep flags are only raised, never reset: those of
+        record_sweep_done. Every other field of the child (note, archived, unknown keys) is kept.
 
         A child is written, and its handler flushed, only when its entry changes or it has
         corner changes to make: opening and closing an unchanged collection leaves the
@@ -240,7 +256,6 @@ class Collection:
             marks: base -> mark entry ({reason, auto, ...})
             calibration: base -> calibration candidate entry
             overrides: bases whose automatic mark a person removed
-            sweep_flags: sweep type -> done (duplicates, quality, patterns, ...)
             corner_changes: child folder -> its corner files still to write (local base ->
                 CornerChange). They follow the child's save (save_dataset_cache_file): written
                 into the child once its file is written, or kept next to its conflict copy.
@@ -266,7 +281,7 @@ class Collection:
                 outcomes.append(SaveOutcome(SAVE_FAILED, child_cache_path))
                 continue
             try:
-                child_cache, on_disk = self._child_entry(child_key, slices, sweep_flags)
+                child_cache, on_disk = self._child_entry(child_key, slices)
                 child_corners = (corner_changes or {}).get(child_dir, {})
                 # A child with corner changes is saved even if its entry is unchanged: they
                 # follow its save. Compared in the persisted form (overrides as a sorted list)
@@ -308,15 +323,13 @@ class Collection:
         return outcomes
 
     def child_entry_to_save(self, child_dir: Path, marks: Dict[str, Dict[str, Any]],
-                            calibration: Dict[str, Dict[str, Any]], overrides: Set[str],
-                            sweep_flags: Dict[str, bool]) -> Optional[DatasetCache]:
+                            calibration: Dict[str, Dict[str, Any]], overrides: Set[str]) -> Optional[DatasetCache]:
         """The entry distribute_to_children would save into child ``child_dir`` now, from the
         collection's state (the same arguments); None for a folder that is not a child. For a
         copy of a save that did not reach the child (DatasetSession.save_recovery_copies)."""
         for child_key, path in self._child_dirs.items():
             if path == child_dir:
-                return self._child_entry(child_key, self._child_slices(marks, calibration, overrides),
-                                         sweep_flags)[0]
+                return self._child_entry(child_key, self._child_slices(marks, calibration, overrides))[0]
         return None
 
     def _child_slices(self, marks: Dict[str, Dict[str, Any]], calibration: Dict[str, Dict[str, Any]],
@@ -338,15 +351,14 @@ class Collection:
                 slices.overrides.setdefault(resolved.child_key, set()).add(resolved.local_base)
         return slices
 
-    def _child_entry(self, child_key: str, slices: "_ChildSlices",
-                     sweep_flags: Dict[str, bool]) -> Tuple[DatasetCache, DatasetCache]:
+    def _child_entry(self, child_key: str, slices: "_ChildSlices") -> Tuple[DatasetCache, DatasetCache]:
         """(the entry to save into the child, its entry on disk now): the child's file as it is
         on disk with its marks, calibration entries (persisted form, serialize_calibration) and
         overrides replaced by its slice, and its sweep flags only raised, never reset."""
         child_cache_path = self._child_dirs[child_key] / get_config().dataset_cache_filename
         on_disk, _ = load_dataset_cache_file(child_cache_path)
         new_sweep = dict(on_disk["sweep_flags"])
-        new_sweep.update({name: True for name, done in sweep_flags.items() if done})
+        new_sweep.update({name: True for name, done in self._child_sweep_flags.get(child_key, {}).items() if done})
         child_cache = {**on_disk,
                        "marks": deepcopy(slices.marks.get(child_key, {})),
                        "calibration": serialize_calibration(slices.calibration.get(child_key, {})),
@@ -445,7 +457,7 @@ class Collection:
 
     @property
     def sweep_flags(self) -> Dict[str, bool]:
-        """Aggregated sweep flags (AND logic)."""
+        """The collection's sweep flags: done when every child with pairs did it (_update_sweep_flags)."""
         return dict(self._sweep_flags)
 
 

@@ -42,18 +42,28 @@ def read_image_file(path: Path, *, gray: bool = False) -> Optional[np.ndarray]:
     return cv2.imread(str(path), IMREAD_GRAY_FLAGS if gray else IMREAD_COLOR_FLAGS)
 
 
-def list_channel_bases(dataset_dir: Path, channel: str) -> Set[str]:
+def list_channel_bases(dataset_dir: Path, channel: str, *,
+                       errors: Optional[List[OSError]] = None) -> Set[str]:
     """Return the image bases under dataset_dir/<channel>/, nested subfolders included.
 
     A base is the image path relative to the channel folder, without extension and with the
     channel's own "<channel>_" file-name prefix stripped (lwir/sub/lwir_0001.png -> "sub/0001").
     to_delete/ subfolders are skipped. os.walk takes file types from the directory listing,
-    so this costs no stat per file. A missing channel folder gives an empty set.
+    so this costs no stat per file. A missing channel folder gives an empty set. A folder that
+    cannot be listed (permissions, a mount that went away) is skipped too; ``errors``, when
+    given, receives its error, so the caller can tell it from a folder without images.
     """
     channel_dir = Path(dataset_dir) / channel
     trash_name = get_config().to_delete_dir
     bases: Set[str] = set()
-    for current, dirs, files in os.walk(channel_dir):
+
+    def on_error(error: OSError) -> None:
+        missing_folder = (isinstance(error, (FileNotFoundError, NotADirectoryError))
+                          and Path(error.filename) == channel_dir)
+        if errors is not None and not missing_folder:
+            errors.append(error)
+
+    for current, dirs, files in os.walk(channel_dir, onerror=on_error):
         dirs[:] = [d for d in dirs if d != trash_name]
         rel_parent = Path(current).relative_to(channel_dir)
         for name in files:
@@ -104,6 +114,8 @@ class DatasetLoader:
         self.channel_map: Dict[str, Set[str]] = {}
         self._missing_counts_cache: Optional[Dict[str, int]] = None
         self.companion_dirs: List[str] = []
+        # Channel -> why its folder could not be read whole (load_dataset)
+        self.unreadable_channels: Dict[str, str] = {}
 
     def _discover_companion_dirs(self) -> List[str]:
         """Return names of extra synchronized data directories (e.g. lidar_range, odom, dht22).
@@ -128,14 +140,32 @@ class DatasetLoader:
         self._image_size_cache.clear()
         self.channel_map.clear()
         self._missing_counts_cache = None
+        self.unreadable_channels = {}
         self.companion_dirs = self._discover_companion_dirs()
 
         for channel in CHANNEL_DIR_NAMES:
-            for base in list_channel_bases(self.root_dir, channel):
+            errors: List[OSError] = []
+            for base in list_channel_bases(self.root_dir, channel, errors=errors):
                 self.channel_map.setdefault(base, set()).add(channel)
+            if errors:
+                self.unreadable_channels[channel] = f"{errors[0].strerror or errors[0]}: {errors[0].filename}"
+                logger.warning("Cannot read %s/ of %s: %s", channel, self.root_dir, errors[0])
 
         self.image_bases = sorted(self.channel_map.keys())
         return len(self.image_bases) > 0
+
+    def channel_problems(self) -> List[str]:
+        """Why the missing pairs of this dataset cannot be told: a channel folder that could
+        not be read whole, or a channel without any image while the other has some (its
+        folder is missing, or still being copied). Every pair would look incomplete, so the
+        missing-pair sweep tags none of them (DatasetSession._auto_mark_missing_pairs). Empty
+        when there is no such problem, or no image at all."""
+        problems = [f"{channel}/ cannot be read ({why})" for channel, why in self.unreadable_channels.items()]
+        if self.channel_map:
+            problems += [f"no image in {channel}/" for channel in CHANNEL_DIR_NAMES
+                         if channel not in self.unreadable_channels
+                         and not any(channel in channels for channels in self.channel_map.values())]
+        return problems
 
     def missing_channel_counts(self) -> Dict[str, int]:
         if self._missing_counts_cache is None:

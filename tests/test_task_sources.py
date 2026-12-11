@@ -102,6 +102,8 @@ def test_collection_quality_sweep_marks_namespaced_bases(nested, monkeypatch):
         def __getattr__(self, _):
             return lambda *a, **k: None
 
+    # Each dataset is judged on its own (at least 12 images): five more for a/b
+    make_dataset(nested / "a" / "b", [f"seq1/more{i}" for i in range(5)])
     session = DatasetSession()
     assert session.load_collection(nested)
     manager = QualityScanManager(
@@ -116,7 +118,7 @@ def test_collection_quality_sweep_marks_namespaced_bases(nested, monkeypatch):
     )
     finished = []
     manager.finished.connect(lambda blurry, motion: finished.append((blurry, motion)))
-    assert manager.prime(force=True) == ("queued", 15)
+    assert manager.prime(force=True) == ("queued", 20)
 
     app = QApplication.instance()
     deadline = time.monotonic() + 30
@@ -125,7 +127,7 @@ def test_collection_quality_sweep_marks_namespaced_bases(nested, monkeypatch):
         app.processEvents()
 
     assert finished == [(1, 0)]
-    assert len(measured) == 30  # both channels of every pair were read
+    assert len(measured) == 40  # both channels of every pair were read
     assert nested / "a" / "b" / "lwir" / "seq1" / "blurry.png" in measured
     marks = session.state.cache_data["marks"]
     assert {b: e["reason"] for b, e in marks.items()} == {"a/b/seq1/blurry": REASON_BLURRY}

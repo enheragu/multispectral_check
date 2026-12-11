@@ -273,15 +273,17 @@ class DatasetSession:
             "sweep_flags": collection.sweep_flags,
         })
 
-        # Calculate missing counts
-        self.state.missing_counts = collection.missing_channel_counts()
-
         # Corner files a CLI wrote into the children become entries; the session is then
         # dirty and distribute_to_children saves the children whose entries changed (a
         # collection has no cache of its own).
         if self._reconcile_corner_files():
             self.mark_cache_dirty()
         self.reload_calibration()
+        # As opening a dataset does: the entries of pairs no longer there go, and the missing
+        # pairs are tagged; saved unless a child's cache file cannot be read (see load()).
+        changes = self._filter_state_by_loader() + self._auto_mark_missing_pairs()
+        if changes and not self.unreadable_cache_files():
+            self.mark_cache_dirty()
         return True
 
     def total_pairs(self) -> int:
@@ -339,15 +341,33 @@ class DatasetSession:
     def mark_cache_dirty(self) -> None:
         self.cache_dirty = True
 
-    def mark_sweep_done(self, sweep_type: str) -> None:
-        """Record a completed sweep and mark the cache dirty, so the flag is saved.
+    def mark_sweep_done(self, sweep_type: str, *, failed_bases: Iterable[str] = ()) -> None:
+        """Record a sweep that went through every image but ``failed_bases`` (images that could
+        not be read), and mark the cache dirty, so the flag is saved.
+
+        A dataset records it only when no image failed. In a collection, each child swept
+        whole records it (the collection shows it once every child with pairs has it), as the
+        Workspace sweep does dataset by dataset. A dataset or child without pairs records
+        nothing: the sweep went through no image.
 
         The only production way to record a sweep, and always the caller's job: the code that
-        runs a sweep (run_*_sweep, the GUI completion handlers) calls it only for a sweep that
-        finished without cancel or failure; the apply_* methods only mark. Sweep types:
-        duplicates, missing, quality, patterns.
+        runs a sweep (run_*_sweep, the GUI sweep managers and handlers) calls it only for a
+        sweep that went to its end, never for a cancelled one; the apply_* methods only mark.
+        Sweep types: duplicates, missing, quality, patterns.
         """
-        self.state.mark_sweep_done(sweep_type)
+        failed = set(failed_bases)
+        if self.collection is not None:
+            failed_children = {self._child_key(base) for base in failed}
+            swept = [key for key in self.collection.child_dirs
+                     if key not in failed_children and self.collection.child_has_pairs(key)]
+            if not swept:
+                return
+            self.collection.record_sweep_done(sweep_type, swept)
+            self.state.cache_data["sweep_flags"][sweep_type] = self.collection.sweep_flags[sweep_type]
+        else:
+            if failed or not self.has_images():
+                return
+            self.state.mark_sweep_done(sweep_type)
         self.mark_cache_dirty()
         log_debug(f"Marked sweep '{sweep_type}' as done: {self.state.cache_data['sweep_flags']}", "SESSION")
 
@@ -355,29 +375,59 @@ class DatasetSession:
     # Sweep operations (dataset owns and executes sweeps on its images)
     # ------------------------------------------------------------------
     def run_missing_pair_sweep(self) -> None:
-        """Mark every base lacking one of its channels as missing_pair.
+        """Mark every base lacking one of its channels as missing_pair (_auto_mark_missing_pairs).
 
-        Auto-marks cache dirty and sweep done.
+        Records the sweep, except in a dataset or collection child whose missing pairs cannot
+        be told (incomplete_datasets).
         """
-        self._auto_mark_missing_pairs()
-        self.mark_sweep_done('missing')
+        if self._auto_mark_missing_pairs():
+            self.mark_cache_dirty()
+        self.mark_sweep_done('missing', failed_bases=self._bases_of_incomplete_datasets())
+
+    def incomplete_datasets(self) -> Dict[Path, List[str]]:
+        """Folders of the open dataset or collection children whose missing pairs cannot be
+        told -> why (DatasetLoader.channel_problems): a channel folder missing, without
+        images or unreadable. Their pairs are never tagged missing_pair."""
+        if self.collection is not None:
+            return {ref.path: problems for ref in self.collection.child_refs()
+                    if (problems := ref.loader.channel_problems())}
+        if self.loader is not None and self.dataset_path is not None:
+            problems = self.loader.channel_problems()
+            if problems:
+                return {Path(self.dataset_path): problems}
+        return {}
+
+    def _bases_of_incomplete_datasets(self) -> Set[str]:
+        """The open bases that belong to a dataset of incomplete_datasets."""
+        if self.collection is not None:
+            keys = {ref.key for ref in self.collection.child_refs() if ref.loader.channel_problems()}
+            if not keys:
+                return set()
+            return {base for base in self._image_bases() if self._child_key(base) in keys}
+        if self.loader is not None and self.loader.channel_problems():
+            return set(self._image_bases())
+        return set()
 
     def run_pattern_sweep(
         self,
         matcher: PatternMatcher,
         cancel_check: Optional[Callable[[], bool]] = None,
         reporter: Optional["ProgressReporter"] = None,
+        failed_bases: Optional[List[str]] = None,
     ) -> int:
         """Mark the dataset or collection images that match one of matcher's patterns.
 
         The same matching loop (match_patterns) and marking (apply_pattern_matches) as the
         GUI sweep. A cancelled sweep keeps the marks found so far and leaves the sweep
-        flag unset. Returns the number of marks set.
+        flag unset; so does an image that cannot be decoded (skipped, as in
+        run_duplicate_sweep). Returns the number of images that match, marked or not.
 
         Args:
             matcher: PatternMatcher instance with loaded patterns
             cancel_check: Optional callable that returns True if operation should be cancelled
             reporter: Optional progress reporter for GUI/terminal feedback (advanced per image)
+            failed_bases: Optional list that receives the bases whose images failed, so the
+                caller can report an incomplete sweep
         """
         bases = self.get_all_bases()
         if not bases:
@@ -391,23 +441,32 @@ class DatasetSession:
             if reporter is not None:
                 reporter.advance(suffix="patterns")
 
+        failed: List[str] = []
         matched, complete = match_patterns(
-            self.image_source, bases, matcher, cancel_check=should_cancel, on_progress=on_progress)
-        match_count = self.apply_pattern_matches(matched, stamp(sweep_origin("patterns")))
+            self.image_source, bases, matcher, cancel_check=should_cancel, on_progress=on_progress,
+            failed_bases=failed)
+        self.apply_pattern_matches(matched, stamp(sweep_origin("patterns")))
+        if failed:
+            log_warning(incomplete_sweep_message(failed, len(bases), sweep="Pattern"), "SESSION")
+            if failed_bases is not None:
+                failed_bases.extend(failed)
         if complete:
-            self.mark_sweep_done('patterns')
-        return match_count
+            self.mark_sweep_done('patterns', failed_bases=failed)
+        return len(matched)
 
     def apply_pattern_matches(self, matched: Dict[str, str], mark_stamp: Dict[str, str]) -> int:
         """Mark each matched base with 'pattern:<name>' (the pattern that matched).
 
         Automatic marks follow set_mark_reason's rules: an existing mark or an override is
-        never replaced. ``mark_stamp`` is the sweep run's stamp (origin sweep:patterns). Only
-        marks: the caller records the sweep (mark_sweep_done) when every image was matched.
-        Returns the number of marks set.
+        never replaced. A base that is no longer open (moved to the trash while the sweep
+        ran) is not marked. ``mark_stamp`` is the sweep run's stamp (origin sweep:patterns).
+        Only marks: the caller records the sweep (mark_sweep_done) when every image was
+        matched. Returns the number of marks set.
         """
+        present = set(self._image_bases())
         match_count = self.state.apply_auto_marks(
-            {base: f"{REASON_PATTERN}:{pattern_name}" for base, pattern_name in matched.items()}, mark_stamp)
+            {base: f"{REASON_PATTERN}:{pattern_name}" for base, pattern_name in matched.items()
+             if base in present}, mark_stamp)
         if match_count:
             self.mark_cache_dirty()
         return match_count
@@ -419,12 +478,14 @@ class DatasetSession:
         failed_bases: Optional[List[str]] = None,
     ) -> int:
         """
-        Execute duplicate detection sweep on dataset images.
+        Execute duplicate detection sweep on dataset images, from fresh signatures (those of
+        an earlier sweep are dropped: an image may have changed since).
         Auto-marks cache dirty. The sweep is recorded as done only when every image was
         processed: a cancelled sweep leaves the flag unset, and so does an image that cannot
         be read (a file that exists but cannot be decoded). Such an image is skipped and the
         sweep goes on, so the duplicates found in the other images are kept and saved.
-        Returns duplicate count.
+        Returns how many images repeat an earlier one (the first copy is not counted),
+        marked or not.
 
         Args:
             cancel_check: Optional callable that returns True if operation should be cancelled
@@ -438,7 +499,7 @@ class DatasetSession:
 
         source = self.image_source
         total = len(bases)
-        position = {base: idx for idx, base in enumerate(bases)}
+        self.state.signatures = {}
         sweep_stamp = stamp(sweep_origin("duplicates"))
         dup_count = 0
         needs_save = False
@@ -464,9 +525,9 @@ class DatasetSession:
                 changed, duplicates = self.apply_signatures(idx, lwir_sig, vis_sig, sweep_stamp)
                 if changed:
                     needs_save = True
-                # Count each base that duplicates an earlier one (signatures left by an
-                # earlier sweep can also match it with a later base).
-                if any(position[other] < idx for other in duplicates):
+                # Images go in order: a repeat found now is this image (later ones have no
+                # signature yet)
+                if base in duplicates:
                     dup_count += 1
 
             if reporter:
@@ -478,8 +539,10 @@ class DatasetSession:
             log_warning(incomplete_sweep_message(failed, total), "SESSION")
             if failed_bases is not None:
                 failed_bases.extend(failed)
-        if not cancelled and not failed:
-            self.mark_sweep_done('duplicates')
+        if not cancelled:
+            if not failed:
+                self.settle_duplicate_marks()
+            self.mark_sweep_done('duplicates', failed_bases=failed)
         return dup_count
 
     def run_quality_sweep(
@@ -493,7 +556,8 @@ class DatasetSession:
         Measures every image (measure_quality), then marks through apply_quality_marks. A
         cancelled sweep marks nothing. The sweep is recorded as done only when every image was
         measured: an image that exists but cannot be decoded is skipped and logged, the other
-        images are still marked, and the flag stays unset. Returns (blurry_count, motion_count).
+        images are still marked, and the flag stays unset. Returns (blurry_count, motion_count)
+        as apply_quality_marks.
 
         Args:
             cancel_check: Optional callable that returns True if operation should be cancelled
@@ -531,26 +595,31 @@ class DatasetSession:
             log_warning(incomplete_sweep_message(failed, total, sweep="Quality"), "SESSION")
             if failed_bases is not None:
                 failed_bases.extend(failed)
-        else:
-            self.mark_sweep_done('quality')
+        self.mark_sweep_done('quality', failed_bases=failed)
         return counts
 
     def apply_quality_marks(self, records: Sequence[QualityRecord], mark_stamp: Dict[str, str]) -> Tuple[int, int]:
         """Mark the blur/motion candidates among the measured records (classify_quality).
 
-        Automatic marks follow set_mark_reason's rules: an existing mark or an override is
-        never replaced. ``mark_stamp`` is the sweep run's stamp (origin sweep:quality). Only
-        marks: the caller records the sweep (mark_sweep_done) when every image was measured.
-        Returns (blurry_count, motion_count) of the marks set.
+        Each dataset is judged on its own: in a collection, every child's records are
+        classified apart, against that child's own median and spread, as the Workspace sweep
+        does dataset by dataset. Automatic marks follow set_mark_reason's rules: an existing
+        mark or an override is never replaced. ``mark_stamp`` is the sweep run's stamp (origin
+        sweep:quality). Only marks: the caller records the sweep (mark_sweep_done) when every
+        image was measured. Returns (blurry_count, motion_count) of the candidates found,
+        marked or not.
         """
-        reasons = classify_quality(records)
-        blurry_count = self.state.apply_auto_marks(
-            {base: reason for base, reason in reasons.items() if reason == REASON_BLURRY}, mark_stamp)
-        motion_count = self.state.apply_auto_marks(
-            {base: reason for base, reason in reasons.items() if reason == REASON_MOTION}, mark_stamp)
-        if blurry_count or motion_count:
+        groups: Dict[Optional[str], List[QualityRecord]] = {}
+        for record in records:
+            groups.setdefault(self._child_key(record.base), []).append(record)
+        reasons: Dict[str, str] = {}
+        for group in groups.values():
+            reasons.update(classify_quality(group))
+        changed = self.state.apply_auto_marks(reasons, mark_stamp)
+        if changed:
             self.mark_cache_dirty()
-        return blurry_count, motion_count
+        found = list(reasons.values())
+        return found.count(REASON_BLURRY), found.count(REASON_MOTION)
 
     def save_bases(self) -> Dict[Path, SaveBase]:
         """The cache files of what is loaded -> this session's read of each (SaveBase): the
@@ -626,7 +695,7 @@ class DatasetSession:
         cd = self.state.cache_data
         if self.loaded_kind == "collection" and self.collection is not None:
             return self.collection.child_entry_to_save(cache_path.parent, cd["marks"], cd["calibration"],
-                                                       cd["overrides"], cd["sweep_flags"])
+                                                       cd["overrides"])
         if self.dataset_path is None or cache_path not in self.cache_service.save_bases():
             return None
         self.cache_service.snapshot_state(self.state, self._archived_entries, self.total_pairs())
@@ -695,8 +764,7 @@ class DatasetSession:
         self.cache_dirty = False
         cd = self.state.cache_data
         outcomes = self.collection.distribute_to_children(
-            cd["marks"], cd["calibration"], cd["overrides"], cd["sweep_flags"],
-            corner_changes=corner_changes,
+            cd["marks"], cd["calibration"], cd["overrides"], corner_changes=corner_changes,
         )
         self._settle_corner_changes()
         return outcomes
@@ -1121,12 +1189,14 @@ class DatasetSession:
 
         A base is compared with every base within the duplicate window on either side that
         already has its signatures, so a pair is found whichever of the two is applied last:
-        the GUI applies results in completion order, not index order. In a collection only
-        bases of the same child count: frames of different datasets are never duplicates.
+        the GUI applies results in completion order, not index order. Of two images found
+        alike, only the later one (in base order) is marked: the first copy is kept, so
+        "Delete marked" never takes every copy. In a collection only bases of the same child
+        count: frames of different datasets are never duplicates.
 
         Returns (changed, duplicates): changed is True only when the signatures or a mark
         changed, so re-applying the same signatures reports no change; duplicates are the
-        bases found to be duplicates by this call, whether or not their mark changed
+        bases found to repeat an earlier one by this call, whether or not their mark changed
         (set_mark_reason keeps an earlier mark). Only a mark change marks the cache dirty:
         signatures are runtime state and are never saved.
         """
@@ -1141,31 +1211,58 @@ class DatasetSession:
         )
         store_signature(self.state.signatures, base, "lwir", lwir_signature)
         store_signature(self.state.signatures, base, "visible", vis_signature)
+        duplicates: List[str] = []
+        for idx in self._alike_indices(current_index):
+            later = base if idx < current_index else bases[idx]
+            if later not in duplicates:
+                duplicates.append(later)
+        marks_changed = self.state.apply_auto_marks({name: REASON_DUPLICATE for name in duplicates}, mark_stamp)
+        if marks_changed:
+            self.mark_cache_dirty()
+        return signatures_changed or marks_changed > 0, duplicates
+
+    def _alike_indices(self, index: int) -> List[int]:
+        """Indices of the bases alike the one at ``index`` (apply_signatures' rule): within the
+        duplicate window on either side, of the same collection child, with both signatures
+        known and both within the signature threshold. Empty while ``index`` lacks one."""
+        bases = self._image_bases()
+        base = bases[index]
+        lwir_signature = get_signature(self.state.signatures, base, "lwir")
+        vis_signature = get_signature(self.state.signatures, base, "visible")
         if not (lwir_signature and vis_signature):
-            return signatures_changed, []
+            return []
         config = get_config()
         window = config.duplicate_window
         threshold = config.signature_threshold
         child_key = self._child_key(base)
-        lo = max(0, current_index - window)
-        hi = min(len(bases) - 1, current_index + window)
-        duplicates: List[str] = []
-        for idx in range(lo, hi + 1):
+        alike: List[int] = []
+        for idx in range(max(0, index - window), min(len(bases) - 1, index + window) + 1):
             other = bases[idx]
-            if idx == current_index or other == base or self._child_key(other) != child_key:
+            if idx == index or other == base or self._child_key(other) != child_key:
                 continue
             other_lwir = get_signature(self.state.signatures, other, "lwir")
             other_vis = get_signature(self.state.signatures, other, "visible")
             if not (other_lwir and other_vis):
                 continue
-            if signature_distance(lwir_signature, other_lwir) <= threshold and signature_distance(vis_signature, other_vis) <= threshold:
-                for name in (base, other):
-                    if name not in duplicates:
-                        duplicates.append(name)
-        marks_changed = self.state.apply_auto_marks({name: REASON_DUPLICATE for name in duplicates}, mark_stamp)
-        if marks_changed:
+            if (signature_distance(lwir_signature, other_lwir) <= threshold
+                    and signature_distance(vis_signature, other_vis) <= threshold):
+                alike.append(idx)
+        return alike
+
+    def settle_duplicate_marks(self) -> int:
+        """After a duplicate sweep that went through every image (every signature is fresh):
+        take back the automatic duplicate marks of the images that repeat no earlier one, such
+        as the first copies an older version marked too, or an image changed since. A person's
+        mark stays. Returns how many marks went."""
+        position = {base: idx for idx, base in enumerate(self._image_bases())}
+        # Only the marked images are compared again: the sweep already compared every pair
+        stale = [base for base in self.state.get_auto_marks_for_reason(REASON_DUPLICATE)
+                 if base in position
+                 and not any(other < position[base] for other in self._alike_indices(position[base]))]
+        removed = self.state.remove_auto_marks(stale, REASON_DUPLICATE)
+        if removed:
             self.mark_cache_dirty()
-        return signatures_changed or marks_changed > 0, duplicates
+        return removed
 
     def _child_key(self, base: str) -> Optional[str]:
         """Key of the collection child that owns *base*; None for a regular dataset."""
@@ -1179,10 +1276,16 @@ class DatasetSession:
     def _filter_state_by_loader(self) -> int:
         """Drop state entries for bases that are not present in the current loader/collection.
 
-        Returns how many persisted entries (marks, calibration entries, overrides) were dropped.
+        Nothing is dropped while a channel folder cannot be read (DatasetLoader.unreadable_channels):
+        the pairs it holds would look gone. Returns how many persisted entries (marks,
+        calibration entries, overrides) were dropped.
         """
         image_bases = self._image_bases()
         if not image_bases:
+            return 0
+        loaders = ([ref.loader for ref in self.collection.child_refs()] if self.collection is not None
+                   else [self.loader] if self.loader is not None else [])
+        if any(loader.unreadable_channels for loader in loaders):
             return 0
         before = self._persisted_entry_count()
         self.state.retain_bases(image_bases)
@@ -1194,9 +1297,14 @@ class DatasetSession:
         return len(cd["marks"]) + len(cd["calibration"]) + len(cd["overrides"])
 
     def _auto_mark_missing_pairs(self) -> int:
-        """Mark every base lacking one of its channels as missing_pair; return how many marks changed.
+        """Mark every base lacking one of its channels as missing_pair, and take back the
+        automatic missing_pair marks of pairs that are complete again (a person's mark stays);
+        return how many marks changed.
 
-        Each call is one sweep run: its marks share one stamp (origin sweep:missing).
+        A dataset whose missing pairs cannot be told (incomplete_datasets: a whole channel
+        missing or unreadable) gets no mark, and loses the automatic ones it had: every pair
+        of it would look incomplete. Each call is one sweep run: its marks share one stamp
+        (origin sweep:missing).
         """
         source = self.image_source
         if source is None:
@@ -1206,11 +1314,15 @@ class DatasetSession:
         self.state.missing_counts = source.missing_channel_counts()
         log_debug(f"_auto_mark_missing_pairs: missing_counts={self.state.missing_counts}", "SESSION")
 
-        return self.state.apply_auto_marks({
-            base: REASON_MISSING_PAIR
-            for base, channels in source.channel_map.items()
-            if 'lwir' not in channels or 'visible' not in channels
-        }, stamp(sweep_origin("missing")))
+        channel_map = source.channel_map
+        lacking = {base for base, channels in channel_map.items()
+                   if 'lwir' not in channels or 'visible' not in channels}
+        incomplete = self._bases_of_incomplete_datasets()
+        changes = self.state.apply_auto_marks(
+            {base: REASON_MISSING_PAIR for base in lacking - incomplete}, stamp(sweep_origin("missing")))
+        taken_back = [base for base in self.state.get_auto_marks_for_reason(REASON_MISSING_PAIR)
+                      if base in incomplete or (base in channel_map and base not in lacking)]
+        return changes + self.state.remove_auto_marks(taken_back, REASON_MISSING_PAIR)
 
     def prepare_display_pair(self, base: str, view_rectified: bool) -> Tuple[Optional[QPixmap], Optional[QPixmap]]:
         """Load and cache LWIR/visible pixmaps; optionally apply rectification.

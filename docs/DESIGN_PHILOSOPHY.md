@@ -321,6 +321,8 @@ def process_data(obj: Optional[Foo]) -> Result:
 
 **Pattern**: Workspace/Collection delegates → Dataset executes → Self-marks flags
 
+**Sweep flags**: `DatasetSession.mark_sweep_done()` is the one place a sweep is recorded. A dataset records it only when every image went through and it has pairs. An open collection keeps each child's own flags (`Collection.record_sweep_done()`, written by `distribute_to_children()`): each child gone through whole gets the flag. The collection shows a sweep done when every child with pairs has it, and the workspace table derives the collection row by the same rule (`DatasetStats.combine()`).
+
 **Handler Registry**: One DatasetHandler per path, persists in memory for reuse.
 
 **Pending improvement**: the workspace sweeps and the workspace reset run in the background worker, but the workspace untag, delete and restore by reason still run on the UI thread. Moving them to the worker changes the UX (the open dataset is closed and reopened while they run) and is left for later.

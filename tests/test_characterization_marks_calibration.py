@@ -303,7 +303,6 @@ def test_distribute_adds_and_removes_per_child(collection):
         calibration={"night/b/000002": {"auto": True, "results": {"lwir": False, "visible": True},
                                         "outlier": {"lwir": False, "visible": False, "stereo": False}}},
         overrides=set(),
-        sweep_flags={},
     )
 
     a = _read_cache(collection / "a")

@@ -491,6 +491,20 @@ class ViewerState:
             if self.set_mark_reason(base, reason, reason, origin=origin, stamp=stamp)
         )
 
+    def remove_auto_marks(self, bases: Iterable[str], reason: str) -> int:
+        """Remove the automatic ``reason`` marks of ``bases``: a sweep taking back its own marks
+        once their cause is gone. A person's mark stays, and no override is recorded (a later
+        sweep may mark the base again). Returns how many marks went."""
+        marks = self.cache_data["marks"]
+        removed = 0
+        for base in bases:
+            entry = marks.get(base)
+            if isinstance(entry, dict) and entry.get("auto") and entry.get("reason") == reason:
+                del marks[base]
+                self._adjust_reason_count(reason, -1)
+                removed += 1
+        return removed
+
     def remove_marks(self, reason: Optional[str]) -> List[str]:
         """Remove the marks matching ``reason`` (every mark when None); return their bases.
 

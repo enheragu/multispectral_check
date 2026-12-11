@@ -77,7 +77,8 @@ class TestClassifyQuality:
 _QAPP = None  # keep a reference alive; a GC'd QApplication drops the global QThreadPool
 
 
-def _make_manager():
+def _make_manager(ds=None):
+    """A QualityScanManager on a session with ``ds`` open (nothing open when None)."""
     global _QAPP
     pytest.importorskip("PyQt6")
     from PyQt6.QtWidgets import QApplication
@@ -92,6 +93,8 @@ def _make_manager():
             return lambda *a, **k: None
 
     session = DatasetSession()
+    if ds is not None:
+        assert session.load(ds)
     mgr = QualityScanManager(
         parent=None,
         session=session,
@@ -111,17 +114,20 @@ def _rec(base, lap, aniso):
 
 
 class TestFinalizeMarks:
-    def test_sweep_end_marks_the_classified_records_and_records_sweep_done(self):
-        mgr, state = _make_manager()
+    def test_sweep_end_marks_the_classified_records_and_records_sweep_done(self, tmp_path):
+        from viewer_harness import make_dataset
+
         records = [_rec(f"ok{i}", 100.0, 1.1) for i in range(12)]  # bulk sets the medians
         records += [
             _rec("blurry", 20.0, 1.1),            # low sharpness, isotropic -> blurry
             _rec("motion", 40.0, 3.0),            # below-median + anisotropic -> motion
             _rec("sharp_structured", 200.0, 3.0),  # anisotropic but very sharp -> NOT motion
         ]
+        # The sweep is recorded on a dataset with these pairs (never on one without pairs)
+        mgr, state = _make_manager(make_dataset(tmp_path / "ds", [r.base for r in records]))
         expected = classify_quality(records)  # the manager consumes its records
         mgr._records = records
-        mgr._sweep_ended(None)
+        mgr._sweep_ended(None, [])
 
         # The manager marks exactly what the heuristic classifies (TestClassifyQuality)
         marks = {base: entry["reason"] for base, entry in state.cache_data["marks"].items()}

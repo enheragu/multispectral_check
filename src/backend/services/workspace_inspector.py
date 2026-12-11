@@ -364,20 +364,13 @@ def _reason_files(dataset_dir: Path) -> List[Path]:
 
 
 def _aggregate_collection(collection_dir: Path, children: List[WorkspaceDatasetInfo]) -> WorkspaceDatasetInfo:
-    """Aggregate collection info from children by merging stats.
-
-    Uses DatasetStats.merge() for proper aggregation (sums ints, ORs bools).
-    """
+    """Aggregate collection info from children by combining their stats (DatasetStats.combine)."""
 
     child_names = [c.name for c in children]
     log_debug(f"Collection {collection_dir.name}: aggregating from {len(children)} children: {child_names}", "INSPECTOR")
 
-    # Create collection stats by merging all children
-    collection_stats = DatasetStats()
-    labels_total = 0
-    for child in children:
-        collection_stats.merge(child.stats)
-        labels_total += child.labels_total
+    collection_stats = DatasetStats.combine(child.stats for child in children)
+    labels_total = sum(child.labels_total for child in children)
 
     log_debug(f"Collection {collection_dir.name}: aggregated - "
               f"pairs={collection_stats.total_pairs}, "

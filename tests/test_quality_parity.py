@@ -118,8 +118,9 @@ def test_gui_and_workspace_sweeps_give_identical_marks(tmp_path, monkeypatch):
         "manual": (REASON_DUPLICATE, False),  # untouched by either sweep
     }
     assert _marks(workspace) == _marks(gui) == expected
-    assert counts == (2, 1)
-    assert finished == [(2, 1)]
+    # Every candidate found, tagged or not: "manual" is blurry too
+    assert counts == (3, 1)
+    assert finished == [(3, 1)]
     for session in (workspace, gui):
         assert session.state.cache_data["sweep_flags"]["quality"] is True
         assert session.cache_dirty
@@ -132,10 +133,10 @@ def test_undecodable_image_keeps_the_marks_but_leaves_the_flag_unset(tmp_path, m
 
     workspace = _open(ds)
     failed_bases = []
-    assert workspace.run_quality_sweep(failed_bases=failed_bases) == (2, 1)
+    assert workspace.run_quality_sweep(failed_bases=failed_bases) == (3, 1)
     gui = _open(ds)
     failures = []
-    assert _run_gui_sweep(gui, failures) == [(2, 1)]
+    assert _run_gui_sweep(gui, failures) == [(3, 1)]
 
     assert failed_bases == ["bad"]
     total = len(METRICS) + 1

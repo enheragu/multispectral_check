@@ -7,7 +7,7 @@ Uses dict-based internal storage.
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any, Dict
+from typing import Any, Dict, Iterable
 
 from common.dict_helpers import get_dict_path, merge_stats_dicts
 from common.reasons import reason_text
@@ -106,9 +106,26 @@ class DatasetStats:
         """Create from dict."""
         return cls(data)
 
-    def merge(self, other: "DatasetStats") -> None:
-        """Merge another stats object into this one (for aggregating collections)."""
-        merge_stats_dicts(self._data, other._data)
+    @classmethod
+    def combine(cls, parts: Iterable["DatasetStats"]) -> "DatasetStats":
+        """The stats of a collection, or of the workspace total, from those of its datasets.
+
+        Counts are summed (merge_stats_dicts). A sweep is done only when every dataset with
+        pairs did it, as in an open collection (Collection.sweep_flags): a dataset without
+        pairs is not counted, and with none left no sweep is done.
+        """
+        combined = cls()
+        swept: Dict[str, bool] = {}
+        any_pairs = False
+        for part in parts:
+            merge_stats_dicts(combined._data, part._data)
+            if part.total_pairs > 0:
+                any_pairs = True
+                for sweep, done in (part.get("sweep", {}) or {}).items():
+                    swept[sweep] = swept.get(sweep, True) and bool(done)
+        combined._data["sweep"] = {sweep: any_pairs and swept.get(sweep, False)
+                                   for sweep in combined._data.get("sweep", {})}
+        return combined
 
     # ============================================================================
     # GETTERS: Convenience accessors for common paths (read-only)

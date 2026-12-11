@@ -225,11 +225,11 @@ def test_reapplying_the_same_duplicate_signatures_reports_no_change(workspace):
 
     assert session.apply_signatures(0, signature, signature, stamp(sweep_origin("duplicates"))) == (True, [])
     changed, duplicates = session.apply_signatures(1, signature, signature, stamp(sweep_origin("duplicates")))
-    assert changed and set(duplicates) == {"b1", "b2"}
+    assert changed and duplicates == ["b2"]  # the repeat of b1
 
     changed, duplicates = session.apply_signatures(1, signature, signature, stamp(sweep_origin("duplicates")))
-    assert not changed and set(duplicates) == {"b1", "b2"}
-    assert _marks(session.state) == {"b1": (REASON_DUPLICATE, True), "b2": (REASON_DUPLICATE, True)}
+    assert not changed and duplicates == ["b2"]
+    assert _marks(session.state) == {"b2": (REASON_DUPLICATE, True)}
 
 
 def test_duplicate_signatures_over_an_earlier_mark_report_no_change(workspace):

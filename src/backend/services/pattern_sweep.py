@@ -9,7 +9,8 @@ from tqdm import tqdm
 
 from backend.services.image_source import ImageSource
 from backend.services.patterns.pattern_matcher import PatternMatcher
-from common.log_utils import log_debug
+from common.log_utils import log_debug, log_warning
+from common.ui_messages import no_pattern_templates_message
 
 
 def match_patterns(
@@ -19,6 +20,7 @@ def match_patterns(
     *,
     cancel_check: Optional[Callable[[], bool]] = None,
     on_progress: Optional[Callable[[int, int, str], None]] = None,
+    failed_bases: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, str], bool]:
     """Match each base against the matcher's patterns.
 
@@ -26,7 +28,9 @@ def match_patterns(
     next image once cancel_check returns True; on_progress(done, total, base) follows every
     image. It draws no progress bar of its own: each caller reports progress its own way
     (the runnable's tqdm bar, the session's ProgressReporter). bases are image bases as
-    get_all_bases() lists them (never empty).
+    get_all_bases() lists them (never empty). An image that exists but cannot be decoded is
+    skipped and the loop goes on; its base goes to ``failed_bases``, so the caller reports
+    the sweep as incomplete and does not record it.
 
     Returns ({base: pattern_name}, complete): the matches found so far, and False when the
     loop was cancelled before every image was matched.
@@ -37,7 +41,13 @@ def match_patterns(
         if cancel_check is not None and cancel_check():
             log_debug(f"Pattern sweep cancelled at {idx - 1}/{total}", "SWEEP")
             return matched, False
-        pattern_name = matcher.match_base(source, base)
+        try:
+            pattern_name = matcher.match_base(source, base)
+        except (ValueError, OSError) as exc:
+            log_warning(f"Pattern sweep: {base} failed: {exc}", "SWEEP")
+            if failed_bases is not None:
+                failed_bases.append(base)
+            pattern_name = None
         if pattern_name:
             matched[base] = pattern_name
         if on_progress is not None:
@@ -47,8 +57,10 @@ def match_patterns(
 
 class PatternSweepSignals(QObject):
     progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal(dict, bool)  # {base: pattern_name}, complete (False when cancelled)
-    failed = pyqtSignal(str)
+    # {base: pattern_name}, complete (False when cancelled); the bases whose images failed
+    # are in the runnable's failed_bases by then
+    finished = pyqtSignal(dict, bool)
+    failed = pyqtSignal(str)  # the sweep did not run (no pattern template) or a bug stopped it
 
 
 class PatternSweepRunnable(QRunnable):
@@ -67,6 +79,8 @@ class PatternSweepRunnable(QRunnable):
         self._threshold = float(threshold)
         self._cancelled = False
         self._pbar: Optional[tqdm] = None  # The GUI sweep's own terminal bar (run)
+        self.failed_bases: List[str] = []  # Images that could not be decoded (match_patterns)
+        self.not_run = False  # No pattern template: failed carries why, and nothing was compared
         self.signals = PatternSweepSignals()
 
     def cancel(self) -> None:
@@ -91,9 +105,14 @@ class PatternSweepRunnable(QRunnable):
         try:
             matcher = PatternMatcher(self._patterns_dir, threshold=self._threshold)
             matcher.load()
+            if not matcher.has_patterns:
+                # Nothing could be compared: not a sweep, as in the Workspace sweep
+                self.not_run = True
+                self.signals.failed.emit(no_pattern_templates_message(self._patterns_dir))
+                return
             matched: Dict[str, str] = {}
             complete = not self._cancelled
-            if self._bases and matcher.has_patterns:
+            if self._bases:
                 with tqdm(total=len(self._bases), desc="Pattern sweep", unit="img",
                           leave=False, position=0, miniters=1) as pbar:
                     self._pbar = pbar
@@ -104,6 +123,7 @@ class PatternSweepRunnable(QRunnable):
                             matcher,
                             cancel_check=self._is_cancelled,
                             on_progress=self._emit_progress,
+                            failed_bases=self.failed_bases,
                         )
                     finally:
                         self._pbar = None

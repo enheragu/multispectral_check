@@ -8,7 +8,7 @@ already known, and also scans single images on demand (the current image).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from PyQt6.QtCore import pyqtSignal
 
@@ -28,7 +28,8 @@ class SignatureScanManager(PairSweepManager):
     signatureFailed = pyqtSignal(str, str)
     # A sweep ends with exactly one of these: sweepCompleted when every queued image got its
     # signatures, sweepFailed (with a summary) when an image failed, the sweep was cancelled
-    # or a bug stopped it.
+    # or a bug stopped it. A sweep that went to its end is recorded on the session first
+    # (DatasetSession.mark_sweep_done: in a collection, the children swept whole).
     sweepCompleted = pyqtSignal()
 
     sweep_name = "Duplicate"
@@ -70,6 +71,9 @@ class SignatureScanManager(PairSweepManager):
         if force:
             self.reset_epoch()
             self.reset_progress()
+            # Every image again, compared only with fresh signatures: one may have changed
+            # since the last sweep (as DatasetSession.run_duplicate_sweep)
+            self.state.signatures = {}
             targets = list(range(total_pairs))
         else:
             # Get image bases from session (works for both datasets and collections)
@@ -124,10 +128,14 @@ class SignatureScanManager(PairSweepManager):
     def _result_failed(self, base: str, message: str) -> None:
         self.signatureFailed.emit(base, message)
 
-    def _sweep_ended(self, incomplete: Optional[str]) -> None:
-        """sweepCompleted only when every queued image succeeded, else sweepFailed."""
+    def _sweep_ended(self, incomplete: Optional[str], failed: List[str]) -> None:
+        """Record the sweep (all but the *failed* images went through), then sweepCompleted
+        when every queued image succeeded, else sweepFailed."""
         self._force = False
         self._stamp = None
+        if not failed:
+            self.session.settle_duplicate_marks()
+        self.session.mark_sweep_done('duplicates', failed_bases=failed)
         if incomplete is None:
             self.sweepCompleted.emit()
         else:

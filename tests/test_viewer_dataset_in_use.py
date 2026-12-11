@@ -482,9 +482,9 @@ def test_workspace_reset_and_sweep_report_a_lock_from_another_computer_as_foreig
     reset.signals.finished.connect(lambda *args: reset_done.append(args))
     reset._reset()
 
-    [(*_counts, failure_lines, sweep_writes)] = swept
+    [(sweep_result, sweep_writes)] = swept
     [(success, failures, reset_writes, _left_in_trash)] = reset_done
-    assert failure_lines == [] and (success, failures) == (1, 0)
+    assert sweep_result.failure_lines() == [] and (success, failures) == (1, 0)
     for writes in (sweep_writes, reset_writes):
         assert (writes.foreign, writes.in_use, writes.unavailable) == ([copied], [], [])
         report = writes.with_skipped("Done", workspace)

@@ -198,7 +198,7 @@ def test_closing_the_viewer_cancels_a_running_pattern_sweep(tmp_path, monkeypatc
     started = threading.Event()
     outcome = {}
 
-    def slow_match(source, bases, matcher, *, cancel_check=None, on_progress=None):
+    def slow_match(source, bases, matcher, *, cancel_check=None, on_progress=None, failed_bases=None):
         started.set()
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:

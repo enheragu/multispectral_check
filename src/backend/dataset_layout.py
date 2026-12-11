@@ -86,22 +86,32 @@ def reserved_name_reason(name: str) -> str:
             f"Rename the folder to include it.")
 
 
+def _is_folder(path: Path) -> bool:
+    """Path.is_dir, False also when it cannot be checked (a parent folder that cannot be
+    entered): such a folder is not looked into, as _walk_dataset_dirs skips one it cannot
+    list, and one folder never stops the scan of a whole workspace."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def has_channel_dir(path: Path) -> bool:
     """Return True if path has an lwir/ or a visible/ subfolder (a dataset, maybe incomplete)."""
-    return any((path / name).is_dir() for name in CHANNEL_DIR_NAMES)
+    return any(_is_folder(path / name) for name in CHANNEL_DIR_NAMES)
 
 
 def is_dataset_dir(path: Path) -> bool:
     """Return True if path is a dataset: a non-reserved folder with lwir/ and visible/."""
     if is_reserved_dir_name(path.name):
         return False
-    return all((path / name).is_dir() for name in CHANNEL_DIR_NAMES)
+    return all(_is_folder(path / name) for name in CHANNEL_DIR_NAMES)
 
 
 def is_reserved_dataset_dir(path: Path) -> bool:
     """Return True if path has lwir/ and visible/ but is not a dataset because its name is reserved."""
     return (is_reserved_dir_name(path.name)
-            and all((path / name).is_dir() for name in CHANNEL_DIR_NAMES))
+            and all(_is_folder(path / name) for name in CHANNEL_DIR_NAMES))
 
 
 def _list_subdirs(path: Path) -> List[Path]:

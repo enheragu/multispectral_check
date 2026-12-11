@@ -159,13 +159,16 @@ class PatternMatcher:
     def match_base(self, source: "ImageSource", base: str) -> Optional[str]:
         """Name of the first pattern the visible, then the lwir, image of base matches, or None.
 
-        The images are read through source.read_image; a missing or undecodable channel is
-        skipped.
+        The images are read through source.read_image; a missing channel (a missing pair) is
+        skipped. An image that exists but cannot be decoded raises ValueError, as in
+        image_signature, so the sweep reports it instead of recording itself as complete.
         """
         for channel in _MATCH_ORDER:
+            if source.get_image_path(base, channel) is None:
+                continue
             gray = source.read_image(base, channel, gray=True)
             if gray is None:
-                continue
+                raise ValueError(f"cannot decode the {channel} image of {base}")
             pattern_name = self.match_image_detailed(gray)
             if pattern_name:
                 return pattern_name

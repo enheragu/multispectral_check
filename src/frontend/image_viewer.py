@@ -73,6 +73,7 @@ from backend.services.view_state_controller import ViewStateController
 from backend.services.workspace_cache_coordinator import get_cache_coordinator
 from backend.services.workspace_config import get_workspace_config_service
 from backend.services.workspace_scan import WorkspaceScanRunnable
+from backend.utils.duplicates import incomplete_sweep_message
 from backend.utils.table_writer import (format_outliers_table,
                                         write_table_to_log)
 from common.log_utils import (is_debug_enabled, log_debug, log_error, log_info, log_perf,
@@ -90,7 +91,7 @@ from frontend.ui_mainwindow import Ui_MainWindow
 from frontend.utils.ui_guards import require_dataset, require_images
 from common.ui_messages import (BUTTON_OPEN_WHEN_FREE, BUTTON_RELOAD_LATER,
                                 BUTTON_RELOAD_NOW, BUTTON_TAKE_OVER,
-                                HOLDER_STARTING_UP, TITLE_CACHE_UNREADABLE,
+                                HOLDER_STARTING_UP, TITLE_CACHE_UNREADABLE, TITLE_DATASET_INCOMPLETE,
                                 TITLE_DATASET_CHANGED_ON_DISK, TITLE_NOT_SAVED,
                                 TITLE_NOT_SAVING, TITLE_NOT_SAVING_UNREADABLE,
                                 MSG_ALL_PAIRS_TRASHED, MSG_OPEN_AFTER_DELETE_JOB, MSG_PAIR_BEING_MOVED,
@@ -103,7 +104,7 @@ from common.ui_messages import (BUTTON_OPEN_WHEN_FREE, BUTTON_RELOAD_LATER,
                                 dataset_display_name,
                                 intrinsic_solve_inherited_warning,
                                 dataset_in_use_message,
-                                cache_unreadable_message,
+                                cache_unreadable_message, incomplete_dataset_message,
                                 disk_conflict_message,
                                 not_saved_on_close_message,
                                 save_failed_message,
@@ -420,6 +421,8 @@ class ImageViewer(QMainWindow):
         # The unreadable cache files already said when the open dataset was opened (file ->
         # why): reading it again says only what is new (_warn_unreadable_cache).
         self._unreadable_warned: Dict[Path, str] = {}
+        # Datasets told to be incomplete when opened (_warn_incomplete_dataset) -> their problems
+        self._incomplete_warned: Dict[Path, Tuple[str, ...]] = {}
         self.progress_tracker = ProgressTracker(self._handle_progress_snapshot)
         self.cancel_controller = CancelController()
         self.queue_manager = ProgressQueueManager(self.progress_tracker, self.cancel_controller)
@@ -2253,9 +2256,9 @@ class ImageViewer(QMainWindow):
                 self._safe_status_message("Duplicate signatures already cached.", 4000)
             return
         if result.status == "queued":
-            label = "Re-running duplicate sweep" if force else "Buscando duplicados"
+            label = "Re-running duplicate sweep" if force else "Looking for duplicates"
             self._safe_status_message(
-                f"{label} en {result.total} imagen(es)…",
+                f"{label} in {result.total} image(s)…",
                 4000,
             )
         self._update_cancel_button()
@@ -2284,10 +2287,6 @@ class ImageViewer(QMainWindow):
 
         patterns_dir = Path(config.patterns_dir)
         threshold = config.pattern_match_threshold
-        if not patterns_dir.exists():
-            self._safe_status_message(f"Pattern sweep: no patterns dir ({patterns_dir}).", 6000)
-            return
-
         bases = self.session.get_all_bases()
         if not bases:
             self._safe_status_message("Pattern sweep: no images.", 3000)
@@ -2298,6 +2297,7 @@ class ImageViewer(QMainWindow):
         total = len(bases)
         task_id = config.progress_task_patterns
         sweep_stamp = stamp(sweep_origin("patterns"))  # one stamp for the marks of this run
+        swept = set(bases)
         runnable = PatternSweepRunnable(source, bases, patterns_dir=patterns_dir, threshold=threshold)
 
         # Start progress bar; the cancel button stops the sweep before its next image
@@ -2330,18 +2330,23 @@ class ImageViewer(QMainWindow):
 
         def _on_failed(message: str) -> None:
             _stop_progress()
-            self._safe_status_message(f"Pattern sweep failed: {message}", 6000)
+            outcome = "not run" if runnable.not_run else "failed"
+            self._safe_status_message(f"Pattern sweep {outcome}: {message}", 6000)
 
         def _on_finished(matched: Dict[str, str], complete: bool) -> None:
             _stop_progress()
             if str(self.session.dataset_path) != started_on:
-                return
-            pattern_counts: Dict[str, int] = {}
-            for pattern_name in matched.values():
-                pattern_counts[pattern_name] = pattern_counts.get(pattern_name, 0) + 1
-            match_count = self.session.apply_pattern_matches(matched, sweep_stamp)
-            if complete:  # a cancelled sweep keeps its marks but is not recorded as done
-                self.session.mark_sweep_done('patterns')
+                return  # another dataset was opened, which cancelled the sweep
+            # The dataset may have changed while the sweep ran: a pair moved to the trash is
+            # not marked (apply_pattern_matches), and the sweep is recorded only when it
+            # compared every pair open now (a restore brings back pairs it never saw).
+            present = set(self.session.get_all_bases())
+            found = {base: name for base, name in matched.items() if base in present}
+            match_count = self.session.apply_pattern_matches(found, sweep_stamp)
+            saw_every_pair = present <= swept
+            failed = runnable.failed_bases
+            if complete and saw_every_pair:  # a cancelled sweep keeps its marks but is not recorded
+                self.session.mark_sweep_done('patterns', failed_bases=failed)
             if match_count:
                 self.invalidate_overlay_cache()
                 self._update_delete_button()
@@ -2349,14 +2354,21 @@ class ImageViewer(QMainWindow):
                 self._mark_cache_dirty()
                 self.load_current()
 
-            # Build summary with per-pattern counts
+            # Every match found, marked or not, and per pattern
+            pattern_counts: Dict[str, int] = {}
+            for pattern_name in found.values():
+                pattern_counts[pattern_name] = pattern_counts.get(pattern_name, 0) + 1
             pattern_summary = ", ".join(f"{name}: {cnt}" for name, cnt in sorted(pattern_counts.items()))
             if complete:
-                msg = f"Pattern sweep: {match_count} match(es) (scanned {total})"
+                msg = f"Pattern sweep: {len(found)} match(es) (scanned {total})"
             else:
-                msg = f"Pattern sweep cancelled: {match_count} match(es) kept"
+                msg = f"Pattern sweep cancelled: {len(found)} match(es) found so far"
             if pattern_summary:
                 msg += f"; {pattern_summary}"
+            if complete and failed:
+                msg += ". " + incomplete_sweep_message(failed, total, sweep="Pattern")
+            elif complete and not saw_every_pair:
+                msg += ". Pairs came back from the trash while it ran: run it again to cover them"
             self._safe_status_message(msg, 8000)
 
             if complete or match_count:
@@ -2465,7 +2477,11 @@ class ImageViewer(QMainWindow):
         # Run duplicate sweep only on first load when we have no cached signatures
         # AND sweep hasn't been marked as done
         sweep_done = self.session.state.cache_data["sweep_flags"].get("duplicates", False)
-        if not self.session.state.signatures and not sweep_done:
+        if self.session.unreadable_cache_files():
+            # Its flag cannot be read, and the end of the sweep would save: every open would
+            # make a new conflict copy. Opening alone writes nothing (DatasetSession.load).
+            log_info("Skipping duplicate sweep (the dataset file cannot be read)", "VIEWER")
+        elif not self.session.state.signatures and not sweep_done:
             log_info("Auto-starting duplicate sweep (no signatures and not done before)", "VIEWER")
             self._prime_signature_scan()
         elif sweep_done:
@@ -2505,6 +2521,7 @@ class ImageViewer(QMainWindow):
         # Refresh the external stereo alignment export now that calibration is loaded.
         self._export_stereo_alignment_snapshot()
         self._warn_unreadable_cache(reload=reload)
+        self._warn_incomplete_dataset(reload=reload)
 
     def _show_placeholder_if_all_trashed(self) -> None:
         """A dataset or collection with every pair in the trash opens with nothing to show."""
@@ -2610,7 +2627,8 @@ class ImageViewer(QMainWindow):
         self._update_delete_button()
         self._update_restore_menu()
         self._update_stats_panel()
-        # Loading imported the children's corner files (DatasetSession.load_collection): save them.
+        # Loading imported the children's corner files and tagged the missing pairs
+        # (DatasetSession.load_collection): save them.
         if self.session.cache_dirty:
             self._mark_cache_dirty()
         self._sync_parallax_with_calibration()
@@ -2618,6 +2636,7 @@ class ImageViewer(QMainWindow):
             self.filter_controller.reconcile_filter_state(show_warning=False)
         self._show_placeholder_if_all_trashed()
         self._warn_unreadable_cache(reload=reload)
+        self._warn_incomplete_dataset(reload=reload)
 
     # ------------------------------------------------------------------
     # Datasets held by another process (dataset_lock)
@@ -2636,6 +2655,9 @@ class ImageViewer(QMainWindow):
             else:
                 loaded = self.session.load(path, take_over_foreign=take_over_foreign)
             self._replace_workspace_reopen(None)
+            # The pattern sweep of what was open stops (the duplicate and blur/motion sweeps
+            # stop in _reset_queue_progress_state)
+            self._cancel_background_jobs()
             return loaded
         except DatasetInUseError as err:
             log_info(f"Not opening {path}: {err}", "VIEWER")
@@ -3029,6 +3051,20 @@ class ImageViewer(QMainWindow):
             QMessageBox.warning(self, TITLE_CACHE_UNREADABLE,
                                 cache_unreadable_message([(str(path), why) for path, why in new.items()]))
 
+    def _warn_incomplete_dataset(self, *, reload: bool = False) -> None:
+        """What was just opened holds a dataset whose missing pairs cannot be told (a channel
+        folder missing, without images or unreadable: DatasetSession.incomplete_datasets):
+        name it, and say that its pairs are not tagged. A ``reload`` says only what was not
+        said yet, as _warn_unreadable_cache."""
+        incomplete = {path: tuple(problems) for path, problems in self.session.incomplete_datasets().items()}
+        new = {path: problems for path, problems in incomplete.items()
+               if not reload or self._incomplete_warned.get(path) != problems}
+        self._incomplete_warned = incomplete
+        if new:
+            root = Path(self.session.dataset_path) if self.session.loaded_kind == "collection" else None
+            QMessageBox.warning(self, TITLE_DATASET_INCOMPLETE, incomplete_dataset_message(
+                [(dataset_display_name(path, root), problems) for path, problems in new.items()]))
+
     def _save_before_closing(self, *, allow_cancel: bool = True) -> "_CloseCheck":
         """Save the open dataset or collection before it is closed: whether it may close now.
 
@@ -3258,7 +3294,7 @@ class ImageViewer(QMainWindow):
     def _reset_queue_progress_state(self) -> None:
         self.queue_manager.reset()
         self.signature_manager.reset_progress()
-        self.quality_manager.reset()
+        self.quality_manager.stop()
 
     def _handle_progress_snapshot(self, snapshot) -> None:
         if self.progress_panel:
@@ -3335,20 +3371,29 @@ class ImageViewer(QMainWindow):
         self._safe_status_message(f"Duplicate analysis failed for {base}: {message}", 4000)
 
     def _handle_signature_sweep_completed(self) -> None:
-        """Record the completed duplicate sweep and refresh the workspace summary.
+        """Save the completed duplicate sweep (SignatureScanManager recorded it) and refresh the
+        workspace summary.
 
         Only a sweep in which every image got its signatures arrives here (a cancelled or
         partly failed one reports sweepFailed). With a collection open, the flush
         distributes the flag to every child cache.
         """
         log_info("Duplicate sweep completed successfully", "VIEWER")
-        self.session.mark_sweep_done('duplicates')
+        # Its end may have taken back stale duplicate marks (settle_duplicate_marks)
+        self.invalidate_overlay_cache()
+        self._update_delete_button()
+        self._update_stats_panel()
+        self.load_current()
         self._persist_and_refresh_workspace()
 
     def _handle_sweep_failed(self, summary: str) -> None:
-        """A cancelled or partly failed duplicate or quality sweep is not recorded as done."""
+        """A cancelled or partly failed duplicate or quality sweep is not recorded as done; in
+        a collection, the children it went through whole are (DatasetSession.mark_sweep_done),
+        and are saved."""
         log_warning(summary, "VIEWER")
         self._safe_status_message(summary, 6000)
+        if self.session.cache_dirty:
+            self._mark_cache_dirty()
 
     def _handle_calibration_detection_error(self, base: str, message: str) -> None:
         """Count detection errors during an auto-search so the summary can report them."""

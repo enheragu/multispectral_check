@@ -107,7 +107,7 @@ def test_session_and_gui_paths_give_the_same_marks(dataset, patterns_dir, tmp_pa
     shutil.copytree(dataset, copy)
 
     session_sweep = _session(dataset)
-    assert session_sweep.run_pattern_sweep(_matcher(patterns_dir)) == 2
+    assert session_sweep.run_pattern_sweep(_matcher(patterns_dir)) == 3  # every match, m1 (tagged by hand) too
 
     runnable_session = _session(copy)
     runnable = PatternSweepRunnable(runnable_session.image_source, runnable_session.get_all_bases(),
@@ -152,7 +152,7 @@ def test_a_cancel_after_the_last_image_still_completes_the_sweep(dataset, patter
         return len(checks) > len(session.get_all_bases())
 
     assert session.run_pattern_sweep(_matcher(patterns_dir),
-                                     cancel_check=_cancel_once_every_image_was_checked) == 2
+                                     cancel_check=_cancel_once_every_image_was_checked) == 3
     assert session.state.cache_data["sweep_flags"]["patterns"] is True
 
 
@@ -180,7 +180,7 @@ def test_session_sweep_reports_through_its_reporter_and_draws_no_bar_of_its_own(
     monkeypatch.setattr(pattern_sweep_mod, "tqdm", _no_bar)
     session = _session(dataset)
     reporter = _FakeReporter()
-    assert session.run_pattern_sweep(_matcher(patterns_dir), reporter=reporter) == 2
+    assert session.run_pattern_sweep(_matcher(patterns_dir), reporter=reporter) == 3
     assert reporter.advanced == len(session.get_all_bases())
     assert session.state.cache_data["sweep_flags"]["patterns"] is True
 
@@ -188,7 +188,7 @@ def test_session_sweep_reports_through_its_reporter_and_draws_no_bar_of_its_own(
 def test_session_sweep_stops_when_its_reporter_is_cancelled(dataset, patterns_dir):
     session = _session(dataset)
     reporter = _FakeReporter(cancel_after=1)
-    assert session.run_pattern_sweep(_matcher(patterns_dir), reporter=reporter) == 0  # m1 is manual
+    assert session.run_pattern_sweep(_matcher(patterns_dir), reporter=reporter) == 1  # m1, found (tagged by hand)
     assert reporter.advanced == 1
     assert session.state.cache_data["sweep_flags"]["patterns"] is False
 
@@ -202,7 +202,7 @@ def test_cancelled_session_sweep_keeps_its_marks_but_is_not_done(dataset, patter
         checks.append(True)
         return len(checks) > 4
 
-    assert session.run_pattern_sweep(_matcher(patterns_dir), cancel_check=_cancel_after_four_images) == 1
+    assert session.run_pattern_sweep(_matcher(patterns_dir), cancel_check=_cancel_after_four_images) == 2  # m1, p1
     assert _marks(session) == {"m1": (REASON_USER, False), "p1": ("pattern:square.png", True)}
     assert session.state.cache_data["sweep_flags"]["patterns"] is False
 
@@ -360,6 +360,6 @@ def test_workspace_batch_runner_advances_the_dataset_reporter(dataset, patterns_
         session, SweepConfig(run_patterns=True, matcher=_matcher(patterns_dir)), reporter=reporter)
 
     assert result.success
-    assert result.patterns == 2
+    assert result.patterns == 3  # every match, m1 (tagged by hand) too
     assert reporter.advanced == len(session.get_all_bases())
     assert session.state.cache_data["sweep_flags"]["patterns"] is True

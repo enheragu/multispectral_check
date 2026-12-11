@@ -111,7 +111,6 @@ def test_distribute_writes_nested_marks_into_the_nested_child(nested):
         marks={"a/b/seq1/b1": {"reason": "blurry", "auto": True}},
         calibration={"a/b/b2": {"auto": True, "results": {"lwir": True, "visible": True}}},
         overrides=set(),
-        sweep_flags={},
     )
 
     ab = _read_cache(nested / "a" / "b")
@@ -130,7 +129,6 @@ def test_distribute_ignores_unresolvable_bases(nested):
         marks={"c/c1": {"reason": "user_marked", "auto": False}, "zz/c1": {"reason": "blurry", "auto": True}},
         calibration={"zz/c1": {"auto": True}},
         overrides=set(),
-        sweep_flags={},
     )
 
     c = _read_cache(nested / "c")
@@ -150,7 +148,7 @@ def test_dataset_holding_a_child_dataset_is_not_a_child(tmp_path):
     assert sorted(col.child_dirs) == ["a/b"]
 
     col.aggregate_from_children()  # the read each child save is based on
-    col.distribute_to_children(marks={}, calibration={}, overrides=set(), sweep_flags={})
+    col.distribute_to_children(marks={}, calibration={}, overrides=set())
 
     assert _read_cache(col_dir / "a")["marks"] == {"b/x": {"reason": "user_marked", "auto": False}}
 

@@ -1,7 +1,7 @@
 """Regression: a sweep completed at collection level must propagate its sweep flag
-to every child dataset's cache, so the workspace table (which ORs children's flags)
-reflects it. All sweep types ride the same `distribute_to_children` path — not just
-duplicates.
+to the cache of every child it went through, so the workspace table (which shows a sweep
+done once every child with pairs did it) reflects it. All sweep types ride the same
+`record_sweep_done` + `distribute_to_children` path — not just duplicates.
 """
 import yaml
 
@@ -19,12 +19,9 @@ def test_distribute_propagates_all_sweep_flags_to_children(sample_collection):
     assert collection.discover_children()
 
     collection.aggregate_from_children()  # the read each child save is based on
-    collection.distribute_to_children(
-        marks={},
-        calibration={},
-        overrides=set(),
-        sweep_flags={"patterns": True, "quality": True},
-    )
+    for sweep in ("patterns", "quality"):
+        collection.record_sweep_done(sweep, collection.child_dirs)
+    collection.distribute_to_children(marks={}, calibration={}, overrides=set())
 
     for child in ("dataset_1", "dataset_2"):
         flags = _read_child_sweep(sample_collection / child)
@@ -34,7 +31,7 @@ def test_distribute_propagates_all_sweep_flags_to_children(sample_collection):
 
 def test_distribute_only_sets_true_flags(sample_collection):
     # A child that already recorded 'duplicates' must keep it when a later collection
-    # sweep distributes only 'patterns' (merge sets True flags, never resets to False).
+    # sweep records only 'patterns' (flags are raised, never reset to False).
     collection = Collection(sample_collection)
     assert collection.discover_children()
     child_dir = sample_collection / "dataset_1"
@@ -43,12 +40,8 @@ def test_distribute_only_sets_true_flags(sample_collection):
     )
 
     collection.aggregate_from_children()  # the read each child save is based on
-    collection.distribute_to_children(
-        marks={},
-        calibration={},
-        overrides=set(),
-        sweep_flags={"patterns": True, "duplicates": False},
-    )
+    collection.record_sweep_done("patterns", collection.child_dirs)
+    collection.distribute_to_children(marks={}, calibration={}, overrides=set())
 
     flags = _read_child_sweep(child_dir)
     assert flags.get("duplicates") is True   # preserved, not reset by the False value

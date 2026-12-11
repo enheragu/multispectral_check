@@ -836,6 +836,31 @@ def cache_unreadable_message(files: Sequence[Tuple[str, str]]) -> str:
             "Fix or remove the file and open the dataset again to work on it normally.")
 
 
+TITLE_DATASET_INCOMPLETE = "Incomplete dataset"
+
+
+def no_pattern_templates_message(patterns_dir: Path) -> str:
+    """Why a pattern sweep did not run: no template image could be read in ``patterns_dir``."""
+    return f"no pattern template in {patterns_dir}: nothing was compared"
+
+
+def incomplete_dataset_line(problems: Sequence[str]) -> str:
+    """Why the missing pairs of a dataset were not tagged (DatasetLoader.channel_problems)."""
+    return f"incomplete dataset ({'; '.join(problems)}): its missing pairs are not tagged"
+
+
+def incomplete_dataset_message(datasets: Sequence[Tuple[str, Sequence[str]]]) -> str:
+    """Datasets opened with a channel folder missing, empty or unreadable (ImageViewer).
+
+    ``datasets``: (dataset name, its problems).
+    """
+    listed = "\n".join(f"{name}: {'; '.join(problems)}" for name, problems in datasets)
+    return (f"Some images have no pair because a whole channel is missing or cannot be read:\n{listed}\n\n"
+            "Their pairs are not tagged as missing_pair, so nothing is deleted for it. Copy the "
+            "missing images or fix the folder (permissions, a disk not mounted), then open the "
+            "dataset again.")
+
+
 def workspace_schema_not_copied_message(workspace_copy: Path) -> str:
     """A label schema was loaded but could not replace the workspace's copy (copy_yaml logged
     why), which every dataset of the workspace reads when it opens."""

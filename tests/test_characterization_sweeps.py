@@ -152,7 +152,7 @@ def test_gui_pattern_sweep_marks_unmarked_matching_images(workspace, open_viewer
     assert viewer.state.cache_data["sweep_flags"]["patterns"] is True
 
 
-def test_gui_duplicate_sweep_marks_both_images_of_a_duplicate_pair(workspace, open_viewer):
+def test_gui_duplicate_sweep_marks_the_repeated_image_and_keeps_the_first_copy(workspace, open_viewer):
     ds = vh.make_dataset(workspace / "dsA", ["b1", "b2", "b3", "b4"])
     _copy_pair(ds, "b2", "b3")
     vh.prepare_dataset(ds, {})  # flags the duplicate sweep as done: no scan on open
@@ -163,7 +163,7 @@ def test_gui_duplicate_sweep_marks_both_images_of_a_duplicate_pair(workspace, op
     _run_gui_duplicate_sweep(viewer)
     _viewer_save(viewer)
 
-    assert _saved(ds) == {"b2": (REASON_DUPLICATE, True), "b3": (REASON_DUPLICATE, True)}
+    assert _saved(ds) == {"b3": (REASON_DUPLICATE, True)}  # b2, the first copy, is kept
 
 
 def test_opening_a_dataset_marks_an_image_without_its_pair(workspace):
@@ -187,9 +187,9 @@ def test_workspace_duplicate_and_missing_pair_sweeps_mark_every_dataset(workspac
 
     _run_workspace_sweep(workspace, monkeypatch, run_missing=True, run_duplicates=True)
 
-    assert _saved(ds_a) == {"a1": (REASON_DUPLICATE, True), "a2": (REASON_DUPLICATE, True)}
+    assert _saved(ds_a) == {"a2": (REASON_DUPLICATE, True)}  # the first copy of each is kept
     assert _saved(ds_b) == {"m1": (REASON_MISSING_PAIR, True)}
-    assert _saved(ds_c) == {"d1": (REASON_DUPLICATE, True), "d2": (REASON_DUPLICATE, True)}
+    assert _saved(ds_c) == {"d2": (REASON_DUPLICATE, True)}
     for ds in (ds_a, ds_b, ds_c):
         session = DatasetSession()
         assert session.load(ds)
@@ -198,8 +198,9 @@ def test_workspace_duplicate_and_missing_pair_sweeps_mark_every_dataset(workspac
 
 # --- blur/motion (QualityScanManager) ------------------------------------------------
 
-def _finalize_quality_marks(records):
-    """Run QualityScanManager._sweep_ended on ``records``; return (marks, finished counts)."""
+def _finalize_quality_marks(records, ds):
+    """Run QualityScanManager._sweep_ended on ``records``, with a dataset open at ``ds`` (a
+    sweep is never recorded on a dataset without pairs); return (marks, finished counts)."""
     from backend.services.quality.quality_controller import QualityController
     from backend.services.quality.quality_scan_manager import QualityScanManager
 
@@ -208,6 +209,7 @@ def _finalize_quality_marks(records):
             return lambda *args, **kwargs: None
 
     session = DatasetSession()
+    assert session.load(vh.make_dataset(ds, ["pair"]))
     manager = QualityScanManager(
         parent=None, session=session, controller=QualityController(),
         progress_tracker=_Stub(), cancel_controller=_Stub(),
@@ -216,7 +218,7 @@ def _finalize_quality_marks(records):
     finished = []
     manager.finished.connect(lambda blurry, motion: finished.append((blurry, motion)))
     manager._records = list(records)
-    manager._sweep_ended(None)
+    manager._sweep_ended(None, [])
     marks = {b: (e["reason"], e["auto"]) for b, e in session.state.cache_data["marks"].items()}
     return marks, finished, session
 
@@ -236,7 +238,7 @@ def test_quality_sweep_end_marks_the_same_bases_as_today(workspace):
         R("no_metrics", lwir=M(None, None), visible=M(None, None)),
     ]
 
-    marks, finished, session = _finalize_quality_marks(records)
+    marks, finished, session = _finalize_quality_marks(records, workspace / "ds")
 
     assert marks == {
         "vis_blur": (REASON_BLURRY, True),

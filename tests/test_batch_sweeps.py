@@ -69,7 +69,7 @@ def test_undecodable_image_keeps_the_duplicates_found_and_the_following_sweeps(t
     assert flags["quality"] is False
     write_cache_payload(session.snapshot_cache_payload())
     saved = vh.saved_marks(ds)
-    assert {b for b, reason in saved.items() if reason == REASON_DUPLICATE} == {"b1", "b2"}
+    assert {b for b, reason in saved.items() if reason == REASON_DUPLICATE} == {"b2"}  # b1, the first copy, kept
     assert vh.saved_sweep_flag(ds) is False
     assert vh.saved_sweep_flag(ds, "quality") is False  # incomplete: b4 cannot be decoded
 
