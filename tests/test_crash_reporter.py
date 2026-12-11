@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 import zipfile
+from pathlib import Path
 
 from common import crash_reporter, log_utils
 from common.crash_reporter import build_crash_bundle, build_report_bundle
@@ -81,17 +82,19 @@ def test_log_file_sink_mirrors_output(tmp_path):
 
 
 def test_install_handler_produces_bundle_on_excepthook(tmp_path, monkeypatch):
-    # The hook shows a modal dialog; under offscreen with a QApplication already
-    # live (from another test) QMessageBox.exec() would block forever, so stub it.
-    monkeypatch.setattr(crash_reporter, "_show_dialog", lambda *a, **k: None)
+    # The hook announces the bundle with the GUI's modal dialog; under offscreen with a
+    # QApplication already live (from another test) QMessageBox.exec() would block forever, so
+    # record it instead.
+    shown = []
     monkeypatch.setattr(crash_reporter, "_reported_failures", set())
     saved = sys.excepthook
     try:
         sys.excepthook = lambda *a, **k: None  # silence the chained-to hook
-        crash_reporter.install_crash_handler(tmp_path, version="2.0.0", commit="")
+        crash_reporter.install_crash_handler(tmp_path, version="2.0.0", commit="", announce=shown.append)
         sys.excepthook(*_exc_info())
         bundles = list((tmp_path / "reports").glob("crash_2.0.0_*.zip"))
         assert len(bundles) == 1
+        assert shown == bundles
     finally:
         sys.excepthook = saved
 
@@ -143,11 +146,10 @@ def test_system_info_lists_dependency_versions():
 
 def _install_quiet_handler(tmp_path, monkeypatch, shown):
     """Install the crash handler with the dialog recorded instead of shown."""
-    monkeypatch.setattr(crash_reporter, "_show_dialog", lambda bundle: shown.append(
-        (bundle, threading.current_thread() is threading.main_thread())))
     monkeypatch.setattr(crash_reporter, "_reported_failures", set())
     monkeypatch.setattr(sys, "excepthook", lambda *a, **k: None)  # silence the chained-to hook
-    crash_reporter.install_crash_handler(tmp_path, version="2.0.0", commit="")
+    crash_reporter.install_crash_handler(tmp_path, version="2.0.0", commit="", announce=lambda bundle: shown.append(
+        (bundle, threading.current_thread() is threading.main_thread())))
     return sys.excepthook
 
 
@@ -320,3 +322,82 @@ def test_system_info_names_the_host():
 
 def test_app_commit_outside_a_checkout_is_empty(tmp_path):
     assert app_commit(tmp_path) == ""
+
+
+def test_the_crash_dialog_names_the_report_and_where_to_send_it(tmp_path, monkeypatch):
+    """The dialog is the frontend's (common has no widgets): it shows the report's path and the
+    support address, and one error raised again while it is open does not open another."""
+    from PyQt6.QtWidgets import QApplication, QMessageBox
+
+    from config import SUPPORT_EMAIL
+    from frontend.widgets import crash_dialog
+
+    app = QApplication.instance() or QApplication([])
+    bundle = tmp_path / "reports" / "crash_2.0.0_x.zip"
+    shown = []
+
+    def _exec(box):
+        shown.append(box.informativeText())
+        crash_dialog.show_crash_dialog(bundle)  # the same error again while it is open
+        return QMessageBox.StandardButton.Close
+
+    monkeypatch.setattr(QMessageBox, "exec", _exec)
+    crash_dialog.show_crash_dialog(bundle)
+    assert len(shown) == 1 and str(bundle) in shown[0] and SUPPORT_EMAIL in shown[0]
+    assert app is not None
+
+
+def test_open_folder_opens_the_reports_folder_after_a_crash_and_on_demand(tmp_path, monkeypatch):
+    """Both report dialogs (the crash one and Help > Report a problem) name the report and the
+    support address, and their Open folder button opens the folder that holds the report."""
+    from PyQt6.QtGui import QDesktopServices
+    from PyQt6.QtWidgets import QApplication, QMessageBox, QWidget
+
+    from config import SUPPORT_EMAIL
+    from frontend.image_viewer import ImageViewer
+    from frontend.widgets import crash_dialog
+
+    app = QApplication.instance() or QApplication([])
+    bundle = tmp_path / "reports" / "report_2.0.0_x.zip"
+    shown, opened = [], []
+
+    def _exec(box):
+        shown.append((box.windowTitle(), box.informativeText()))
+        box._clicked = next(b for b in box.buttons() if b.text() == "Open folder")
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", _exec)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: box._clicked)
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()))
+    monkeypatch.setattr(crash_reporter, "build_report_bundle", lambda *a, **k: bundle)
+
+    crash_dialog.show_crash_dialog(bundle)
+    parent = QWidget()
+    ImageViewer._create_and_show_report(parent, "Help -> Report a problem")
+
+    assert [title for title, _ in shown] == ["Unexpected error", "Report a problem"]
+    assert all(str(bundle) in text and SUPPORT_EMAIL in text for _, text in shown)
+    assert opened == [str(bundle.parent.resolve())] * 2
+    assert app is not None
+
+
+def test_table_logs_go_to_the_logs_folder_of_the_session_log(monkeypatch):
+    """Without a folder, a table log (calibration outliers, workspace sweep) goes to the
+    repository's logs/ folder, where the session log is (it went to src/logs/). Nothing is
+    written: the file is caught as it is opened."""
+    import io
+
+    from backend.utils import table_writer
+
+    opened = []
+    monkeypatch.setitem(table_writer.write_table_to_log.__kwdefaults__, "logs_dir", None)  # conftest isolates it
+    monkeypatch.setattr(Path, "mkdir", lambda self, *args, **kwargs: None)
+    monkeypatch.setattr(table_writer, "open", lambda path, *args, **kwargs: opened.append(Path(path)) or io.StringIO(),
+                        raising=False)
+
+    path = table_writer.write_table_to_log([[1]], ["a"], "table")
+
+    repository = Path(__file__).resolve().parents[1]
+    assert opened == [path] == [repository / "logs" / "table.txt"]
+    from config import PROJECT_ROOT
+    assert path.parent == crash_reporter.logs_dir(PROJECT_ROOT)

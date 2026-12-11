@@ -12,7 +12,7 @@ from backend.dataset_layout import is_collection_dir
 from backend.services.calibration.calibration_entries import OUTLIER_CHANNELS
 from backend.services.calibration_corners_io import apply_corner_change, save_conflict_corners
 from backend.utils.cache import (CacheData, DatasetCache, dataset_entry_problem,
-                                 ensure_dataset_entry, load_cache,
+                                 empty_dataset_entry, ensure_dataset_entry, load_cache,
                                  normalize_dataset_entry, save_cache,
                                  overrides_to_yaml, serialize_calibration,
                                  serialize_dataset_entry, touch_dataset, trim_cache)
@@ -205,19 +205,16 @@ class CacheService:
             self.save()
 
     def clear_dataset_cache(self, dataset_path: Path) -> None:
-        path_str = str(dataset_path)
-        datasets = self._cache.get("datasets")
-        if isinstance(datasets, dict):
-            datasets.pop(path_str, None)
+        """Delete the dataset's cache file (a reset) and, for the active dataset, start its entry
+        anew. The dataset stays in the recents: it still exists."""
         cache_file = dataset_path / get_config().dataset_cache_filename
         try:
             cache_file.unlink()
         except OSError:
             pass
-        if self._dataset_path == path_str:
+        if self._dataset_path == str(dataset_path):
             self._dataset_entry = empty_dataset_entry()
             self._dataset_base = SaveBase(file_stamp(cache_file))
-        self.save()
 
     def save(self) -> None:
         """Persist the global app cache; headless services keep it in memory only."""
@@ -346,28 +343,6 @@ class CacheService:
         """The open dataset's cache file -> its conflict copy, when its saves are refused
         (SaveBase.conflicted); empty otherwise. Never waits for a save in progress."""
         return not_saving(self.save_bases())
-
-
-def empty_dataset_entry() -> DatasetCache:
-    # Schema must match normalize_dataset_entry (backend/utils/cache.py). The
-    # 'signatures'/'matrices'/'extrinsic' keys were never read, persisted, or
-    # produced by normalize — dropped to keep the empty and loaded shapes equal.
-    return {
-        "marks": {},  # Unified format: {base: {reason: str, auto: bool}}
-        "reason_counts": {},
-        "calibration": {},
-        "extrinsic_errors": {},
-        "overrides": [],
-        "note": "",
-        "archived": {},
-        "total_pairs": 0,
-        "sweep_flags": {
-            "duplicates": False,
-            "missing": False,
-            "quality": False,
-            "patterns": False,
-        },
-    }
 
 
 def load_dataset_cache_file(cache_path: Path) -> Tuple[DatasetCache, "SaveBase"]:
@@ -716,7 +691,6 @@ __all__ = [
     "SAVE_WRITTEN",
     "SaveBase",
     "SaveOutcome",
-    "empty_dataset_entry",
     "load_dataset_cache_file",
     "not_saving",
     "save_dataset_cache_file",

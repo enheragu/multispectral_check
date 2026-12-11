@@ -110,7 +110,7 @@ Calibration needs a dataset with images of a chessboard seen by both cameras. Th
      <img src="media/getting_started/11_calibration_report_poses.png" alt="Calibration report: variety of board poses" width="32%">
    </p>
 
-   If too few views or pairs are accurate enough to reject the bad ones, the error stays above the limit. The calibration is still saved, but the app warns when the solve finishes, and the report and the dataset statistics mark it **Unreliable** in red. Add or recapture calibration images and compute it again.
+   With few views or pairs (fewer than 6 views per camera, or 10 pairs), the calibration cannot leave out the bad ones. If too few are accurate enough to reject the rest, the error stays above the limit. In both cases the calibration is still saved, but the app warns when the solve finishes, and the report and the dataset statistics mark it **Unreliable** in red. Add or recapture calibration images and compute it again.
 
 7. To use this calibration for the other datasets of the workspace, choose *Workspace › Default Calibration › Set from current dataset…*. Datasets without a calibration of their own use the default one.
 

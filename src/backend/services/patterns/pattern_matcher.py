@@ -17,13 +17,14 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from backend.dataset_loader import read_image_file
+from backend.dataset_loader import IMAGE_EXTS, read_image_file
 from common.log_utils import log_info, log_warning, log_debug, is_debug_enabled
 
 if TYPE_CHECKING:
     from backend.services.image_source import ImageSource
 
-_SUPPORTED_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+# A pattern template may be any image a dataset holds, or a BMP or TIFF file
+_TEMPLATE_EXTS = frozenset((*IMAGE_EXTS, ".bmp", ".tif", ".tiff"))
 # The channel matched first decides which pattern name match_base returns: its own order,
 # so reordering the shared CHANNEL_DIR_NAMES cannot change the sweep's result.
 _MATCH_ORDER = ("visible", "lwir")
@@ -106,14 +107,14 @@ class PatternMatcher:
 
     Two-stage matching:
     1. Fast histogram correlation (threshold ~0.7) - quick rejection
-    2. SSIM structural similarity (threshold ~0.85) - confirmation
+    2. SSIM structural similarity (``threshold``, config.pattern_match_threshold) - confirmation
     """
 
     def __init__(
         self,
         patterns_dir: Path,
         *,
-        threshold: float = 0.85,
+        threshold: float,
         hist_threshold: float = 0.7,
         comparison_size: int = 256,
     ) -> None:
@@ -133,7 +134,7 @@ class PatternMatcher:
         loaded_count = 0
 
         for path in sorted(self.patterns_dir.iterdir()):
-            if not path.is_file() or path.suffix.lower() not in _SUPPORTED_EXTS:
+            if not path.is_file() or path.suffix.lower() not in _TEMPLATE_EXTS:
                 continue
             img = _read_template(path)
             if img is None:

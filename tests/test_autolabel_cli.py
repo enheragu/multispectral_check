@@ -63,13 +63,12 @@ class _FakeDetector(DetectionModel):
 
 
 @pytest.fixture(autouse=True)
-def cli_state(monkeypatch, tmp_path):
+def cli_state(monkeypatch):
     """Restore the log level, log file and labeller; the default CLI log goes under
-    tmp_path/project instead of the repository's logs/."""
+    tmp_path/project (conftest's isolated_cli_logs)."""
     monkeypatch.setattr(log_utils, "_LOG_LEVEL", log_utils._LOG_LEVEL)
     monkeypatch.setattr(log_utils, "_LOG_FILE", None)
     monkeypatch.setattr(provenance, "_labeller", None)
-    monkeypatch.setattr(cli, "_PROJECT_ROOT", tmp_path / "project")
     yield
     if log_utils._LOG_FILE is not None:
         log_utils._LOG_FILE.close()

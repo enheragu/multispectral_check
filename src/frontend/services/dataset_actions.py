@@ -197,7 +197,8 @@ class DatasetActions:
     def clear_empty_datasets(self) -> None:
         """Workspace › Clear empty dataset folders: delete, after a confirmation that lists
         them with what they hold, the dataset folders under a root that hold nothing to lose
-        (find_removable_dataset_dirs): only empty folders and the app's cache files."""
+        (find_removable_dataset_dirs): only empty folders, the app's cache files and the file
+        browsers' .DS_Store and Thumbs.db."""
         self.operation_guard.run(OP_CLEAR_EMPTY, self._clear_empty_datasets)
 
     def _clear_empty_datasets(self) -> None:
@@ -224,8 +225,8 @@ class DatasetActions:
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("Cleanup")
         box.setText("\n".join([
-            f"Found {len(candidates)} dataset folder(s) with no data, only empty folders and "
-            "cache files of this app:",
+            f"Found {len(candidates)} dataset folder(s) with no data, only empty folders, "
+            "cache files of this app and the .DS_Store or Thumbs.db files of file browsers:",
             *listed[:10],
             *([f"... and {len(listed) - 10} more (Show Details)"] if len(listed) > 10 else []),
             "",

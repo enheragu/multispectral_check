@@ -5,8 +5,8 @@ a collection. The persisted-suggestions layout adds labels/suggestions/<base>.ya
 per image, no channel subfolders) and labels/autolabel_runs.yaml; neither may change how a
 dataset is detected, listed or counted.
 
-Pinned through the public entry points: Collection, workspace_inspector.scan_workspace,
-WorkspaceManager.scan_workspace and DatasetSession.load.
+Pinned through the public entry points: Collection, workspace_inspector.scan_workspace (with
+and without deriving the label totals) and DatasetSession.load.
 """
 from pathlib import Path
 
@@ -101,15 +101,11 @@ def test_scan_workspace_kinds_and_counts(workspace):
     assert (col.stats.total_pairs, col.labels_total) == (3, 1)
 
 
-def test_workspace_manager_discovers_the_same_datasets(workspace, tmp_path, monkeypatch):
+def test_the_workspace_table_scan_discovers_the_same_datasets(workspace, tmp_path, monkeypatch):
     isolate_app_home(tmp_path, monkeypatch)
-    from backend.services.handler_registry import get_handler_registry
-    from backend.services.workspace_manager import WorkspaceManager
-    # The manager registers its handlers globally: keep them out of later tests.
-    monkeypatch.setattr(get_handler_registry(), "_handlers", {})
 
     infos = {info.path.relative_to(workspace).as_posix(): info
-             for info in WorkspaceManager(workspace).scan_workspace()}
+             for info in scan_workspace(workspace, derive_labels=False)}
 
     assert set(infos) == {"ds", "col", "col/a", "col/b"}
     assert not infos["ds"].is_collection and infos["ds"].parent is None

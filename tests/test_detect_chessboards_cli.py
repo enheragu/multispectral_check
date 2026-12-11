@@ -31,12 +31,11 @@ CORNERS = [[0.1, 0.2], [0.3, 0.4]]
 
 
 @pytest.fixture(autouse=True)
-def cli_state(monkeypatch, tmp_path):
+def cli_state(monkeypatch):
     """Restore the log level and log file; the default CLI log goes under tmp_path/project
-    instead of the repository's logs/."""
+    (conftest's isolated_cli_logs)."""
     monkeypatch.setattr(log_utils, "_LOG_LEVEL", log_utils._LOG_LEVEL)
     monkeypatch.setattr(log_utils, "_LOG_FILE", None)
-    monkeypatch.setattr(cli, "_PROJECT_ROOT", tmp_path / "project")
     yield
     if log_utils._LOG_FILE is not None:
         log_utils._LOG_FILE.close()

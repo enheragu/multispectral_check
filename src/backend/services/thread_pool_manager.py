@@ -62,34 +62,6 @@ class ThreadPoolManager:
         assert self._calibration_pool is not None, "Calibration pool creation failed"
         return self._calibration_pool
 
-    def get_limits(self) -> WorkerLimits:
-        """Get current worker limits configuration."""
-        return self.limits
-
-    def active_thread_count(self) -> int:
-        """Get total active threads across all managed pools.
-
-        Returns:
-            Number of currently active threads
-        """
-        count = self._global_pool.activeThreadCount()
-        pool = self._calibration_pool
-        if pool is not None:
-            count += pool.activeThreadCount()
-        return count
-
-    def max_thread_count(self) -> int:
-        """Get maximum possible threads across all pools.
-
-        Returns:
-            Maximum thread count configured
-        """
-        count = self._global_pool.maxThreadCount()
-        pool = self._calibration_pool
-        if pool is not None:
-            count += pool.maxThreadCount()
-        return count
-
 
 # Global singleton instance
 _POOL_MANAGER: Optional[ThreadPoolManager] = None

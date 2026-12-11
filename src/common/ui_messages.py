@@ -262,8 +262,9 @@ HELP_MENU_SECTIONS: Sequence[Tuple[str, Sequence[Tuple[str, str]]]] = [
             ),
             (
                 "Check calibration report",
-                "Show the latest matrices, reprojection errors, and charts. A result whose error stays "
-                "above the outlier ceiling is marked Unreliable in red. A calibration inherited from a "
+                "Show the latest matrices, reprojection errors, and charts. A result solved with few "
+                "views or pairs, or whose error stays above the outlier ceiling, is marked Unreliable "
+                "in red. A calibration inherited from a "
                 "collection or the workspace default is shown with a header that names its source. "
                 "The report can be exported as PDF.",
             ),

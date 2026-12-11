@@ -169,7 +169,7 @@ def test_legacy_flags_without_provenance_are_reset_by_a_solve(tmp_path, monkeypa
 def test_selecting_outliers_on_a_non_candidate_creates_nothing(viewer):
     viewer.state.set_calibration_candidate("b5", False, origin=ORIGIN_MANUAL)
 
-    viewer._apply_outlier_selection({}, {"lwir": {"b5"}, "stereo": {"b5"}}, origin=ORIGIN_MANUAL, show_status=False)
+    viewer._apply_outlier_selection({}, {"lwir": {"b5"}, "stereo": {"b5"}}, show_status=False)
     viewer._handle_calibration_solved({"channels": {"visible": {"rejected_views": ["b5"]}}})
     viewer._handle_extrinsic_solved({"per_pair_errors": [{"base": "b5", "rejected": True}]})
 

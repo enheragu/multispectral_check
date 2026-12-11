@@ -34,12 +34,11 @@ def workspace(tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def log_state(monkeypatch, tmp_path):
+def log_state(monkeypatch):
     """Restore the global log level and log file after the test; configure() writes its
-    default CLI log under tmp_path/project instead of the repository's logs/."""
+    default CLI log under tmp_path/project (conftest's isolated_cli_logs)."""
     monkeypatch.setattr(log_utils, "_LOG_LEVEL", log_utils._LOG_LEVEL)
     monkeypatch.setattr(log_utils, "_LOG_FILE", None)
-    monkeypatch.setattr(cli, "_PROJECT_ROOT", tmp_path / "project")
     yield
     if log_utils._LOG_FILE is not None:
         log_utils._LOG_FILE.close()

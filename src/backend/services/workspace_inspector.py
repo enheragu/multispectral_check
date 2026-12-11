@@ -14,6 +14,8 @@ from backend.dataset_layout import (CHANNEL_DIR_NAMES, MANAGED_SUBDIRS, WORKSPAC
 from backend.dataset_loader import list_channel_bases
 from backend.services.cache_service import (SaveOutcome, load_dataset_cache_file,
                                             save_dataset_note_entry)
+from backend.services.labels.label_summary_derivation import (get_labels_summary,
+                                                              load_labels_summary_cache)
 from backend.services.stats_manager import DatasetStats
 from backend.services.summary_derivation import derive_summary_from_entry
 from backend.services.thread_pool_manager import get_thread_pool_manager
@@ -21,10 +23,9 @@ from common.dict_helpers import get_dict_path
 from common.log_utils import log_debug, log_perf
 from config import get_config
 
-# NOTE: We intentionally DON'T cache workspace index to disk.
-# Reason: Workspace scanning is fast (reads .summary_cache.yaml from each dataset)
-# and a disk cache would duplicate data, causing synchronization issues.
-# See DESIGN_PHILOSOPHY.md: "Don't duplicate data"
+# The scan is never cached on disk: it reads each dataset's own cache file, and a copy of the
+# rows on disk would only go stale. scan_workspace keeps its last rows in memory
+# (_workspace_cache) while the workspace signature stays the same.
 
 
 @dataclass
@@ -38,17 +39,35 @@ class WorkspaceDatasetInfo:
     parent: Optional[str] = None
     stats: DatasetStats = field(default_factory=DatasetStats)
     labels_total: int = 0
+    # No label summary cache, and the scan did not derive the total (scan_workspace with
+    # derive_labels=False): labels_total is 0 until fill_labels_totals sets it.
+    labels_pending: bool = False
 
 
-def scan_workspace(workspace_dir: Path) -> List[WorkspaceDatasetInfo]:
+def scan_workspace(workspace_dir: Path, *, layout: Optional[WorkspaceLayout] = None,
+                   derive_labels: bool = True) -> List[WorkspaceDatasetInfo]:
     """Return the workspace table rows: each collection followed by its children, then the
-    standalone datasets. The datasets come from discover_workspace."""
+    standalone datasets.
+
+    The one workspace scan, for the workspace table, the export dialog, the viewer's
+    background scan and the sweep log. The datasets come from discover_workspace (``layout``:
+    its result, when the caller already has it). Each dataset's cache file is read
+    (load_dataset_cache_file) and its stats derived (derive_summary_from_entry) in worker
+    threads; nothing is written.
+
+    derive_labels=False, for a caller on the UI thread (the workspace table), reads the label
+    totals from the label summary caches only: deriving a missing one reads every label file.
+    A dataset without one gets labels_pending, for the caller to derive its total off the UI
+    thread (load_labels_total) and fill_labels_totals. Such a scan neither uses nor keeps the
+    rows in memory.
+    """
     if not workspace_dir.is_dir():
         return []
-    layout = discover_workspace(workspace_dir)
+    if layout is None:
+        layout = discover_workspace(workspace_dir)
     sig = _workspace_signature(layout)
     cached = _workspace_cache.get(workspace_dir)
-    if cached and cached["layout"] == layout and cached["sig"] == sig:
+    if derive_labels and cached and cached["layout"] == layout and cached["sig"] == sig:
         log_perf(f"scan_workspace cache hit: {workspace_dir}", "perf:workspace")
         return cached["entries"]
     start = time.perf_counter()
@@ -61,7 +80,8 @@ def scan_workspace(workspace_dir: Path) -> List[WorkspaceDatasetInfo]:
 
     max_workers = get_thread_pool_manager().limits.workspace_scan
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(collect_dataset_info, path, parent) for path, parent in dataset_meta]
+        futures = [executor.submit(collect_dataset_info, path, parent, derive_labels=derive_labels)
+                   for path, parent in dataset_meta]
         infos = [info for info in (future.result() for future in futures) if info]
 
     # Rows in order: each collection (aggregated) followed by its children, then standalone datasets.
@@ -74,15 +94,18 @@ def scan_workspace(workspace_dir: Path) -> List[WorkspaceDatasetInfo]:
             entries.extend(children)
     entries.extend(info for info in infos if info.parent is None)
 
-    _workspace_cache[workspace_dir] = {"layout": layout, "sig": sig, "entries": entries}
+    if derive_labels:
+        _workspace_cache[workspace_dir] = {"layout": layout, "sig": sig, "entries": entries}
     log_perf(f"scan_workspace built {len(entries)} entries in {time.perf_counter() - start:.3f}s","perf:workspace")
     return entries
 
 
-def collect_dataset_info(dataset_dir: Path, parent: Optional[str] = None) -> WorkspaceDatasetInfo | None:
+def collect_dataset_info(dataset_dir: Path, parent: Optional[str] = None, *,
+                         derive_labels: bool = True) -> WorkspaceDatasetInfo | None:
     """Collect dataset info from filesystem/cache.
 
-    Uses derive_summary_from_entry() for consistency - single source of truth.
+    Uses derive_summary_from_entry() for consistency - single source of truth. The label
+    total as scan_workspace says (``derive_labels``).
     """
     if not dataset_dir.exists() or not dataset_dir.is_dir():
         return None
@@ -98,6 +121,12 @@ def collect_dataset_info(dataset_dir: Path, parent: Optional[str] = None) -> Wor
     stats_data = get_dict_path(summary_dict, "stats", {}, expected_type=dict) or {}
     stats = DatasetStats(stats_data)
     note = get_dict_path(summary_dict, "dataset_info.note", "", expected_type=str) or ""
+    if derive_labels:
+        labels_total, labels_pending = load_labels_total(dataset_dir, persist=False), False
+    else:
+        cached_labels = load_labels_summary_cache(dataset_dir)
+        labels_total = int(cached_labels["total_annotations"]) if cached_labels else 0
+        labels_pending = cached_labels is None
 
     info = WorkspaceDatasetInfo(
         name=dataset_dir.name,
@@ -105,7 +134,8 @@ def collect_dataset_info(dataset_dir: Path, parent: Optional[str] = None) -> Wor
         note=note,
         parent=parent,
         stats=stats,
-        labels_total=load_labels_total(dataset_dir, persist=False),
+        labels_total=labels_total,
+        labels_pending=labels_pending,
     )
     log_perf(
         f"dataset {dataset_dir.name}: pairs={stats.total_pairs} removed={stats.removed_total} "
@@ -141,9 +171,15 @@ def _load_dataset_note(dataset_dir: Path) -> str:
 @dataclass(frozen=True)
 class RemovableDatasetDir:
     """A dataset folder that "Clear empty dataset folders" may delete, and its entries
-    ("lwir/", ".image_labels.yaml"): what deleting it removes, as the confirmation lists it."""
+    ("lwir/", ".image_labels.yaml") with the file browsers' files at any depth
+    ("lwir/Thumbs.db"): what deleting it removes, as the confirmation lists it."""
     path: Path
     contents: Tuple[str, ...]
+
+
+# The files a file browser leaves in the folders it shows (macOS Finder, Windows Explorer):
+# they hold nothing of a dataset. Exactly these two names; any other file keeps a folder.
+_FILE_BROWSER_FILES = frozenset({".DS_Store", "Thumbs.db"})
 
 
 def _removable_app_files() -> frozenset:
@@ -161,19 +197,24 @@ def _removable_app_files() -> frozenset:
     })
 
 
-def _holds_only_empty_folders(folder: Path, *, datasets_allowed: bool) -> bool:
-    """True if ``folder`` holds no file and no link at any depth, and, unless
+def _file_browser_files_below(folder: Path, *, datasets_allowed: bool) -> Optional[List[str]]:
+    """The file browsers' files (_FILE_BROWSER_FILES) at any depth in ``folder``, as paths
+    relative to its parent, when it holds nothing else: no other file, no link, and, unless
     ``datasets_allowed`` (a folder the dataset manages, such as to_delete/ with its channel
-    subfolders), no folder in it is a dataset folder."""
+    subfolders), no dataset folder. None when it holds something else."""
+    found: List[str] = []
     for current, dirs, files in os.walk(folder):
-        if files:
-            return False
         current_path = Path(current)
+        for name in files:
+            path = current_path / name
+            if name not in _FILE_BROWSER_FILES or path.is_symlink() or not path.is_file():
+                return None
+            found.append(path.relative_to(folder.parent).as_posix())
         if any((current_path / name).is_symlink() for name in dirs):
-            return False
+            return None
         if not datasets_allowed and any(name in CHANNEL_DIR_NAMES for name in dirs):
-            return False
-    return True
+            return None
+    return sorted(found)
 
 
 def removable_dataset_contents(folder: Path) -> Optional[Tuple[str, ...]]:
@@ -181,11 +222,12 @@ def removable_dataset_contents(folder: Path) -> Optional[Tuple[str, ...]]:
 
     Deleting it loses nothing when everything in it is the app's: empty folders (channel,
     trash, labels or calibration folders left empty) and the cache files that are rebuilt
-    when a dataset opens (_removable_app_files), the dataset cache without a note. Anything
-    else keeps it: an image of any format, a metadata or label file, a computed calibration, a
-    trash record, a conflict copy, a link, a file of another program, a note (or a dataset
-    cache that cannot be read, which may hold one), or a child dataset (even an empty one: its
-    own folder is offered on its own).
+    when a dataset opens (_removable_app_files), the dataset cache without a note; or the
+    files a file browser leaves in any folder (.DS_Store and Thumbs.db, those two names only),
+    which are listed too. Anything else keeps it: an image of any format, a metadata or label
+    file, a computed calibration, a trash record, a conflict copy, a link, a file of another
+    program (LiDAR, odometry, a README), a note (or a dataset cache that cannot be read, which
+    may hold one), or a child dataset (even an empty one: its own folder is offered on its own).
     """
     app_files = _removable_app_files()
     contents: List[str] = []
@@ -197,12 +239,15 @@ def removable_dataset_contents(folder: Path) -> Optional[Tuple[str, ...]]:
         if entry.is_symlink():
             return None
         if entry.is_dir():
-            if not _holds_only_empty_folders(entry, datasets_allowed=entry.name in MANAGED_SUBDIRS):
+            inside = _file_browser_files_below(entry, datasets_allowed=entry.name in MANAGED_SUBDIRS)
+            if inside is None:
                 return None
-            contents.append(f"{entry.name}/")
+            contents.extend([f"{entry.name}/", *inside])
         elif entry.name in app_files:
             if entry.name == get_config().dataset_cache_filename and not _cache_file_removable(entry):
                 return None
+            contents.append(entry.name)
+        elif entry.name in _FILE_BROWSER_FILES and entry.is_file():
             contents.append(entry.name)
         else:
             return None
@@ -342,7 +387,7 @@ def _aggregate_collection(collection_dir: Path, children: List[WorkspaceDatasetI
     return WorkspaceDatasetInfo(
         name=collection_dir.name,
         path=collection_dir,
-        note="",
+        note=_load_dataset_note(collection_dir),  # the table's note editor saves it there too
         is_collection=True,
         children=children,
         parent=None,
@@ -351,9 +396,16 @@ def _aggregate_collection(collection_dir: Path, children: List[WorkspaceDatasetI
     )
 
 
-# NOTE: _load_workspace_index and _save_workspace_index removed.
-# We no longer cache workspace index to disk - scanning is fast enough
-# and the disk cache was causing synchronization issues.
+def fill_labels_totals(infos: List[WorkspaceDatasetInfo], totals: Dict[Path, int]) -> None:
+    """Set the label totals derived for the rows scan_workspace left labels_pending
+    (dataset folder -> total), and sum the collections' rows again from their children."""
+    for info in infos:
+        if info.path in totals:
+            info.labels_total = totals[info.path]
+            info.labels_pending = False
+    for info in infos:
+        if info.is_collection:
+            info.labels_total = sum(child.labels_total for child in infos if child.parent == info.name)
 
 
 def load_labels_total(dataset_dir: Path, *, persist: bool = True) -> int:
@@ -362,11 +414,9 @@ def load_labels_total(dataset_dir: Path, *, persist: bool = True) -> int:
     persist=False writes nothing: scan_workspace reads it in its worker threads and holds
     no dataset lock, and on a cache miss it skips the suggestion files (review counts),
     which the total does not need. The workspace panel's background job, which fills the
-    totals WorkspaceManager.scan_workspace found uncached, persists the derived summaries
-    in full (unless another process holds the dataset) so the next scans read the cache.
+    totals its scan left labels_pending, persists the derived summaries in full (unless
+    another process holds the dataset) so the next scans read the cache.
     """
-    from backend.services.labels.label_summary_derivation import get_labels_summary
-
     summary = get_labels_summary(dataset_dir, persist=persist, review=persist)
     return int(summary["total_annotations"])
 

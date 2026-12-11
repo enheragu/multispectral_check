@@ -138,3 +138,21 @@ def test_runtime_calibration_keys_are_not_saved(tmp_path, home):
     assert "corners" not in saved and "_scratch" not in saved
     assert saved["provenance"] == PROVENANCE
     assert saved["auto"] is True
+
+
+def test_the_empty_entry_has_the_shape_of_a_loaded_one():
+    """One schema: the entry of a dataset without a cache file has the sections, the types (the
+    overrides a set) and the sweep flags of a loaded entry, and the viewer's empty state holds
+    the same persisted sections."""
+    from backend.services.cache_service import load_dataset_cache_file
+    from backend.services.viewer_state import ViewerState
+    from backend.utils.cache import normalize_dataset_entry, serialize_dataset_entry
+
+    empty, _ = load_dataset_cache_file(Path("/nonexistent") / get_config().dataset_cache_filename)
+    loaded = normalize_dataset_entry(yaml.safe_load(yaml.safe_dump(serialize_dataset_entry(empty))))
+
+    assert empty == loaded
+    assert empty["overrides"] == set()
+    assert empty["sweep_flags"] == {"duplicates": False, "missing": False, "quality": False, "patterns": False}
+    state = ViewerState().cache_data
+    assert {key: value for key, value in state.items() if key in empty} == empty

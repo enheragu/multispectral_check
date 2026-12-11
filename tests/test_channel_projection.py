@@ -93,7 +93,7 @@ def test_export_maps_through_the_reference_plane(calib, geometry):
     assert _close(compute_export_homography(calib, unknown, source_is_lwir=True), H_LWIR_TO_VISIBLE_NO_PARALLAX)
 
 
-def _orchestrator(calib, *, apply_parallax=True, offset=OFFSET):
+def _orchestrator(calib, *, apply_parallax=True, offset=OFFSET, rectified=False):
     from backend.services.dataset_session import DatasetSession
     from backend.services.overlay_orchestrator import OverlayOrchestrator
 
@@ -113,7 +113,7 @@ def _orchestrator(calib, *, apply_parallax=True, offset=OFFSET):
     workflow = SimpleNamespace(invalidate=lambda base=None: None)
     orchestrator = OverlayOrchestrator(
         workflow, None, _Session(), None, get_label_boxes=lambda *a: [], get_label_signature=lambda *a: (),
-        get_label_notice=lambda *a: None, get_error_thresholds=dict,
+        get_label_notice=lambda *a: None, get_error_thresholds=dict, is_view_rectified=lambda: rectified,
     )
     orchestrator.set_parallax_offset(*offset)
     orchestrator.set_apply_parallax_correction(apply_parallax)

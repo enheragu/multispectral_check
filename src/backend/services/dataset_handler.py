@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import Any, Dict, Optional
 
 from PyQt6.QtCore import QMetaObject, QObject, Qt, QTimer, pyqtSignal
 
@@ -11,15 +11,11 @@ from backend.dataset_layout import is_collection_dir
 from backend.dataset_loader import list_channel_bases
 from backend.services.stats_manager import DatasetStats, empty_stats_dict
 from backend.services.summary_derivation import derive_summary_from_entry
-from common.dict_helpers import get_dict_path
 from common.log_utils import log_debug, log_error, log_info, log_warning
 from common.timing import timed
 from common.yaml_utils import (get_metadata_fields, load_yaml, save_yaml,
                                without_metadata)
 from config import get_config
-
-if TYPE_CHECKING:
-    from backend.services.workspace_manager import WorkspaceManager
 
 
 class SummaryCache:
@@ -72,91 +68,39 @@ class SummaryCache:
         """Return a copy for serialization."""
         return deepcopy(self._data)
 
-    # =========================================================================
-    # Dataset info accessors
-    # =========================================================================
-
     @property
     def dataset_info(self) -> Dict[str, Any]:
         return self._data.get("dataset_info", {})
 
-    def get_note(self) -> str:
-        return get_dict_path(self._data, "dataset_info.note", "", str) or ""
-
-    def set_note(self, note: str) -> None:
-        if "dataset_info" not in self._data:
-            self._data["dataset_info"] = {}
-        self._data["dataset_info"]["note"] = note
-
     def update_timestamp(self) -> None:
         """Stamp dataset_info with the metadata of this write (get_metadata_fields)."""
         self._data.setdefault("dataset_info", {}).update(get_metadata_fields())
-
-    # =========================================================================
-    # Sweep flags
-    # =========================================================================
-
-    def get_sweep_duplicates_done(self) -> bool:
-        return get_dict_path(self._data, "stats.sweep.duplicates", False, bool) or False
-
-    def get_sweep_quality_done(self) -> bool:
-        return get_dict_path(self._data, "stats.sweep.quality", False, bool) or False
-
-    def set_sweep_quality_done(self, value: bool) -> None:
-        self._ensure_stats()
-        self._data["stats"]["sweep"]["quality"] = value
-
-    def get_sweep_patterns_done(self) -> bool:
-        return get_dict_path(self._data, "stats.sweep.patterns", False, bool) or False
-
-    def set_sweep_patterns_done(self, value: bool) -> None:
-        self._ensure_stats()
-        self._data["stats"]["sweep"]["patterns"] = value
-
-    def _ensure_stats(self) -> None:
-        """Ensure stats structure exists."""
-        if "stats" not in self._data:
-            self._data["stats"] = empty_stats_dict()
-        if "sweep" not in self._data["stats"]:
-            self._data["stats"]["sweep"] = {"duplicates": False, "quality": False, "patterns": False}
-
-    # =========================================================================
-    # Conversion to/from DatasetStats
-    # =========================================================================
 
     def to_stats(self) -> DatasetStats:
         """Convert to DatasetStats using the internal stats dict directly."""
         stats_data = self._data.get("stats", {})
         return DatasetStats(stats_data)
 
-    @staticmethod
-    def from_stats(stats: DatasetStats, note: str = "") -> 'SummaryCache':
-        """Create SummaryCache from DatasetStats."""
-        summary = SummaryCache()
-        summary._data["dataset_info"] = {
-            "note": note,
-            **get_metadata_fields(),
-        }
-        summary._data["stats"] = stats.to_dict()
-        return summary
-
 
 class DatasetHandler(QObject):
-    """Handler for a single dataset - manages cache loading, saving, and stats."""
+    """Handler for a single dataset - manages cache loading, saving, and stats.
 
-    # Signal emitted when save status changes ("dirty", "saving", "saved", "error")
+    The app creates it only through HandlerRegistry.get_or_create (one per dataset path), on
+    the GUI thread.
+    """
+
+    # Signal emitted when save status changes ("pending", "saving", "saved", "error")
     saveStatusChanged = pyqtSignal(str)
 
-    def __init__(self, dataset_path: Path, workspace_manager: Optional['WorkspaceManager'] = None) -> None:
+    def __init__(self, dataset_path: Path) -> None:
         super().__init__()
         self.dataset_path = dataset_path
-        self.workspace_manager = workspace_manager
         self.summary: Optional[SummaryCache] = None
 
         # Debounce timer for saving
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
-        self._save_timer.setInterval(2000)  # 2 second debounce
+        self._save_timer.setInterval(get_config().summary_save_debounce_ms)
         self._save_timer.timeout.connect(self._flush_cache)
 
         self._dirty = False
@@ -251,7 +195,8 @@ class DatasetHandler(QObject):
 
     def mark_dirty(self) -> None:
         """Mark cache dirty and restart debounce timer."""
-        log_debug(f"mark_dirty() called for {self.dataset_path.name}, timer will fire in 2s", "HANDLER")
+        log_debug(f"mark_dirty() called for {self.dataset_path.name}, timer will fire in "
+                  f"{self._save_timer.interval()} ms", "HANDLER")
         self._dirty = True
         self._save_status = "pending"
 
@@ -265,9 +210,6 @@ class DatasetHandler(QObject):
             "start",
             Qt.ConnectionType.QueuedConnection
         )
-
-        if self.workspace_manager:
-            self.workspace_manager.notify_dataset_changed(self.dataset_path)
 
     def _flush_cache(self) -> None:
         """Write .summary_cache.yaml from .image_labels.yaml as it is on disk. Collections are skipped.
@@ -334,11 +276,3 @@ class DatasetHandler(QObject):
             self._save_timer.stop()
         self._flush_cache()
 
-    def update_from_workspace_info(self, info: 'WorkspaceDatasetInfo') -> None:
-        """Update summary from WorkspaceDatasetInfo (used during workspace refresh)."""
-        self.summary = SummaryCache.from_stats(info.stats, note=info.note)
-        self.mark_dirty()
-
-
-# Import at end to avoid circular imports
-from backend.services.workspace_inspector import WorkspaceDatasetInfo

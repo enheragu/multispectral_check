@@ -230,12 +230,16 @@ class ZoomPanView(QScrollArea):
         self.contextRequested.emit(event.globalPos())
         event.accept()
 
-    def cancel_label_selection(self) -> None:
+    def cancel_label_selection(self) -> bool:
+        """Cancel the box being drawn (Esc); return whether one was being drawn."""
+        if self._label_start is None:
+            return False
         self._label_start = None
         self._label_start_px = None
         self._label_current_px = None
         self._rubber_band.hide()
         self.labelSelectionCanceled.emit()
+        return True
 
     def set_labeling_mode(self, enabled: bool) -> None:
         self._labeling_mode = enabled

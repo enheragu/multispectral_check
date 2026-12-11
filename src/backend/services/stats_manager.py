@@ -27,8 +27,8 @@ def empty_stats_dict() -> Dict[str, Any]:
             user: {}  # reason -> count
             auto: {}  # reason -> count
         calibration:
-            user: {both: 0, partial: 0, none: 0}  # no total, sum to get it
-            auto: {both: 0, partial: 0, none: 0}
+            user: {both: 0, partial: 0, none: 0, interp: 0}  # no total, sum both/partial/none
+            auto: {both: 0, partial: 0, none: 0, interp: 0}
             outlier: {lwir: 0, visible: 0, stereo: 0}
         sweep:
             duplicates: False
@@ -78,11 +78,11 @@ def empty_stats_dict() -> Dict[str, Any]:
 class DatasetStats:
     """Statistics for a single dataset or collection.
 
-    Uses dict-based internal storage. Access data via:
+    Uses dict-based internal storage (summary_derivation.derive_stats builds it). Access data via:
     - self.data["path"]["to"]["value"] for direct access
     - get_dict_path(self.data, "path.to.value") for safe access
-
-    NO properties - use dict access directly.
+    The properties are the totals summed from it, and the format_* methods the text the
+    workspace table and the viewer's stats panel show.
     """
 
     def __init__(self, data: Dict[str, Any] | None = None) -> None:
@@ -167,19 +167,6 @@ class DatasetStats:
     def sweep_patterns_done(self) -> bool:
         return self.get("sweep.patterns", False) or False
 
-    # Pattern matches (extracted from tagged.auto with pattern: prefix)
-    @property
-    def pattern_matches(self) -> Dict[str, int]:
-        """Pattern matches extracted from tagged.auto (pattern:xxx keys)."""
-        auto_reasons = self.get("tagged.auto", {}) or {}
-        if not isinstance(auto_reasons, dict):
-            return {}
-        return {
-            k.replace("pattern:", ""): v
-            for k, v in auto_reasons.items()
-            if k.startswith("pattern:")
-        }
-
     # ============================================================================
     # FORMATTING: Use get_dict_path directly - NO intermediate properties
     # ============================================================================
@@ -216,30 +203,24 @@ class DatasetStats:
         ]
         return ", ".join(parts) if parts else (str(removed) if compact else "None")
 
+    def format_tagged_line(self, source: str, *, compact: bool = True) -> str:
+        """'N (reason: n, ...)': the marks of ``source`` ('user': set by hand, 'auto': by a
+        sweep), broken down by reason. The workspace table and the viewer's stats panel
+        show this line."""
+        reasons = get_dict_path(self._data, f"tagged.{source}", {}, dict) or {}
+        return f"{sum(reasons.values())}{self._format_reason_breakdown(reasons, compact=compact)}"
+
     def format_tagged_summary(self, *, compact: bool = True, multiline: bool = True) -> str:
         """Format tagged (marked for deletion) summary with Auto/Manual breakdown."""
-        # Totals calculated from reason dicts (no stored total)
-        manual_reasons = get_dict_path(self._data, "tagged.user", {}, dict) or {}
-        auto_reasons = get_dict_path(self._data, "tagged.auto", {}, dict) or {}
-        manual_total = sum(manual_reasons.values()) if isinstance(manual_reasons, dict) else 0
-        auto_total = sum(auto_reasons.values()) if isinstance(auto_reasons, dict) else 0
-        total = manual_total + auto_total
-
-        if total == 0:
+        manual_total, auto_total = self.tagged_manual, self.tagged_auto
+        if manual_total + auto_total == 0:
             return "" if compact else "None"
 
         lines = []
-
         if manual_total > 0 or not compact:
-            reason_breakdown = self._format_reason_breakdown(manual_reasons, compact=compact)
-            lines.append(f"Manual: {manual_total}{reason_breakdown}")
-
+            lines.append(f"Manual: {self.format_tagged_line('user', compact=compact)}")
         if auto_total > 0 or not compact:
-            reason_breakdown = self._format_reason_breakdown(auto_reasons, compact=compact)
-            lines.append(f"Auto: {auto_total}{reason_breakdown}")
-
-        if not lines:
-            return str(total)
+            lines.append(f"Auto: {self.format_tagged_line('auto', compact=compact)}")
 
         separator = "\n" if multiline else " | "
         return separator.join(lines)
@@ -256,102 +237,25 @@ class DatasetStats:
         ]
         return f" ({', '.join(parts)})" if parts else ""
 
+    def format_calibration_line(self, source: str, *, compact: bool = True) -> str:
+        """'N (both a, partial b, none c, k interp)': the calibration candidates of ``source``
+        ('user': marked by hand, 'auto': by a detection). compact leaves out the zero counts.
+        The workspace table and the viewer's stats panel show this line."""
+        counts = get_dict_path(self._data, f"calibration.{source}", {}, dict) or {}
+        both, partial, none, interp = (counts.get(key, 0) or 0 for key in ("both", "partial", "none", "interp"))
+        parts = [f"{name} {count}" for name, count in (("both", both), ("partial", partial), ("none", none))
+                 if count > 0 or not compact]
+        if interp > 0:
+            parts.append(f"{interp} interp")
+        breakdown = f" ({', '.join(parts)})" if parts else ""
+        return f"{both + partial + none}{breakdown}"
+
     def format_calibration(self, *, compact: bool = True) -> str:
         """Format calibration statistics as two lines (manual/auto)."""
-        # Totals calculated from breakdown (no stored total)
-        user_data = get_dict_path(self._data, "calibration.user", {}, dict) or {}
-        auto_data = get_dict_path(self._data, "calibration.auto", {}, dict) or {}
-
-        manual_both = user_data.get("both", 0) or 0
-        manual_partial = user_data.get("partial", 0) or 0
-        manual_none = user_data.get("none", 0) or 0
-        manual_interp = user_data.get("interp", 0) or 0
-        manual_total = manual_both + manual_partial + manual_none
-
-        auto_both = auto_data.get("both", 0) or 0
-        auto_partial = auto_data.get("partial", 0) or 0
-        auto_none = auto_data.get("none", 0) or 0
-        auto_interp = auto_data.get("interp", 0) or 0
-        auto_total = auto_both + auto_partial + auto_none
-
-        calib_total = manual_total + auto_total
-        if calib_total == 0:
+        if self.calibration_marked == 0:
             return "" if compact else "Manual: 0\nAuto: 0"
-
-        lines = []
-
-        # Manual line
-        manual_parts = []
-        if manual_both > 0 or not compact:
-            manual_parts.append(f"both {manual_both}")
-        if manual_partial > 0 or not compact:
-            manual_parts.append(f"partial {manual_partial}")
-        if manual_none > 0 or not compact:
-            manual_parts.append(f"none {manual_none}")
-        if manual_interp > 0:
-            manual_parts.append(f"{manual_interp} interp")
-        manual_breakdown = f" ({', '.join(manual_parts)})" if manual_parts else ""
-        lines.append(f"Manual: {manual_total}{manual_breakdown}")
-
-        # Auto line
-        auto_parts = []
-        if auto_both > 0 or not compact:
-            auto_parts.append(f"both {auto_both}")
-        if auto_partial > 0 or not compact:
-            auto_parts.append(f"partial {auto_partial}")
-        if auto_none > 0 or not compact:
-            auto_parts.append(f"none {auto_none}")
-        if auto_interp > 0:
-            auto_parts.append(f"{auto_interp} interp")
-        auto_breakdown = f" ({', '.join(auto_parts)})" if auto_parts else ""
-        lines.append(f"Auto: {auto_total}{auto_breakdown}")
-
-        return "\n".join(lines)
-
-    def format_outliers(self, *, compact: bool = True) -> str:
-        """Format outlier statistics."""
-        lwir = get_dict_path(self._data, "calibration.outlier.lwir", 0, int) or 0
-        visible = get_dict_path(self._data, "calibration.outlier.visible", 0, int) or 0
-        stereo = get_dict_path(self._data, "calibration.outlier.stereo", 0, int) or 0
-
-        parts = []
-        if lwir > 0 or not compact:
-            parts.append(f"L {lwir}")
-        if visible > 0 or not compact:
-            parts.append(f"V {visible}")
-        if stereo > 0 or not compact:
-            parts.append(f"S {stereo}")
-
-        if not parts:
-            return "" if compact else "None"
-        return "; ".join(parts)
-
-    def format_summary(self, *, compact: bool = True) -> str:
-        """Format complete summary of all statistics."""
-        total_pairs = get_dict_path(self._data, "img.total", 0, int) or 0
-        removed = get_dict_path(self._data, "img.removed", 0, int) or 0
-
-        lines = [f"Total pairs: {total_pairs}"]
-
-        if removed > 0 or not compact:
-            lines.append(f"Deleted: {self.format_removed_count(compact=False)}")
-            reasons = self.format_removed_reasons(compact=compact)
-            if reasons and reasons != str(removed):
-                lines.append(f"  {reasons}")
-
-        tagged = self.format_tagged_summary(compact=compact, multiline=True)
-        if tagged:
-            lines.append(f"Tagged for deletion:\n  {tagged.replace(chr(10), chr(10) + '  ')}")
-
-        calib = self.format_calibration(compact=compact)
-        if calib:
-            lines.append(f"Calibration: {calib}")
-
-        outliers = self.format_outliers(compact=compact)
-        if outliers:
-            lines.append(f"Outliers: {outliers}")
-
-        return "\n".join(lines)
+        return (f"Manual: {self.format_calibration_line('user', compact=compact)}\n"
+                f"Auto: {self.format_calibration_line('auto', compact=compact)}")
 
 
 __all__ = ["DatasetStats", "empty_stats_dict"]

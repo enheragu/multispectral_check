@@ -809,8 +809,7 @@ def test_rectified_view_projected_boxes_match_the_undistorted_export(tmp_path):
     save_yaml(folder / CONFIG.calibration_intrinsic_filename, tcp.INTRINSIC)
     save_yaml(folder / CONFIG.calibration_extrinsic_filename, tcp.EXTRINSIC)
     calib = load_calibration(resolve_calibration(folder))
-    orchestrator = tcp._orchestrator(calib, offset=(0.0, 0.0))
-    orchestrator.set_view_rectified(True)
+    orchestrator = tcp._orchestrator(calib, offset=(0.0, 0.0), rectified=True)
     params = exporter._resolve_per_dataset_params(TransformParams(undistort=True, align_fov=False), calib, tcp.SQUARE_MM)
     width, height = tcp.SIZES["lwir"]
     camera = np.asarray(tcp.INTRINSIC["channels"]["lwir"]["camera_matrix"])
@@ -863,8 +862,7 @@ def test_max_overlap_view_keeps_the_export_crop_and_draws_the_exported_labels(tm
     black = {ch: np.zeros((h, w, 3), dtype=np.uint8) for ch, (w, h) in tcp.SIZES.items()}
     pair = transform_aligned_pair(black["lwir"], black["visible"], calib=calib, params=params)
 
-    orchestrator = tcp._orchestrator(calib, offset=(0.0, 0.0))
-    orchestrator.set_view_rectified(rectified)
+    orchestrator = tcp._orchestrator(calib, offset=(0.0, 0.0), rectified=rectified)
     geometry = StereoGeometry.from_calibration(calib, tcp.SQUARE_MM)
     pixmaps = {ch: _array_to_pixmap(image) for ch, image in black.items()}
     if rectified:

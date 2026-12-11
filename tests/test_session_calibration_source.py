@@ -416,7 +416,7 @@ def test_clearing_the_default_updates_an_inheriting_dataset_without_a_reopen(tmp
     view = _viewer(monkeypatch, ws, ds)
     try:
         view._handle_rectified_toggle(True)
-        assert view.view_rectified
+        assert view.view_state.view_rectified
         view._handle_show_calibration_dialog()
         report = view._calibration_report_dialog
         assert report.resolution.source is CalibrationSource.WORKSPACE_DEFAULT
@@ -426,9 +426,37 @@ def test_clearing_the_default_updates_an_inheriting_dataset_without_a_reopen(tmp
         assert view.session.loaded_calibration.resolution.source is CalibrationSource.NONE
         assert view.session.loaded_calibration.matrices == {} and view.session.calibration_extrinsic is None
         assert view._status_calibration_label.text() == ""
-        assert not view.view_rectified  # nothing left to undistort with
+        assert not view.view_state.view_rectified  # nothing left to undistort with
+        assert not view.overlay_orchestrator.view_rectified
         assert report.resolution.source is CalibrationSource.NONE
         report.close()
+    finally:
+        vh.close_viewer(view)
+
+
+def test_the_undistorted_view_is_one_setting_drawn_once_and_kept_for_the_next_start(tmp_path, monkeypatch):
+    """The Undistort toggle lives in one place, the one the images are drawn with: a toggle
+    draws the image once, already undistorted, and the setting comes back at the next start."""
+    ws = tmp_path / "ws"
+    _workspace(ws, None)
+    ds = vh.make_dataset(ws / "ds", BASES)
+    _write_intrinsic(ds, 99.0)
+    view = _viewer(monkeypatch, ws, ds)
+    try:
+        orchestrator = view.overlay_orchestrator
+        render_pair = orchestrator.render_pair
+        drawn = []
+        monkeypatch.setattr(orchestrator, "render_pair",
+                            lambda base: drawn.append(orchestrator.view_rectified) or render_pair(base))
+        view._handle_rectified_toggle(True)
+        assert drawn == [True]
+        assert view.view_state.view_rectified
+    finally:
+        vh.close_viewer(view)
+
+    view = _viewer(monkeypatch, ws, ds)
+    try:
+        assert view.view_state.view_rectified and view.overlay_orchestrator.view_rectified
     finally:
         vh.close_viewer(view)
 

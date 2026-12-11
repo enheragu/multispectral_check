@@ -78,11 +78,6 @@ class CacheFlushCoordinator:
         with self._lock:
             return not self._inflight and self._pending is None
 
-    def cancel_pending(self) -> None:
-        """Cancel any pending flush without affecting current inflight flush."""
-        with self._lock:
-            self._pending = None
-
     def reset(self) -> None:
         """Reset coordinator state (for shutdown or testing).
 

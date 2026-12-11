@@ -43,18 +43,16 @@ disable_opencl()  # before the imports below load cv2
 from backend.services import dataset_lock  # noqa: E402
 from backend.services.collection import DatasetRef, open_datasets  # noqa: E402
 from backend.services.dataset_lock import LockRefusal, LockSkip  # noqa: E402
-from common.crash_reporter import open_cli_log  # noqa: E402
+from common.crash_reporter import logs_dir, open_cli_log  # noqa: E402
 from common.log_utils import (get_log_file_path, log_error, log_info,  # noqa: E402
                               log_warning, set_log_file, set_log_level)
-from config import get_config  # noqa: E402
+from config import PROJECT_ROOT, get_config  # noqa: E402
 
 EXIT_OK = 0
 EXIT_FAILURES = 1
 EXIT_USAGE = 2
 EXIT_LOCKED_OUT = 3  # some dataset was skipped: it could not be locked (in use, another host, read-only)
 EXIT_INTERRUPTED = 130
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[3]  # src/backend/utils/cli.py -> repo root
 
 # The event handed out by cancel_event() and the SIGINT handler it replaced; run()
 # turns a set event into EXIT_INTERRUPTED and restores the handler when main returns.
@@ -123,8 +121,8 @@ def configure(args: argparse.Namespace) -> None:
         if get_log_file_path() is None:
             log_error(f"Cannot open log file {args.log_file}", "CLI")
             raise SystemExit(EXIT_USAGE)
-    elif open_cli_log(_PROJECT_ROOT, tool) is None:
-        log_warning(f"Cannot open a log file under {_PROJECT_ROOT / 'logs'}; logging to the "
+    elif open_cli_log(PROJECT_ROOT, tool) is None:
+        log_warning(f"Cannot open a log file under {logs_dir(PROJECT_ROOT)}; logging to the "
                     f"terminal only", "CLI")
 
 

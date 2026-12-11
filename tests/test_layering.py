@@ -61,3 +61,19 @@ def test_common_imports_neither_backend_nor_frontend():
         if _COMMON_PATTERN.search(py.read_text(encoding="utf-8"))
     )
     assert not offenders, "common/ importing backend or frontend:\n  " + "\n  ".join(offenders)
+
+
+# Any import of Qt widgets in common/, indented ones included (inside functions).
+_COMMON_WIDGETS_PATTERN = re.compile(
+    r"^\s*(?:from\s+PyQt6\.QtWidgets\b|from\s+PyQt6\s+import\s+[^\n]*\bQtWidgets\b|import\s+PyQt6\.QtWidgets\b)",
+    re.MULTILINE)
+
+
+def test_common_uses_no_qt_widgets():
+    # DESIGN_PHILOSOPHY section 1: common/ holds no Qt widgets (dialogs live in the frontend).
+    offenders = sorted(
+        py.relative_to(SRC).as_posix()
+        for py in COMMON.rglob("*.py")
+        if _COMMON_WIDGETS_PATTERN.search(py.read_text(encoding="utf-8"))
+    )
+    assert not offenders, "common/ importing Qt widgets:\n  " + "\n  ".join(offenders)

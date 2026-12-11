@@ -778,15 +778,6 @@ class LabelEditDialog(QDialog):
         self._update_bbox_from_corners()
         return self.bbox
 
-    def get_bbox_corners(self) -> tuple:
-        """Get bbox as normalized corner coordinates (x1, y1, x2, y2)."""
-        img_w, img_h = self.image_size
-        x1 = self._p1_x_spin.value() / img_w
-        y1 = self._p1_y_spin.value() / img_h
-        x2 = self._p2_x_spin.value() / img_w
-        y2 = self._p2_y_spin.value() / img_h
-        return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-
     def get_attributes(self) -> Dict[str, Any]:
         """The complete attribute dict; it replaces the annotation's (LabelService.edit).
 

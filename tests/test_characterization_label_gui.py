@@ -77,7 +77,7 @@ def viewer(tmp_path, monkeypatch):
     view._load_dataset(ds)
     view.labelling_workflow.label_input_mode = CHANNEL
     # The flows below are pinned for the plain view: display coords == stored coords.
-    assert view._align_mode == "disabled" and not view.view_rectified
+    assert view._align_mode == "disabled" and not view.view_state.view_rectified
     assert view._current_base() == "b1"
     yield view
     vh.close_viewer(view)

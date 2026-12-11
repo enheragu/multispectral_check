@@ -4,23 +4,18 @@ label workflows, duplicate scans, and cache management.
 Routes user actions into background services and keeps UI state, progress, and dataset sessions in sync.
 """
 
-import os
 import time
 import traceback
 from pathlib import Path
-from statistics import median
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from PyQt6.QtCore import QEventLoop, QRunnable, Qt, QTimer
 from PyQt6.QtGui import (QAction, QActionGroup, QColor, QIcon, QKeySequence,
                          QPixmap, QShortcut)
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QCompleter,
-                             QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
-                             QInputDialog, QLabel, QMainWindow,
-                             QMenu, QMessageBox, QStyle, QVBoxLayout)
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox,
+                             QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+                             QMainWindow, QMenu, QMessageBox, QStyle, QVBoxLayout)
 from tqdm import tqdm
-
-from frontend.resources import icon_path
 
 # Backend services
 from backend.services.calibration.calibration_controller import CalibrationController
@@ -37,6 +32,7 @@ from backend.services.calibration.calibration_store import (RESULT_FILE_PATH, RE
 from backend.services.calibration.calibration_views import (MIN_VIEWS, AdmittedViews, describe_left_out,
                                                             intrinsic_views, select_pairs, select_views,
                                                             shortfall, stereo_pairs)
+from backend.services.calibration.outlier_rejection import channel_thresholds, row_errors
 from backend.services.overlays import OverlayPrefetcher, OverlayWorkflow
 from backend.services.signatures import SignatureController, SignatureScanManager
 from backend.dataset_layout import (classify_path, discover_workspace, is_collection_dir, is_reserved_dataset_dir,
@@ -57,7 +53,6 @@ from backend.services.dataset_session import (DatasetSession, same_folder,
                                               write_datasets)
 from frontend.services.filter_controller import FilterController
 from backend.services.filter_modes import (FILTER_ACTION_NAMES, FILTER_ALL,
-                                           FILTER_CAL_ANY,
                                            FILTER_MESSAGE_LABELS,
                                            FILTER_STATUS_TITLES)
 from backend.services.handler_registry import get_handler_registry
@@ -80,7 +75,7 @@ from backend.services.workspace_config import get_workspace_config_service
 from backend.services.workspace_scan import WorkspaceScanRunnable
 from backend.utils.table_writer import (format_outliers_table,
                                         write_table_to_log)
-from common.log_utils import (log_debug, log_error, log_info, log_perf,
+from common.log_utils import (is_debug_enabled, log_debug, log_error, log_info, log_perf,
                               log_warning)
 from common.provenance import ORIGIN_MANUAL, stamp, sweep_origin
 from common.reasons import (REASON_BLURRY, REASON_DUPLICATE, REASON_KEY_MAP,
@@ -349,8 +344,6 @@ class ImageViewer(QMainWindow):
         self._update_workspace_label()
         log_debug(f"workspace setup {time.perf_counter() - t:.3f}s", "PERF")
 
-        self.view_rectified = bool(preferences.get("view_rectified", False))
-
         pref_mode = preferences.get("filter_mode")
         self._initial_filter_mode = FILTER_ALL
         if isinstance(pref_mode, str) and pref_mode in FILTER_ACTION_NAMES:
@@ -361,6 +354,7 @@ class ImageViewer(QMainWindow):
             "show_projected_labels": bool(preferences.get("show_projected_labels", True)),
             "show_overlays": bool(preferences.get("show_overlays", True)),  # Default: show info overlays
             "grid_mode": preferences.get("grid_mode") or "thirds",  # Default to thirds
+            "view_rectified": bool(preferences.get("view_rectified", False)),
         }
 
         # Stereo alignment mode: "disabled", "full", "fov_focus", "max_overlap"
@@ -507,6 +501,7 @@ class ImageViewer(QMainWindow):
             get_label_signature=lambda base, channel: self.label_service.overlay_signature(base, channel),
             get_label_notice=lambda base, channel: self.labelling_workflow.outdated_notice(base, channel),
             get_error_thresholds=self._calibration_error_thresholds,
+            is_view_rectified=lambda: self.view_state.view_rectified,
             parent=self,
         )
 
@@ -679,7 +674,7 @@ class ImageViewer(QMainWindow):
         try:
             # Sync boolean toggle actions
             toggles = [
-                (getattr(self.ui, "action_toggle_rectified", None), self.view_rectified),
+                (getattr(self.ui, "action_toggle_rectified", None), self.view_state.view_rectified),
                 (getattr(self.ui, "action_show_labels", None), self.view_state.show_labels),
                 (getattr(self.ui, "action_show_projected_labels", None), self.view_state.show_projected_labels),
                 (getattr(self.ui, "action_show_covered_suggestions", None), self.label_service.show_covered),
@@ -1512,11 +1507,8 @@ class ImageViewer(QMainWindow):
             self._safe_status_message(label, 4000)
 
     def _cancel_manual_selection(self) -> bool:
-        """Cancel active manual selection and return True if there was one."""
-        if hasattr(self, "manual_selection_controller") and self.manual_selection_controller.active_channel:
-            self.manual_selection_controller.cancel()
-            return True
-        return False
+        """Cancel the box being drawn in either view and return True if there was one."""
+        return any([view.cancel_label_selection() for view in (self.lwir_view, self.vis_view)])
 
     def select_directory(self):
         dir_path = QFileDialog.getExistingDirectory(self, "Select dataset directory", self._workspace_root())
@@ -2291,7 +2283,7 @@ class ImageViewer(QMainWindow):
             return
 
         patterns_dir = Path(config.patterns_dir)
-        threshold = float(getattr(config, "pattern_match_threshold", 0.85))
+        threshold = config.pattern_match_threshold
         if not patterns_dir.exists():
             self._safe_status_message(f"Pattern sweep: no patterns dir ({patterns_dir}).", 6000)
             return
@@ -2851,7 +2843,6 @@ class ImageViewer(QMainWindow):
     def _render_overlayed_pair(self, base: str) -> Tuple[Optional[QPixmap], Optional[QPixmap]]:
         """Render overlayed image pair using OverlayOrchestrator."""
         # Sync view settings via setters (they handle cache invalidation if changed)
-        self.overlay_orchestrator.set_view_rectified(self.view_rectified)
         self.overlay_orchestrator.set_align_mode(self._align_mode)
         self.overlay_orchestrator.set_apply_parallax_correction(self._apply_parallax_correction)
         self.overlay_orchestrator.set_parallax_offset(self._parallax_offset_h, self._parallax_offset_v)
@@ -2903,9 +2894,7 @@ class ImageViewer(QMainWindow):
 
     def _validate_rectified_after_load(self) -> None:
         """Disable rectified view if no calibration is available for the loaded dataset."""
-        if self.view_rectified and not self._has_calibration_data():
-            self.view_rectified = False
-            self.overlay_orchestrator.set_view_rectified(False)
+        if self.view_state.drop_rectified_without_calibration():
             # Sync UI toggle
             action = getattr(self.ui, "action_toggle_rectified", None)
             if action:
@@ -2918,28 +2907,19 @@ class ImageViewer(QMainWindow):
             log_info("Disabled rectified view: no calibration data in loaded dataset", "VIEWER")
 
     def _calibration_error_thresholds(self) -> Dict[str, float]:
-        def _mad(values: List[float], center: float) -> float:
-            if not values:
-                return 0.0
-            deviations = [abs(v - center) for v in values]
-            return median(deviations) if deviations else 0.0
+        """The outlier threshold of each channel on the errors of the outliers dialog's images,
+        by the solvers' rule (outlier_rejection.channel_thresholds); 0.0 for a channel without
+        errors. The overlays and the outliers log mark the errors above it, as the dialog does."""
+        rows = self.session.build_outlier_rows(self._outlier_review_bases())
+        return channel_thresholds(row_errors(rows))
 
-        def _threshold(values: List[float], floor: float) -> float:
-            if not values:
-                return 0.0
-            center = median(values)
-            mad_value = _mad(values, center)
-            threshold = center + 2.5 * mad_value if mad_value > 0 else center * 1.5
-            return max(threshold, floor)
-
-        lwir_vals = [float(v) for v in self.state.cache_data["reproj_errors"].get("lwir", {}).values() if isinstance(v, (int, float))]
-        vis_vals = [float(v) for v in self.state.cache_data["reproj_errors"].get("visible", {}).values() if isinstance(v, (int, float))]
-        stereo_vals = [float(v) for v in self.state.cache_data["extrinsic_errors"].values() if isinstance(v, (int, float))]
-        return {
-            "lwir": _threshold(lwir_vals, 0.5),
-            "visible": _threshold(vis_vals, 0.5),
-            "stereo": _threshold(stereo_vals, 0.0),
-        }
+    def _outlier_review_bases(self) -> List[str]:
+        """The images of the outliers dialog: the calibration candidates and every outlier flag."""
+        bases = set(self.state.calibration_marked)
+        bases.update(self.state.calibration_outliers_extrinsic)
+        bases.update(self.state.calibration_outliers_intrinsic.get("lwir", set()))
+        bases.update(self.state.calibration_outliers_intrinsic.get("visible", set()))
+        return sorted(bases)
 
     def _persist_preferences(self, **kwargs: Any) -> None:
         self.session.cache_service.set_preferences(**kwargs)
@@ -3280,11 +3260,6 @@ class ImageViewer(QMainWindow):
         self.signature_manager.reset_progress()
         self.quality_manager.reset()
 
-    def _evict_pixmap_cache_entry(self, base: str) -> None:
-        # Compatibility wrapper: evict pixmap cache for moved/deleted entries.
-        if hasattr(self.session, "_evict_pixmap_cache_entry"):
-            self.session._evict_pixmap_cache_entry(base)
-
     def _handle_progress_snapshot(self, snapshot) -> None:
         if self.progress_panel:
             self.progress_panel.set_snapshot(snapshot)
@@ -3478,14 +3453,11 @@ class ImageViewer(QMainWindow):
     def _open_calibration_outlier_dialog(self) -> None:
         if not require_dataset(self, "Calibration outliers"):
             return
-        bases = set(self.state.calibration_marked)
-        bases.update(self.state.calibration_outliers_extrinsic)
-        bases.update(self.state.calibration_outliers_intrinsic.get("lwir", set()))
-        bases.update(self.state.calibration_outliers_intrinsic.get("visible", set()))
+        bases = self._outlier_review_bases()
         if not bases:
             QMessageBox.information(self, "Calibration outliers", "No calibration images to review.")
             return
-        rows = self.session.build_outlier_rows(sorted(bases))
+        rows = self.session.build_outlier_rows(bases)
 
         # Save outliers table to logs
         try:
@@ -3505,20 +3477,11 @@ class ImageViewer(QMainWindow):
                             "threshold": 0.0,  # Will be computed globally
                         })
 
-            # Compute thresholds per channel (median + k*1.4826*MAD), k aligned with
-            # the solver's rejection band (config.intrinsic_reject_k_mad); was a stale 3.5.
+            # The threshold of each channel, by the solvers' rule
+            thresholds = self._calibration_error_thresholds()
             for channel, channel_outliers in outliers_data.items():
-                if not channel_outliers:
-                    continue
-                errors = [o["error"] for o in channel_outliers]
-                median_err = median(errors) if errors else 0.0
-                mad = median([abs(e - median_err) for e in errors]) if errors else 0.0
-                threshold = median_err + config.intrinsic_reject_k_mad * 1.4826 * mad
-                threshold = max(threshold, config.intrinsic_reject_floor_px)
-
-                # Update threshold for all entries in this channel
                 for outlier in channel_outliers:
-                    outlier["threshold"] = threshold
+                    outlier["threshold"] = thresholds[channel]
 
             # Write table
             table_data, headers = format_outliers_table(outliers_data)
@@ -3573,11 +3536,10 @@ class ImageViewer(QMainWindow):
         include: Dict[str, Set[str]],
         exclude: Dict[str, Set[str]],
         *,
-        origin: str,
         show_status: bool,
     ) -> None:
-        """Include/exclude candidates per channel; ``origin`` stamps the flags that change
-        (manual from the outliers dialog, sweep:intrinsic/stereo for solver rejections)."""
+        """Include/exclude candidates per channel, as a person chose in the outliers dialog: the
+        flags that change are stamped manual (solver rejections go through apply_saved_solve)."""
         source = self.session.image_source
         if source is None:
             log_debug("No loader or collection available for outlier selection", "OUTLIERS")
@@ -3598,7 +3560,7 @@ class ImageViewer(QMainWindow):
                 channel: {**dict.fromkeys(include[channel], False), **dict.fromkeys(exclude[channel], True)}
                 for channel in OUTLIER_CHANNELS
             },
-            origin=origin,
+            origin=ORIGIN_MANUAL,
         )
         self._mark_cache_dirty()
         self._update_stats_panel()
@@ -3623,23 +3585,20 @@ class ImageViewer(QMainWindow):
             self._safe_status_message(f"Calibration outliers updated ({summary})", 6000)
 
     def _refresh_outlier_selection_and_intrinsic(self, include: Dict[str, Set[str]], exclude: Dict[str, Set[str]]) -> None:
-        self._apply_outlier_selection(include, exclude, origin=ORIGIN_MANUAL, show_status=False)
+        self._apply_outlier_selection(include, exclude, show_status=False)
         self._handle_compute_calibration_action()
 
     def _refresh_outlier_selection_and_extrinsic(self, include: Dict[str, Set[str]], exclude: Dict[str, Set[str]]) -> None:
-        self._apply_outlier_selection(include, exclude, origin=ORIGIN_MANUAL, show_status=False)
+        self._apply_outlier_selection(include, exclude, show_status=False)
         self._handle_compute_extrinsic_action()
 
     def _refresh_outlier_dialog_rows(self) -> None:
         if not self._outlier_dialog or not self._outlier_dialog.isVisible():
             return
-        bases = set(self.state.calibration_marked)
-        bases.update(self.state.calibration_outliers_extrinsic)
-        bases.update(self.state.calibration_outliers_intrinsic.get("lwir", set()))
-        bases.update(self.state.calibration_outliers_intrinsic.get("visible", set()))
+        bases = self._outlier_review_bases()
         if not bases:
             return
-        rows = self.session.build_outlier_rows(sorted(bases))
+        rows = self.session.build_outlier_rows(bases)
         self._outlier_dialog.update_rows(rows)
 
     def _handle_outlier_dialog_finished(self, _code: int) -> None:
@@ -3648,7 +3607,7 @@ class ImageViewer(QMainWindow):
         if not dialog:
             return
         include, exclude = dialog.selected_channel_sets()
-        self._apply_outlier_selection(include, exclude, origin=ORIGIN_MANUAL, show_status=True)
+        self._apply_outlier_selection(include, exclude, show_status=True)
 
     def _handle_calibration_solver_failed(self, message: str) -> None:
         self.progress_tracker.finish(config.progress_task_solver)
@@ -4166,22 +4125,13 @@ class ImageViewer(QMainWindow):
         dialog.refresh_data(self.session.loaded_calibration)
 
     def _handle_rectified_toggle(self, enabled: bool) -> None:
+        # The view state saves it, redraws the image and shows the status message
         success = self.view_state.toggle_rectified(enabled)
         if not success and hasattr(self.ui, "action_toggle_rectified"):
             # Revert checkbox if validation failed
             self.ui.action_toggle_rectified.blockSignals(True)
             self.ui.action_toggle_rectified.setChecked(False)
             self.ui.action_toggle_rectified.blockSignals(False)
-        else:
-            self.view_rectified = enabled
-            self.overlay_orchestrator.set_view_rectified(enabled)
-            self.session.cache_service.set_preference("view_rectified", enabled)
-            self.invalidate_overlay_cache()
-            base = self._current_base()
-            if base:
-                self.load_image_pair(base)
-            status = "enabled" if enabled else "disabled"
-            self._safe_status_message(f"Rectified view {status}", 2000)
 
     def _set_grid_mode(self, mode: str) -> None:
         """Set grid display mode.
@@ -4472,7 +4422,7 @@ class ImageViewer(QMainWindow):
         self.dataset_actions.clear_empty_datasets()
 
     def delete_marked_images(self):
-        debug = os.environ.get("DEBUG", "").lower() in {"1", "true", "on"}
+        debug = is_debug_enabled("viewer")
         if debug:
             log_debug(f"delete_marked_images: {len(self.state.cache_data['marks'])} images marked", "VIEWER")
         self.dataset_actions.delete_marked_images()
@@ -4480,7 +4430,7 @@ class ImageViewer(QMainWindow):
             log_debug("delete_marked_images completed", "VIEWER")
 
     def restore_images(self):
-        debug = os.environ.get("DEBUG", "").lower() in {"1", "true", "on"}
+        debug = is_debug_enabled("viewer")
         if debug:
             log_debug(f"restore_images: {self.session.count_trash_pairs()} images in trash", "VIEWER")
         self.dataset_actions.restore_images()
@@ -4562,38 +4512,32 @@ class ImageViewer(QMainWindow):
 
     def _create_and_show_report(self, reason: str):
         """Build a diagnostic bundle and tell the user where it is and where to send it."""
-        from pathlib import Path
-
-        from PyQt6.QtCore import QUrl
-        from PyQt6.QtGui import QDesktopServices
         from PyQt6.QtWidgets import QMessageBox
 
         from common.crash_reporter import build_report_bundle
         from common.version_info import app_commit
-        from config import APP_VERSION, SUPPORT_EMAIL
+        from config import APP_VERSION, PROJECT_ROOT, SUPPORT_EMAIL
+        from frontend.widgets.crash_dialog import show_report_saved
 
-        project_root = Path(__file__).resolve().parents[2]
-        commit = app_commit(project_root)
+        commit = app_commit(PROJECT_ROOT)
 
         try:
-            bundle = build_report_bundle(project_root, APP_VERSION, commit, reason=reason)
+            bundle = build_report_bundle(PROJECT_ROOT, APP_VERSION, commit, reason=reason)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Report a problem", f"Could not create the report:\n{exc}")
             return
 
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setWindowTitle("Report a problem")
-        box.setText("A diagnostic report has been created.")
-        box.setInformativeText(
-            f"Saved to:\n\n{bundle}\n\n"
-            f"Please email this file to {SUPPORT_EMAIL} so the issue can be looked into."
+        show_report_saved(
+            bundle,
+            parent=self,
+            icon=QMessageBox.Icon.Information,
+            title="Report a problem",
+            text="A diagnostic report has been created.",
+            details=(
+                f"Saved to:\n\n{bundle}\n\n"
+                f"Please email this file to {SUPPORT_EMAIL} so the issue can be looked into."
+            ),
         )
-        open_btn = box.addButton("Open folder", QMessageBox.ButtonRole.ActionRole)
-        box.addButton(QMessageBox.StandardButton.Close)
-        box.exec()
-        if box.clickedButton() is open_btn:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(bundle.parent.resolve())))
 
     def _show_empty_state(self):
         self.lwir_view.set_placeholder(STATUS_NO_IMAGES)

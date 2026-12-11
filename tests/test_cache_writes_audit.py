@@ -31,7 +31,7 @@ from backend.services.handler_registry import get_handler_registry
 from backend.services.workspace_inspector import _load_dataset_note, removable_dataset_contents, save_dataset_note
 from common.provenance import ORIGIN_MANUAL
 from common.reasons import REASON_BLURRY, REASON_DUPLICATE, REASON_USER
-from common.ui_messages import (TITLE_CACHE_UNREADABLE, TITLE_CANNOT_SAVE_RECORD, TITLE_NOT_SAVED,
+from common.ui_messages import (TITLE_CACHE_UNREADABLE, TITLE_CANNOT_SAVE_RECORD,
                                 TITLE_NOT_SAVING_UNREADABLE)
 from common.yaml_utils import load_yaml
 from config import get_config
@@ -891,6 +891,24 @@ def test_a_table_refresh_keeps_the_selected_dataset_and_its_note(workspace, view
     assert panel._infos[panel._selected_index].path == col_a
     assert panel.note_edit.toPlainText() == "a: checked"
     assert _load_dataset_note(col_a) == "a: checked" and _load_dataset_note(col_b) == ""
+
+
+def test_a_collections_note_is_shown_and_kept_by_a_table_refresh(workspace, viewers, monkeypatch):
+    """A collection row's note is saved in the collection's folder, and the table shows it."""
+    _three_datasets(workspace)
+    col = workspace / "col"
+    assert save_dataset_note(col, "col: all from day 2").status == SAVE_WRITTEN
+    viewer = _open_viewer(monkeypatch, workspace, viewers)
+    panel = viewer.workspace_panel
+    panel.table.selectRow(_table_row(panel, col))
+    assert panel.note_edit.toPlainText() == "col: all from day 2"
+
+    panel.refresh_workspace()
+    vh.wait_for_workers()
+
+    assert panel._infos[panel._selected_index].path == col
+    assert panel.note_edit.toPlainText() == "col: all from day 2"
+    assert _load_dataset_note(col) == "col: all from day 2"
 
 
 def test_a_note_typed_just_before_selecting_another_row_is_saved_to_its_dataset(workspace, viewers, monkeypatch):

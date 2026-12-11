@@ -17,6 +17,7 @@ import numpy as np
 from backend.services.cache_writer import write_cache_payload
 from backend.services.calibration_corners_io import get_corners_file, save_corners
 from backend.services.dataset_session import DatasetSession
+from backend.services.summary_derivation import derive_stats
 from common.provenance import ORIGIN_CLI, ORIGIN_MANUAL, stamp
 from config import get_config
 
@@ -55,7 +56,7 @@ def test_corner_file_without_entry_becomes_an_auto_candidate_with_results(tmp_pa
     # Stats count it as automatic, not manual
     assert state.calibration_count_auto == 1
     assert state.calibration_count_manual == 0
-    assert state.cache_data["_detection_counts"]["partial"] == 1
+    assert derive_stats(state.cache_data)["calibration"]["auto"]["partial"] == 1
 
 
 def test_manual_entry_with_results_is_untouched(tmp_path):

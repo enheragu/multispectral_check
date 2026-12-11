@@ -170,7 +170,7 @@ The saved `reprojection_error` is the RMS of the per-pair errors of the kept pai
 
 ### Outlier rejection (shared)
 
-Both stages solve, compute the error of each view or pair, drop the outliers, and solve again. `*_reject_max_iters` counts solves, so there are at most `*_reject_max_iters - 1` rejection rounds. Both stages take the threshold of each round from the same helper (`compute_reject_threshold` in `calibration/outlier_rejection.py`):
+Both stages solve, compute the error of each view or pair, drop the outliers, and solve again. `*_reject_max_iters` counts solves, so there are at most `*_reject_max_iters - 1` rejection rounds. Each round of both stages is the same function (`reject_round` in `calibration/outlier_rejection.py`), with the settings of its stage:
 
 1. **Ceiling first.** Errors above an absolute ceiling (`*_reject_ceiling_px`) are left out *before* the robust statistics are computed, so gross outliers do not inflate the median and MAD and loosen the band. If every error is above the ceiling, the statistics use all of them, and the threshold is still capped at the ceiling.
 2. **Robust band.** A view or pair is kept when its error is at most `median + k · 1.4826 · MAD` (`*_reject_k_mad`), with the threshold clamped between a floor (`*_reject_floor_px`) and the ceiling.
@@ -180,7 +180,14 @@ For intrinsics, the error of a kept view is its residual in the joint fit. A rej
 
 The MAD test is *relative*, so the absolute ceiling is what drops clearly bad views or pairs when the whole distribution is poor, within the stop conditions above. The floor prevents over-pruning a good fit. All thresholds are in `config.py`.
 
-**Unreliable results.** When too few views or pairs are under the ceiling, the stop conditions keep them all, and the final RMS error stays above the ceiling. The solve still saves that result, since it may be better than none, but it marks it with `reliable: false` and the reason (`unreliable_reason`). The app then shows a warning, and the calibration report and the dataset statistics mark the result as unreliable in red. Adding or recapturing calibration images is the usual remedy. With our setup, this happened when a single short session with a moving board was calibrated on its own.
+For each channel, the **Check calibration outliers** dialog applies the same round to the saved errors of the images it lists: the calibration candidates and the images with an outlier flag. Its red cells are the errors above that round's threshold, and the overlays mark the errors above the same threshold.
+
+**Unreliable results.** A solve can save a result that may be wrong, in two cases:
+
+- It was solved with fewer views than `intrinsic_reject_min_views` (6), or fewer pairs than `extrinsic_reject_min_pairs` (10). Three are enough to solve, but the rejection never acts on so few, so a bad view or pair may remain.
+- Too few views or pairs are under the ceiling. The stop conditions keep them all, and the final RMS error stays above the ceiling.
+
+The solve still saves that result, since it may be better than none, but it marks it with `reliable: false` and the reason (`unreliable_reason`). The app then shows a warning, and the calibration report and the dataset statistics mark the result as unreliable in red. Adding or recapturing calibration images is the usual remedy. With our setup, the second case happened when a single short session with a moving board was calibrated on its own.
 
 ### Saving a solve
 

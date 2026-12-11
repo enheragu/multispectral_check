@@ -53,3 +53,18 @@ def test_distribute_only_sets_true_flags(sample_collection):
     flags = _read_child_sweep(child_dir)
     assert flags.get("duplicates") is True   # preserved, not reset by the False value
     assert flags.get("patterns") is True
+
+
+def test_every_sweep_flag_is_aggregated_the_missing_one_too(sample_collection):
+    # A collection carries each sweep flag of its children (all must have it), the missing-pair
+    # sweep included: the session records that one too (run_missing_pair_sweep).
+    for child in ("dataset_1", "dataset_2"):
+        (sample_collection / child / get_config().dataset_cache_filename).write_text(yaml.safe_dump(
+            {"marks": {}, "sweep_flags": {"duplicates": True, "missing": True, "quality": True,
+                                          "patterns": False}}))
+    collection = Collection(sample_collection)
+    assert collection.discover_children()
+
+    collection.aggregate_from_children()
+
+    assert collection.sweep_flags == {"duplicates": True, "missing": True, "quality": True, "patterns": False}

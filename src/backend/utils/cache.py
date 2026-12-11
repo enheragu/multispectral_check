@@ -6,8 +6,6 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import yaml
-
 from backend.services.calibration.calibration_entries import (OUTLIER_CHANNELS,
                                                               empty_calibration_entry)
 from common.log_utils import log_warning
@@ -39,6 +37,9 @@ _LEGACY_ARCHIVE_KEYS = ("calibration_marked", "outliers", "calibration_results",
 
 CacheData = Dict[str, Any]
 DatasetCache = Dict[str, Any]
+
+# The sweeps whose completion a dataset records in its sweep_flags (each False until it ran).
+SWEEP_TYPES = ("duplicates", "missing", "quality", "patterns")
 
 
 def overrides_from_yaml(value: Any) -> Set[str]:
@@ -175,6 +176,13 @@ def normalize_dataset_entry(raw: Any) -> DatasetCache:
     entry["sweep_flags"] = sweep_flags if isinstance(sweep_flags, dict) else {}
 
     return entry
+
+
+def empty_dataset_entry() -> DatasetCache:
+    """The entry of a dataset without a cache file: the shape normalize_dataset_entry gives
+    every loaded file (the one definition of a dataset entry's sections and their types,
+    overrides a set), with no sweep done."""
+    return normalize_dataset_entry({"sweep_flags": dict.fromkeys(SWEEP_TYPES, False)})
 
 
 def serialize_dataset_entry(entry: DatasetCache) -> DatasetCache:

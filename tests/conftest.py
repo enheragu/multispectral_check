@@ -14,7 +14,7 @@ from common.opencv_runtime import disable_opencl  # noqa: E402
 disable_opencl()  # as the app does, before anything imports cv2: no test runs OpenCV on the GPU
 
 from backend.services import dataset_lock  # noqa: E402
-from backend.utils import table_writer  # noqa: E402
+from backend.utils import cli, table_writer  # noqa: E402
 from viewer_harness import point_app_home  # noqa: E402 - after the Qt platform is chosen
 import backend.utils.cache as _app_cache  # noqa: E402
 
@@ -73,8 +73,14 @@ def usable_gpu(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_cli_logs(tmp_path, monkeypatch):
+    """The default log of a command-line tool goes under tmp_path/project, not the repository's logs/."""
+    monkeypatch.setattr(cli, "PROJECT_ROOT", tmp_path / "project")
+
+
+@pytest.fixture(autouse=True)
 def isolated_table_logs(tmp_path, monkeypatch):
-    """Table logs (workspace sweep summary, calibration outliers) go to tmp_path, not src/logs/.
+    """Table logs (workspace sweep summary, calibration outliers) go to tmp_path, not the repository's logs/.
 
     The default is patched on the function object itself, so the modules that imported the
     function by name use it too.

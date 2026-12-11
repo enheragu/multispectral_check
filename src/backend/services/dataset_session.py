@@ -955,7 +955,6 @@ class DatasetSession:
             # No pair left: no base keeps any state
             self.state.retain_bases(())
         self.state.rebuild_reason_counts()
-        self.state.rebuild_calibration_summary()
         self.mark_cache_dirty()
         return dataset_available
 
@@ -1004,7 +1003,6 @@ class DatasetSession:
             self._reinstate_archived_entries()
             self._auto_mark_missing_pairs()
         self.state.rebuild_reason_counts()
-        self.state.rebuild_calibration_summary()
         self.mark_cache_dirty()
 
     def reset_dataset_pristine(self) -> bool:
@@ -1097,7 +1095,6 @@ class DatasetSession:
         if not dataset_available:
             return False
         self.state.rebuild_reason_counts()
-        self.state.rebuild_calibration_summary()
         # Its own calibration is gone: it now uses what it inherits, as after a reopen.
         self.reload_calibration()
         log_perf(
@@ -1286,7 +1283,7 @@ class DatasetSession:
             log_debug("No cache entry found for dataset", "SESSION")
             return
 
-        # Also rebuilds the derived summaries (reason counts, calibration detection bins)
+        # Also rebuilds the reason counts
         self.state.hydrate(cache_entry)
 
         # Load archived entries (a copy: the session changes its own archive)

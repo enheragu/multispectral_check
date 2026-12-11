@@ -1,10 +1,10 @@
-"""One workspace enumeration: discover_workspace feeds both workspace scanners.
+"""One workspace enumeration and one scan: discover_workspace feeds
+workspace_inspector.scan_workspace, the only workspace scan (workspace table, sweeps, export).
 
-workspace_inspector.scan_workspace (workspace table cache, sweeps, export) and
-WorkspaceManager.scan_workspace (workspace dialog) must list the same datasets with the same
-parents, kinds and label totals, including datasets nested deeper than one level and
-skipping reserved-name folders. WorkspaceManager runs on the UI thread, so it reads only the
-cached label totals; the workspace panel derives the missing ones in the background.
+It lists the datasets with their parents, kinds and label totals, including datasets nested
+deeper than one level and skipping reserved-name folders. The workspace table scans on the UI
+thread, so it reads only the cached label totals (derive_labels=False) and derives the missing
+ones in the background; both ways give the same rows.
 """
 from pathlib import Path
 
@@ -12,7 +12,8 @@ import pytest
 import yaml
 
 from backend.dataset_layout import discover_workspace
-from backend.services.workspace_inspector import invalidate_workspace_cache, scan_workspace
+from backend.services.workspace_inspector import (fill_labels_totals, invalidate_workspace_cache,
+                                                  load_labels_total, scan_workspace)
 from config import get_config
 from viewer_harness import isolate_app_home, make_dataset
 
@@ -76,22 +77,26 @@ def test_top_level_dataset_with_children_is_a_collection(tmp_path):
     assert layout.collections == {"parent": [ws / "parent" / "child"]}
 
 
-def test_both_scanners_list_the_same_rows(workspace, tmp_path, monkeypatch):
+def _pending(infos):
+    return sorted(info.path for info in infos if info.labels_pending)
+
+
+def _fill_pending(infos) -> None:
+    """What the workspace panel's background job does with the totals its scan left pending."""
+    fill_labels_totals(infos, {path: load_labels_total(path) for path in _pending(infos)})
+
+
+def test_the_scan_with_cached_label_totals_lists_the_same_rows(workspace, tmp_path, monkeypatch):
     isolate_app_home(tmp_path, monkeypatch)
-    from backend.services.handler_registry import get_handler_registry
-    from backend.services.workspace_manager import WorkspaceManager
-    # The manager registers its handlers globally: keep them out of later tests.
-    from backend.services.workspace_inspector import load_labels_total
-    monkeypatch.setattr(get_handler_registry(), "_handlers", {})
 
     # That this scan writes nothing into the datasets is pinned in test_dataset_lock.
     inspector_rows = _rows(scan_workspace(workspace), workspace)
-    # GUI flow: the manager reads only cached totals; the workspace panel's background
+    # GUI flow: the table's scan reads only cached totals; the workspace panel's background
     # job derives the uncached ones and fills them in.
-    manager = WorkspaceManager(workspace)
-    infos = manager.scan_workspace()
-    manager.fill_labels_totals(infos, {path: load_labels_total(path) for path in manager.uncached_labels_totals})
-    manager_rows = _rows(infos, workspace)
+    invalidate_workspace_cache(workspace)
+    infos = scan_workspace(workspace, derive_labels=False)
+    _fill_pending(infos)
+    table_rows = _rows(infos, workspace)
 
     assert inspector_rows == {
         "ds": ("ds", None, False, 3, 2),
@@ -101,8 +106,8 @@ def test_both_scanners_list_the_same_rows(workspace, tmp_path, monkeypatch):
         "deep": ("deep", None, True, 4, 3),
         "deep/night/c": ("c", "deep", False, 4, 3),
     }
-    assert manager_rows == inspector_rows
-    assert manager.skipped_reserved == ["calibration"]
+    assert table_rows == inspector_rows
+    assert not _pending(infos)
 
 
 _EXPECTED_LABELS = {"ds": 3, "col": 1, "col/a": 1, "col/b": 0, "deep": 4, "deep/night/c": 4}
@@ -112,30 +117,87 @@ def _labels(infos, ws: Path):
     return {info.path.relative_to(ws).as_posix(): info.labels_total for info in infos}
 
 
-def test_manager_scan_reads_only_cached_label_totals(workspace, tmp_path, monkeypatch):
-    """The manager scans on the UI thread: it never derives a missing label summary itself."""
+def test_the_table_scan_reads_only_cached_label_totals(workspace, tmp_path, monkeypatch):
+    """The workspace table scans on the UI thread: it never derives a missing label summary itself."""
     isolate_app_home(tmp_path, monkeypatch)
-    from backend.services.handler_registry import get_handler_registry
-    from backend.services.workspace_inspector import load_labels_total
-    from backend.services.workspace_manager import WorkspaceManager
-    monkeypatch.setattr(get_handler_registry(), "_handlers", {})
     summary_cache = get_config().labels_summary_cache_filename
 
-    manager = WorkspaceManager(workspace)
-    infos = manager.scan_workspace()
+    infos = scan_workspace(workspace, derive_labels=False)
 
     assert not list(workspace.rglob(summary_cache))
     assert set(_labels(infos, workspace).values()) == {0}
     leaves = [workspace / p for p in ("col/a", "col/b", "deep/night/c", "ds")]
-    assert sorted(manager.uncached_labels_totals) == leaves
+    assert _pending(infos) == leaves
 
-    manager.fill_labels_totals(infos, {path: load_labels_total(path) for path in manager.uncached_labels_totals})
+    _fill_pending(infos)
     assert _labels(infos, workspace) == _EXPECTED_LABELS
 
     # The derivation wrote the caches of the labelled datasets: the next scan reads them.
-    infos = manager.scan_workspace()
+    infos = scan_workspace(workspace, derive_labels=False)
     assert _labels(infos, workspace) == _EXPECTED_LABELS
-    assert manager.uncached_labels_totals == [workspace / "col" / "b"]  # no labels, no cache
+    assert _pending(infos) == [workspace / "col" / "b"]  # no labels, no cache
+
+
+def test_the_workspace_panel_registers_one_handler_per_folder_and_shows_the_reserved_names(
+        workspace, tmp_path, monkeypatch):
+    isolate_app_home(tmp_path, monkeypatch)
+    from PyQt6.QtWidgets import QWidget
+    from backend.services.handler_registry import get_handler_registry
+    from frontend.widgets.workspace_dialog import WorkspacePanel
+    from viewer_harness import wait_for_workers, wait_until
+    registry = get_handler_registry()
+    monkeypatch.setattr(registry, "_handlers", {})
+    opened = registry.get_or_create(workspace / "ds")  # the viewer's, from opening "ds"
+
+    parent = QWidget()  # keep a reference: the panel is deleted with an unreferenced parent
+    panel = WorkspacePanel(parent, workspace, autoload=False)
+    try:
+        panel._refresh()
+        wait_until(lambda: bool(panel._infos))
+        wait_for_workers()
+
+        assert sorted(registry._handlers) == sorted(info.path for info in panel._infos)
+        assert registry.get(workspace / "ds") is opened
+        assert "'calibration'" in panel._reserved_banner_label.text()
+    finally:
+        panel.cancel_all()
+
+
+def test_a_workspace_that_cannot_be_read_says_so_and_a_later_refresh_shows_it(workspace, tmp_path, monkeypatch):
+    """A scan that fails (a disk unplugged) shows why and keeps no dataset of the earlier scan
+    behind its rows; once the workspace can be read again, the next refresh lists it."""
+    isolate_app_home(tmp_path, monkeypatch)
+    from PyQt6.QtWidgets import QWidget
+    from backend.services.handler_registry import get_handler_registry
+    from frontend.widgets import workspace_dialog
+    from frontend.widgets.workspace_dialog import WorkspacePanel
+    from viewer_harness import wait_for_workers, wait_until
+    monkeypatch.setattr(get_handler_registry(), "_handlers", {})
+    readable_scan = workspace_dialog.scan_workspace
+
+    def _unplugged(*args, **kwargs):
+        raise OSError(5, "Input/output error")
+
+    parent = QWidget()  # keep a reference: the panel is deleted with an unreferenced parent
+    panel = WorkspacePanel(parent, workspace, autoload=False)
+    try:
+        panel._refresh()
+        wait_until(lambda: bool(panel._infos))
+        wait_for_workers()
+
+        monkeypatch.setattr(workspace_dialog, "scan_workspace", _unplugged)
+        panel._refresh()
+        wait_until(lambda: panel.table.item(0, 0).text().startswith("Could not read the workspace"))
+
+        assert panel._infos == [] and panel._row_to_info_index == {}
+        assert not panel.open_button.isEnabled()
+
+        monkeypatch.setattr(workspace_dialog, "scan_workspace", readable_scan)
+        panel._refresh()
+        wait_until(lambda: bool(panel._infos))
+        assert any(info.path == workspace / "ds" for info in panel._infos)
+    finally:
+        panel.cancel_all()
 
 
 def test_workspace_panel_fills_label_totals_in_the_background(workspace, tmp_path, monkeypatch):
@@ -144,7 +206,7 @@ def test_workspace_panel_fills_label_totals_in_the_background(workspace, tmp_pat
     from backend.services.handler_registry import get_handler_registry
     from frontend.widgets.workspace_dialog import LABELS_COLUMN, WorkspacePanel
     from viewer_harness import wait_for_workers, wait_until
-    monkeypatch.setattr(get_handler_registry(), "_handlers", {})
+    monkeypatch.setattr(get_handler_registry(), "_handlers", {})  # the panel's scan registers handlers
 
     parent = QWidget()  # keep a reference: the panel is deleted with an unreferenced parent
     panel = WorkspacePanel(parent, workspace, autoload=False)

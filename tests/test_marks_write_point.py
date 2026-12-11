@@ -28,6 +28,7 @@ import viewer_harness as vh
 from backend.services.cache_writer import write_cache_payload
 from backend.services.calibration.calibration_entries import ORIGIN_CHESSBOARD, ORIGIN_SWEEP_INTRINSIC
 from backend.services.dataset_session import DatasetSession
+from backend.services.summary_derivation import derive_stats
 from backend.services.viewer_state import ViewerState
 from common.provenance import ORIGIN_MANUAL, stamp, sweep_origin
 from common.reasons import (REASON_BLURRY, REASON_DUPLICATE, REASON_MISSING_PAIR, REASON_MOTION,
@@ -334,7 +335,6 @@ def test_retain_bases_drops_the_state_of_absent_bases():
         state.cache_data["extrinsic_errors"][base] = 0.7
         state.signatures[base] = {"lwir": b"x", "visible": b"y"}
     state.set_mark_reason("gone", None, REASON_USER)  # override
-    state.rebuild_calibration_summary()
 
     state.retain_bases(["b1"])
 
@@ -345,7 +345,7 @@ def test_retain_bases_drops_the_state_of_absent_bases():
     assert state.cache_data["extrinsic_errors"] == {"b1": 0.7}
     assert list(state.signatures) == ["b1"]
     assert state.cache_data["reason_counts"] == {REASON_BLURRY: 1}
-    assert state.cache_data["_detection_counts"]["both"] == 1
+    assert derive_stats(state.cache_data)["calibration"]["auto"]["both"] == 1
 
 
 def test_archive_forget_restore_round_trip_keeps_every_field():
@@ -372,7 +372,7 @@ def test_archive_forget_restore_round_trip_keeps_every_field():
     assert state.cache_data["_corners"]["b1"] == live_corners
     assert state.is_calibration_auto("b1")
     assert state.cache_data["reason_counts"] == {REASON_BLURRY: 1}
-    assert state.cache_data["_detection_counts"]["partial"] == 1
+    assert derive_stats(state.cache_data)["calibration"]["auto"]["partial"] == 1
 
 
 def test_delete_entries_moves_only_the_given_bases(workspace):

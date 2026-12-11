@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -45,6 +46,13 @@ LabelsSummaryDict = Dict[str, Any]
 # Chart histogram/grid parameters
 _GRID_CELLS = 50       # N×N cells for position and size heatmaps
 _MAX_BBOX_SAMPLES = 4000  # reservoir sample cap for bbox overlay plot
+
+# How many times each dataset's cache was invalidated in this process (resolved dataset folder
+# -> count). A summary is cached only if no invalidation came while it was derived: one that
+# came may be a label or suggestion write the derivation did not read. _CACHE_LOCK guards the
+# counts and holds the check and the cache write together.
+_invalidations: Dict[Path, int] = {}
+_CACHE_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -83,11 +91,19 @@ def get_labels_summary(
         cached = load_labels_summary_cache(dataset_path, active_bases=active_bases)
         if cached is not None:
             return cached
+    key = Path(dataset_path).resolve()
+    with _CACHE_LOCK:
+        invalidations = _invalidations.get(key, 0)
     summary = derive_labels_summary_from_disk(dataset_path, config_path=config_path,
                                               active_bases=active_bases, review=review)
     if persist and review and _may_write(dataset_path):
         if summary["total_annotations"] > 0 or summary["review"]["by_class"]:
-            _save_labels_summary_cache(dataset_path, summary)
+            with _CACHE_LOCK:
+                if _invalidations.get(key, 0) == invalidations:
+                    _save_labels_summary_cache(dataset_path, summary)
+                else:
+                    log_debug(f"Labels summary of {dataset_path.name} not cached: its labels or "
+                              "suggestions changed while it was derived", "LABEL_SUMMARY")
         else:
             invalidate_labels_summary_cache(dataset_path)
     return summary
@@ -272,8 +288,12 @@ def invalidate_labels_summary_cache(dataset_path: Path) -> None:
     """Delete the dataset's cached label summary so the next request derives it again.
 
     Called by LabelStorage after every label write. A collection keeps no summary cache
-    of its own (it merges its children's), so invalidating the child dataset is enough.
+    of its own (it merges its children's), so invalidating the child dataset is enough. A
+    summary being derived meanwhile is then not cached (get_labels_summary).
     """
+    key = Path(dataset_path).resolve()
+    with _CACHE_LOCK:
+        _invalidations[key] = _invalidations.get(key, 0) + 1
     cache_path = dataset_path / get_config().labels_summary_cache_filename
     try:
         cache_path.unlink()

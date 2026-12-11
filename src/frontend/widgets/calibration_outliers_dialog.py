@@ -1,14 +1,13 @@
 """Dialog to review calibration errors and mark outliers."""
 from __future__ import annotations
 
-from statistics import mean, median
+from statistics import mean
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QDialog,
     QHBoxLayout,
     QHeaderView,
@@ -20,6 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from backend.services.calibration.outlier_rejection import channel_thresholds, row_errors
 from backend.services.progress_tracker import ProgressSnapshot
 from frontend.widgets import style
 from frontend.widgets.progress_panel import ProgressPanel
@@ -85,17 +85,6 @@ class NumericTableItem(QTableWidgetItem):
         return self_num < other_num
 
 
-def _safe_median(values: List[float]) -> float:
-    return median(values) if values else 0.0
-
-
-def _mad(values: List[float], center: float) -> float:
-    if not values:
-        return 0.0
-    deviations = [abs(v - center) for v in values]
-    return median(deviations) if deviations else 0.0
-
-
 class CalibrationOutliersDialog(QDialog):
     def __init__(
         self,
@@ -111,6 +100,8 @@ class CalibrationOutliersDialog(QDialog):
         self._display_rows: List[Dict[str, Optional[float]]] = []
         self._row_lookup: Dict[str, Dict[str, Optional[float]]] = {}
         self._include_state: Dict[str, Dict[str, bool]] = {}
+        # Threshold of each channel on the shown errors (outlier_rejection.reject_round)
+        self._thresholds: Dict[str, float] = {}
         self._updating_table = False
         self._refresh_intrinsic_callback = refresh_intrinsic_callback
         self._refresh_extrinsic_callback = refresh_extrinsic_callback
@@ -212,10 +203,6 @@ class CalibrationOutliersDialog(QDialog):
         add_all_btn.setFixedHeight(style.BUTTON_HEIGHT)
         add_all_btn.clicked.connect(self.include_all)
         buttons_layout.addWidget(add_all_btn)
-        self.auto_btn = QPushButton("Auto-outliers")
-        self.auto_btn.setFixedHeight(style.BUTTON_HEIGHT)
-        self.auto_btn.clicked.connect(self.apply_auto_outliers)
-        buttons_layout.addWidget(self.auto_btn)
         buttons_layout.addStretch(1)
         card_layout.addLayout(buttons_layout)
 
@@ -246,11 +233,6 @@ class CalibrationOutliersDialog(QDialog):
             self.calib_info_label.setText("\n".join(parts))
         else:
             self.calib_info_label.setText("No calibration files found")
-
-    def _row_score(self, row: Dict[str, Optional[float]]) -> Optional[float]:
-        candidates = [row.get("lwir"), row.get("visible"), row.get("stereo")]
-        numeric = [float(v) for v in candidates if isinstance(v, (int, float))]
-        return max(numeric) if numeric else None
 
     def _populate_table(self, rows: List[Dict[str, Optional[float]]]) -> None:
         self._rows = rows
@@ -331,36 +313,14 @@ class CalibrationOutliersDialog(QDialog):
             return "No chessboard"
         return "—"  # Unknown state
 
-    def _compute_threshold(self, scores: List[float]) -> Tuple[float, float, float]:
-        center = _safe_median(scores)
-        mad_value = _mad(scores, center)
-        threshold = center + 2.5 * mad_value if mad_value > 0 else center * 1.5
-        return center, mad_value, threshold
-
     def _update_stats_and_styles(self) -> None:
-        scores: List[float] = []
-        lwir_vals: List[float] = []
-        vis_vals: List[float] = []
-        stereo_vals: List[float] = []
-        for row in self._display_rows:
-            score = self._row_score(row)
-            if score is not None:
-                scores.append(score)
-            for bucket, key in ((lwir_vals, "lwir"), (vis_vals, "visible"), (stereo_vals, "stereo")):
-                value = row.get(key)
-                if isinstance(value, (int, float)):
-                    bucket.append(float(value))
-        thresholds = {
-            "lwir": self._compute_threshold(lwir_vals)[2] if lwir_vals else 0.0,
-            "visible": self._compute_threshold(vis_vals)[2] if vis_vals else 0.0,
-            "stereo": self._compute_threshold(stereo_vals)[2] if stereo_vals else 0.0,
-        }
-        thresholds["lwir"] = max(thresholds.get("lwir", 0.0), 0.5)
-        thresholds["visible"] = max(thresholds.get("visible", 0.0), 0.5)
-        overall_threshold = self._compute_threshold(scores)[2] if scores else 0.0
-        self._thresholds = thresholds
-        self._apply_threshold_styles(thresholds)
-        self._update_stats_label(lwir_vals, vis_vals, stereo_vals, thresholds, overall_threshold)
+        """The threshold of the solvers' outlier round on the shown errors of each channel
+        drives the red cells and the summary."""
+        errors = row_errors(self._display_rows)
+        self._thresholds = channel_thresholds(errors)
+        self._apply_threshold_styles(self._thresholds)
+        self._update_stats_label(list(errors["lwir"].values()), list(errors["visible"].values()),
+                                 list(errors["stereo"].values()), self._thresholds)
 
     def _apply_threshold_styles(self, thresholds: Dict[str, float]) -> None:
         default_bg = DEFAULT_BG
@@ -399,7 +359,6 @@ class CalibrationOutliersDialog(QDialog):
         vis_vals: List[float],
         stereo_vals: List[float],
         thresholds: Dict[str, float],
-        overall_threshold: float,
     ) -> None:
         def _mean_or_dash(values: List[float]) -> str:
             return f"{mean(values):.3f} px" if values else "—"
@@ -422,41 +381,10 @@ class CalibrationOutliersDialog(QDialog):
         note = (
             "<br><br><b>Note:</b> The solver auto-excludes outliers on each run (robust median+MAD on per-view "
             "reprojection for intrinsics, on stereo reprojection for extrinsics); those show here already unchecked. "
-            "This table's own threshold (median + 2,5·MAD, floored at 0.5 px) only drives the red highlight and the "
-            "Auto-outliers button for manual review. A high residual that survives filtering usually points to weak "
-            "board coverage rather than a single bad view."
+            "The red cells are above the solver's threshold on the errors shown. "
+            "A high residual that survives filtering usually points to weak board coverage rather than a single bad view."
         )
         self.stats_label.setText("".join(parts) + note)
-
-    def apply_auto_outliers(self) -> None:
-        thresholds = getattr(self, "_thresholds", {})
-        self._updating_table = True
-        for row in self._display_rows:
-            base = row.get("base", "")
-            if not base:
-                continue
-            state = self._include_state.setdefault(base, {"lwir": True, "visible": True, "stereo": True})  # type: ignore[arg-type]
-            for key in ("lwir", "visible", "stereo"):
-                value = row.get(key)
-                threshold = thresholds.get(key, 0.0)
-                if isinstance(value, (int, float)) and threshold > 0 and value > threshold:  # type: ignore[operator]
-                    state[key] = False
-                elif key not in state:
-                    state[key] = True
-
-        for row_idx in range(self.table.rowCount()):
-            base_item = self.table.item(row_idx, 1)
-            if not base_item:
-                continue
-            base = base_item.text()
-            state = self._include_state.get(base, {"lwir": True, "visible": True, "stereo": True})
-            for col, key in ((5, "lwir"), (6, "visible"), (7, "stereo")):
-                include_item = self.table.item(row_idx, col)
-                if not include_item:
-                    continue
-                include_item.setCheckState(Qt.CheckState.Checked if state.get(key, True) else Qt.CheckState.Unchecked)
-        self._updating_table = False
-        self._update_stats_and_styles()
 
     def include_all(self) -> None:
         self._updating_table = True
@@ -530,11 +458,3 @@ class CalibrationOutliersDialog(QDialog):
     def set_progress(self, snapshot: Optional[ProgressSnapshot]) -> None:
         """Update progress panel with a snapshot (or hide if None)."""
         self.progress_panel.set_snapshot(snapshot)
-
-    def set_cancel_state(self, enabled: bool, tooltip: str = "") -> None:
-        """Enable/disable the cancel button in the progress panel."""
-        self.progress_panel.set_cancel_state(enabled, tooltip)
-
-    def connect_cancel(self, slot: Callable[[], None]) -> None:
-        """Connect a slot to the cancel button."""
-        self.progress_panel.cancelRequested.connect(slot)

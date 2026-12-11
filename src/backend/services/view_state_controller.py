@@ -133,20 +133,9 @@ class ViewStateController(QObject):
 
     @property
     def view_rectified(self) -> bool:
-        """Get rectified view state."""
+        """Whether the images are shown undistorted (the only copy of this setting: the
+        overlays are drawn with it)."""
         return self._view_rectified
-
-    @view_rectified.setter
-    def view_rectified(self, value: bool) -> None:
-        """Set rectified view state."""
-        if self._view_rectified != value:
-            self._view_rectified = value
-            self._invalidate_overlay_cache()
-            if self.session.has_images():
-                self._load_current()
-            msg = "Rectified view enabled" if value else "Rectified view disabled"
-            self.statusMessage.emit(msg, 3000)
-            self.viewStateChanged.emit()
 
     def toggle_labels(self, enabled: bool) -> None:
         """Toggle label display.
@@ -157,10 +146,9 @@ class ViewStateController(QObject):
         self.show_labels = enabled
 
     def toggle_rectified(self, enabled: bool) -> bool:
-        """Toggle rectified view with validation.
+        """Show the images undistorted or not (the user's toggle), saved as a preference.
 
-        Args:
-            enabled: True to enable rectified view
+        Turning it on needs a calibration. A change redraws the current image once.
 
         Returns:
             True if toggle was successful, False if validation failed
@@ -171,7 +159,29 @@ class ViewStateController(QObject):
                 4000
             )
             return False
-        self.view_rectified = enabled
+        if self._view_rectified != enabled:
+            self._view_rectified = enabled
+            self._persist_preferences(view_rectified=enabled)
+            self._invalidate_overlay_cache()
+            if self.session.has_images():
+                self._load_current()
+            msg = "Rectified view enabled" if enabled else "Rectified view disabled"
+            self.statusMessage.emit(msg, 3000)
+            self.viewStateChanged.emit()
+        return True
+
+    def drop_rectified_without_calibration(self) -> bool:
+        """Stop showing the images undistorted when the open data has no calibration; return
+        whether it did.
+
+        The preference is kept, so the next dataset with a calibration opens undistorted again.
+        The caller draws the image again (it does so after every load).
+        """
+        if not self._view_rectified or self._has_calibration_data():
+            return False
+        self._view_rectified = False
+        self._invalidate_overlay_cache()
+        self.viewStateChanged.emit()
         return True
 
     def load_preferences(
@@ -180,6 +190,7 @@ class ViewStateController(QObject):
         show_projected_labels: bool = True,
         show_overlays: bool = True,
         grid_mode: str = "off",
+        view_rectified: bool = False,
     ) -> None:
         """Load view preferences without triggering cache invalidation.
 
@@ -188,7 +199,9 @@ class ViewStateController(QObject):
             show_projected_labels: Initial projected-label display state (default True)
             show_overlays: Initial info overlay display state (default True)
             grid_mode: Grid display mode ("off", "thirds", "detailed")
+            view_rectified: Initial undistorted view state (default False)
         """
+        self._view_rectified = view_rectified
         self._grid_mode = grid_mode if grid_mode in ("off", "thirds", "detailed") else "off"
         self._show_labels = show_labels
         self._show_projected_labels = show_projected_labels

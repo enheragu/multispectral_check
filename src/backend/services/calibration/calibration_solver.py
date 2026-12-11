@@ -23,11 +23,10 @@ from backend.services.calibration.calibration_store import (RESULT_LEFT_OUT, RES
                                                             SolveCancelled, ordered_channels, save_intrinsic_solve)
 from backend.services.calibration.calibration_views import (AdmittedViews, CalibrationSample, admit_views,
                                                             describe_left_out, merge_left_out, shortfall)
-from backend.services.calibration.outlier_rejection import compute_reject_threshold, unreliable_reason
+from backend.services.calibration.outlier_rejection import intrinsic_rule, reject_round, unreliable_reason
 from backend.services.dataset_session import DatasetSession
 from common.log_utils import log_info, log_warning
 from common.provenance import stamp
-from config import get_config
 
 __all__ = ["CalibrationSample", "CalibrationSolver"]
 
@@ -109,7 +108,7 @@ class _CalibrationSolverTask(QRunnable):
         # Iteratively calibrate and drop views whose per-view reprojection error is a
         # robust (median + k*MAD) outlier, refitting after each round. The solve runs at
         # the top of each round, so the final intrinsics always match the surviving views.
-        config = get_config()
+        rule = intrinsic_rule()
         active = list(range(len(obj_points)))
         rejected_ids: List[str] = []
         camera_matrix = distortion = None
@@ -128,7 +127,7 @@ class _CalibrationSolverTask(QRunnable):
             # Detailed line scrolls in the terminal (room for full info); the GUI bar gets a
             # short label (it only has the progress-bar width).
             log_info(
-                f"[calib {channel}] iter {iteration + 1}/{config.intrinsic_reject_max_iters} · "
+                f"[calib {channel}] iter {iteration + 1}/{rule.max_iters} · "
                 f"{len(active)} views · RMS {retval:.3f}px"
             )
             self.signals.progress.emit(channel, f"i{iteration + 1} {retval:.2f}px")
@@ -138,26 +137,13 @@ class _CalibrationSolverTask(QRunnable):
                 reproj = np.linalg.norm(projected.reshape(-1, 2) - img_points[i], axis=1)
                 view_err.append(float(np.sqrt(np.mean(reproj ** 2))) if reproj.size else float("inf"))
             kept_errors = {view_ids[i]: e for i, e in zip(active, view_err) if np.isfinite(e)}
-            finite = [e for e in view_err if np.isfinite(e)]
-            if not finite:
+            # One round of the shared rule (outlier_rejection.reject_round): it drops nothing
+            # when no error is finite or when it would leave fewer than the minimum.
+            _, dropped = reject_round(dict(zip(active, view_err)), rule)
+            if not dropped or iteration >= rule.max_iters - 1:
                 break
-            # Ceiling-first robust band (shared with the extrinsic solve): drop absurd
-            # views before computing median/MAD so they don't loosen the cutoff.
-            threshold = compute_reject_threshold(
-                view_err,
-                k_mad=config.intrinsic_reject_k_mad,
-                floor_px=config.intrinsic_reject_floor_px,
-                ceiling_px=config.intrinsic_reject_ceiling_px,
-            )
-            keep = [i for i, e in zip(active, view_err) if e <= threshold]
-            if (
-                len(keep) == len(active)
-                or len(keep) < config.intrinsic_reject_min_views
-                or iteration >= config.intrinsic_reject_max_iters - 1
-            ):
-                break
-            rejected_ids.extend(view_ids[i] for i in active if i not in keep)
-            active = keep
+            rejected_ids.extend(view_ids[i] for i in active if i in dropped)
+            active = [i for i in active if i not in dropped]
             iteration += 1
 
         if camera_matrix is None or distortion is None:
@@ -190,9 +176,7 @@ class _CalibrationSolverTask(QRunnable):
             "rejected_views": len(rejected_ids),
             "reprojection_error": float(retval),
         }
-        reason = unreliable_reason(
-            float(retval), ceiling_px=config.intrinsic_reject_ceiling_px, kept=len(active), unit="views"
-        )
+        reason = unreliable_reason(float(retval), rule, kept=len(active))
         calibration["reliable"] = reason is None
         if reason:
             calibration["unreliable_reason"] = reason

@@ -41,10 +41,14 @@ These are the key decisions that make the codebase:
   - `provenance.py`: provenance stamps `{at, by, app_version, origin}` and the labeller name, the only source of who/when/how a value was set
   - `opencv_runtime.py`: `disable_opencl()`, the process-wide OpenCV setup every entry point applies before cv2 is imported ([§10](#10-thread-safety--concurrency))
 
-**Rule**: `common/` holds modules with no Qt widgets and no imports from `backend` or `frontend`, so any layer can use them, whichever uses them today. Code that depends on backend services goes in `backend/utils/`.
+**Rule**: `common/` holds modules with no Qt widgets and no imports from `backend` or `frontend` (`tests/test_layering.py` checks both), so any layer can use them, whichever uses them today. A module there that needs the GUI takes it as a callback, such as the crash dialog that `crash_reporter` calls. Code that depends on backend services goes in `backend/utils/`.
 
 **One owner per rule**: each rule that several paths need (GUI, workspace worker, CLI) lives in one backend module, and every path calls it. Do not re-implement a rule next to its caller:
 - `backend/dataset_layout.py`: what is a dataset, a collection or a reserved folder name, the one walk that lists the datasets below a folder (any depth; a dataset with child datasets is a collection), and the `<child>/<base>` names of a collection.
+- `backend/services/workspace_inspector.py::scan_workspace`: the one workspace scan, for the workspace table, the export dialog and the sweep log. The table's scan reads only the cached label totals (`derive_labels=False`) and fills the others in the background.
+- `backend/services/summary_derivation.py::derive_stats`: the mark and calibration counts of a dataset or collection, for the viewer's stats panel, the workspace table and `.summary_cache.yaml`.
+- `backend/services/handler_registry.py`: the one `DatasetHandler` of each dataset (`get_or_create`), whose save status the viewer shows and the workspace table follows.
+- `backend/services/calibration/outlier_rejection.py`: what is a calibration outlier (each rejection round of both solves, and the red errors of the outliers dialog, the overlays and the outliers log) and when a solve's result is unreliable.
 - `backend/services/calibration/calibration_resolver.py`: which calibration a dataset uses (own → nearest collection → workspace default, as a whole from one source), and the only parser of the calibration files ([CALIBRATION.md](CALIBRATION.md#calibration-source)).
 - `backend/dataset_loader.py::read_image_file`, reached through the image source's `read_image`: every image read ignores the EXIF orientation, so pixel coordinates (corners, boxes, sizes) are in the stored frame everywhere, as in the viewer.
 - `backend/services/labels/bbox_transform.py`: box geometry (IoU, edges, corners) and `DisplayMapping`, the one mapping between the stored frame and the frame the viewer shows, for drawing, hit-testing and editing labels.
@@ -65,7 +69,7 @@ These are the key decisions that make the codebase:
 
 **Problem**: Distributed state caused inconsistencies, O(n) conversions on every access.
 
-**Solution**: `cache_data` dict is the only mutable source of truth. The full schema is defined once in `viewer_state.py::_empty_cache_data()` (marks, reason_counts, calibration, reproj_errors, extrinsic_errors, overrides, archived, sweep_flags, plus runtime-only `_`-prefixed fields). Read it there, and do not duplicate it:
+**Solution**: `cache_data` dict is the only mutable source of truth. The sections of a dataset entry are defined once, in `backend/utils/cache.py::empty_dataset_entry()`: the shape `normalize_dataset_entry()` gives every loaded file (marks, reason_counts, calibration, extrinsic_errors, overrides, note, archived, total_pairs, sweep_flags with one flag per `SWEEP_TYPES`). `viewer_state.py::_empty_cache_data()` adds the runtime-only fields (reproj_errors and the `_`-prefixed ones). Read them there, and do not duplicate them:
 ```python
 cache_data = {
     "marks": {},           # Dict[str, Dict] - base → {reason: str, auto: bool, provenance: stamp}

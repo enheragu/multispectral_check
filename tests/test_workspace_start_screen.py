@@ -22,7 +22,7 @@ def _ensure_qt():
 
 def test_start_screen_until_a_workspace_is_opened(tmp_path: Path):
     _ensure_qt()
-    from PyQt6.QtWidgets import QWidget
+    from PyQt6.QtWidgets import QApplication, QWidget
     from frontend.widgets.workspace_dialog import WorkspacePanel
 
     parent = QWidget()
@@ -34,7 +34,8 @@ def test_start_screen_until_a_workspace_is_opened(tmp_path: Path):
     assert panel.is_start_screen_shown()
 
     panel._refresh()  # no workspace yet: must not schedule a scan of the fallback folder
-    assert not panel._workers
+    QApplication.processEvents()
+    assert not panel._has_loaded and panel._infos == []
 
     panel.start_open_button.click()
     assert opened == [True]

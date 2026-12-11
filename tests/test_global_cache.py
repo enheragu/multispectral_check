@@ -162,3 +162,41 @@ def test_load_path_classifies_on_disk(tmp_path: Path, monkeypatch) -> None:
         assert viewer.session.total_pairs() == 3
     finally:
         vh.close_viewer(viewer)
+
+
+@pytest.mark.parametrize("where", ["dataset_menu", "workspace_table"])
+def test_a_reset_keeps_the_dataset_in_the_recents_in_their_order(tmp_path: Path, monkeypatch, where) -> None:
+    """A reset dataset still exists: it stays in the recent datasets, where it was."""
+    vh.isolate_app_home(tmp_path, monkeypatch)
+    workspace = tmp_path / "ws"
+    reset = vh.prepare_dataset(vh.make_dataset(workspace / "dsA", ["a1", "a2"]), {"a1": REASON_BLURRY})
+    other = vh.prepare_dataset(vh.make_dataset(workspace / "dsB", ["b1"]), {})
+    viewer = vh.open_viewer(monkeypatch, workspace)
+    try:
+        viewer._load_dataset(reset)
+        viewer._load_dataset(other)
+        recents = viewer.session.cache_service.recent_datasets()
+        assert recents == [str(other), str(reset)]
+        vh.answer_text(monkeypatch, "dsA")
+        import backend.services.cache_service as cache_service
+        saved_recents = []  # the recents of each save of the app cache during the reset
+        real_save = cache_service.save_cache
+        monkeypatch.setattr(cache_service, "save_cache",
+                            lambda cache: saved_recents.append(list(cache["datasets"])) or real_save(cache))
+
+        if where == "dataset_menu":
+            viewer._load_dataset(reset)
+            recents = [str(reset), str(other)]
+            viewer.dataset_actions.reset_dataset()
+        else:
+            panel = viewer.workspace_panel
+            panel._selected_index = [info.path for info in panel._infos].index(reset)
+            panel.reset_selected()
+        vh.wait_for_workers()
+
+        assert vh.saved_marks(reset) == {}  # it was reset
+        assert all(str(reset) in saved for saved in saved_recents)  # not even for a moment
+        assert viewer.session.cache_service.recent_datasets() == recents
+        assert list(_read_cache_file()["datasets"]) == list(reversed(recents))
+    finally:
+        vh.close_viewer(viewer)

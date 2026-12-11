@@ -39,6 +39,34 @@ def test_save_status_shown_once_for_the_open_dataset(tmp_path, monkeypatch):
         vh.close_viewer(viewer)
 
 
+def test_the_save_status_follows_the_open_dataset_after_a_workspace_refresh(tmp_path, monkeypatch):
+    """One handler per dataset: a workspace scan reuses the handler the viewer shows the save
+    status of, instead of registering another one that the saves then notify."""
+    vh.isolate_app_home(tmp_path, monkeypatch)
+    from backend.services.handler_registry import get_handler_registry
+    monkeypatch.setattr(get_handler_registry(), "_handlers", {})
+    ws = tmp_path / "ws"
+    vh.prepare_dataset(vh.make_dataset(ws / "first", ["a", "b"]), {})
+    viewer = vh.open_viewer(monkeypatch, ws)
+    try:
+        added = vh.prepare_dataset(vh.make_dataset(ws / "added", ["c", "d"]), {})  # after the table's scan
+        viewer._load_dataset(added)
+        vh.wait_for_workers()
+        viewer.workspace_panel.refresh_workspace()  # the table finds it
+        vh.wait_until(lambda: any(info.path == added for info in viewer.workspace_panel._infos))
+        assert get_handler_registry().get(added) is viewer._save_status_handler
+
+        shown = []
+        monkeypatch.setattr(viewer, "_safe_status_message", lambda msg, *args, **kwargs: shown.append(msg))
+        viewer.toggle_mark_current()
+        viewer._flush_cache(wait=True)
+        vh.wait_for_workers()
+
+        assert "⏳ Pending dataset save..." in shown
+    finally:
+        vh.close_viewer(viewer)
+
+
 def test_move_messages_singular_and_plural():
     assert format_move_confirmation(1) == "1 pair will be moved into to_delete. Continue?"
     assert format_move_confirmation(3) == "3 pairs will be moved into to_delete. Continue?"

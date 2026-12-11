@@ -392,7 +392,7 @@ def test_a_solver_rejection_and_a_manual_exclusion_keep_their_origins(workspace,
         viewer._handle_calibration_solved({"channels": {"lwir": {"rejected_views": ["b2"]}}})
         viewer._apply_outlier_selection({"lwir": set(), "visible": set(), "stereo": set()},
                                         {"lwir": set(), "visible": {"b3"}, "stereo": set()},
-                                        origin=ORIGIN_MANUAL, show_status=False)
+                                        show_status=False)
         viewer.session.mark_cache_dirty()
         viewer._flush_cache(wait=True)
     finally:

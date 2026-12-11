@@ -17,6 +17,12 @@ Each release links to its git tag.
 Versioning note: minor releases mark visible feature jumps; patch releases cover bugfixes and maintenance updates, including docs/help polish that does not change behavior.
 
 ## [Unreleased]
+- Bugfix: the statistics panel could count a dataset's or a collection's tags and calibration images differently from the workspace table. Both now count them the same way, and the panel lists only the reasons present and each pattern by name.
+- Bugfix: the red errors of the calibration outliers dialog and of the overlays, and the outliers log, each used their own threshold, none of them the one of the solve. All three now use the solve's threshold. A calibration solved with too few views or pairs to reject outliers is now flagged unreliable.
+- Calibration: the *Auto-outliers* button is gone. To leave an image out of the calibration, uncheck it in the outliers dialog: it stays excluded in every later solve.
+- Bugfix: a workspace folder that could not be read (a disk unplugged, for instance) closed the app; the workspace table now says so. After a refresh of the table, the save status in the status bar stopped following the open dataset.
+- Bugfix: *Clear empty dataset folders* kept a folder that held only the app's files and the hidden files that macOS Finder or Windows Explorer leave in a folder. It now offers it and deletes those files with it.
+- Bugfix: Esc did not cancel the box being drawn, a collection showed the missing-pairs sweep as not done, the label count could stay outdated when labels were saved while it was being counted, *Reset* removed the dataset from the recent list, *Undistort images* drew the images twice, and the outliers and sweep tables were saved inside the source code instead of next to the session log.
 
 ## [0.12.3](https://github.com/enheragu/multispectral_check/releases/tag/v0.12.3) - 2026-12-11
 - Bugfix: labels projected to the other channel (the [P] boxes and the exported labels) landed off their objects, worst from visible to LWIR, and ignored lens distortion and the export's undistortion and crop; a box edited in the *Max Overlap* view was saved off its place. The viewer and the export now share one exact projection. Parallax fine-tuning saved by older versions starts again from zero.

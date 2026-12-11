@@ -50,6 +50,7 @@ class OverlayOrchestrator(QObject):
         get_label_signature: Callable[[str, str], Tuple[Any, ...]],
         get_label_notice: Callable[[str, str], Optional[str]],
         get_error_thresholds: Callable[[], Dict[str, float]],
+        is_view_rectified: Callable[[], bool],
         parent: Optional[QObject] = None,
     ) -> None:
         """Initialize overlay orchestrator.
@@ -65,6 +66,8 @@ class OverlayOrchestrator(QObject):
             get_label_notice: Callback giving a warning about the labels of (base, channel)
                 drawn with the info texts (e.g. outdated suggestions), or None
             get_error_thresholds: Callback to get calibration error thresholds
+            is_view_rectified: Callback giving whether the images are shown undistorted
+                (the view state holds that setting; the caches key on it)
             parent: Optional parent QObject
         """
         super().__init__(parent)
@@ -76,9 +79,9 @@ class OverlayOrchestrator(QObject):
         self._get_label_signature = get_label_signature
         self._get_label_notice = get_label_notice
         self._get_error_thresholds = get_error_thresholds
+        self._is_view_rectified = is_view_rectified
 
         # View settings (controlled by ImageViewer)
-        self.view_rectified = False
         self.align_mode = "disabled"  # "disabled", "full", "fov_focus"
         self.grid_mode = "thirds"  # "off", "thirds", "detailed"
         self.show_labels = False
@@ -107,6 +110,11 @@ class OverlayOrchestrator(QObject):
         # display_mapping() finds the transform of the shown base even after the prefetcher
         # rendered (and replaced _aligned_cache with) a neighbour.
         self._alignment_transforms: "OrderedDict[Tuple[Any, ...], Optional[AlignmentTransform]]" = OrderedDict()
+
+    @property
+    def view_rectified(self) -> bool:
+        """Whether the images are shown undistorted (read from the view state, never stored here)."""
+        return self._is_view_rectified()
 
     def render_pair(self, base: str) -> Tuple[Optional[QPixmap], Optional[QPixmap]]:
         """Render overlayed pair for given base.
@@ -447,13 +455,6 @@ class OverlayOrchestrator(QObject):
         self.prefetcher.clear()
         self.invalidate()
         self.invalidate_alignment_cache()
-
-    def set_view_rectified(self, rectified: bool) -> None:
-        """Set whether to show rectified images."""
-        if rectified != self.view_rectified:
-            self.view_rectified = rectified
-            self._drop_aligned()  # Invalidate aligned cache on view change
-            self.invalidate()
 
     def set_align_mode(self, mode: str) -> None:
         """Set stereo alignment mode.

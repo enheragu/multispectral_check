@@ -269,8 +269,9 @@ def test_closing_does_not_wait_for_a_delete_job_queued_behind_other_tasks(worksp
 def test_pairs_being_moved_are_not_tagged_or_shown_until_the_job_ends(workspace, viewer, monkeypatch):
     from backend.dataset_loader import DatasetLoader
 
-    ds = vh.prepare_dataset(vh.make_dataset(workspace / "dsA", ["a1", "a2", "a3"]),
-                            {"a1": REASON_BLURRY, "a2": REASON_BLURRY})
+    ds = vh.make_dataset(workspace / "dsA", ["a1", "a2", "a3", "a4"])
+    (ds / "lwir" / "a4.png").unlink()  # really missing: not something the job moves
+    vh.prepare_dataset(ds, {"a1": REASON_BLURRY, "a2": REASON_BLURRY})
     reached, release = threading.Event(), threading.Event()
     original = DatasetLoader.delete_entry
 
@@ -287,6 +288,9 @@ def test_pairs_being_moved_are_not_tagged_or_shown_until_the_job_ends(workspace,
         assert reached.wait(20)  # a1 is in the trash already, a2 is being moved
         _go_to(viewer, "a1")
         assert viewer.lwir_view._label.text() == MSG_PAIR_BEING_MOVED  # not "Missing LWIR image"
+        assert viewer.vis_view._label.text() == MSG_PAIR_BEING_MOVED
+        _go_to(viewer, "a4")
+        assert viewer.lwir_view._label.text() == "Missing LWIR image"  # missing, not being moved
         assert not viewer.marking_controller.apply_mark_reason("a1", REASON_USER)
         assert not viewer.dataset_actions.set_calibration_candidate("a2", True)
         _go_to(viewer, "a3")

@@ -65,6 +65,19 @@ def test_marked_image_is_not_exported(tmp_path):
     assert result.total_images == 4  # 2 unmarked bases x 2 channels
 
 
+def test_images_without_labels_are_exported_without_a_label_file(tmp_path):
+    """No labels: the image is still exported (a background image for training), with no label file."""
+    ds = tmp_path / "ds"
+    _make_dataset(ds, ["b1"])
+
+    result = run_export(_request(ds, tmp_path / "out"))
+
+    root = result.output_root / "ds"
+    for channel in ("lwir", "visible"):
+        assert (root / channel / "b1.png").exists()
+    assert not (root / get_config().labels_dir).exists()
+
+
 def test_any_delete_reason_excludes(tmp_path):
     # _load_marked_bases keys off the marks dict regardless of reason.
     ds = tmp_path / "ds"

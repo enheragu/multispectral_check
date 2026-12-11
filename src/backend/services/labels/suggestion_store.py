@@ -95,6 +95,8 @@ class SuggestionStore:
         self._runs_path = labels_dir / config.autolabel_runs_filename
         # base -> (file stamp when read or written, its suggestions)
         self._cache: Dict[str, Tuple[Any, ImageSuggestions]] = {}
+        # base -> its suggestion file, once the base was checked (path_for)
+        self._paths: Dict[str, Path] = {}
         # (file stamp, run id -> run) of the registry
         self._runs_cache: Optional[Tuple[Any, Dict[str, SuggestionRun]]] = None
 
@@ -105,15 +107,21 @@ class SuggestionStore:
     def path_for(self, base: str) -> Path:
         """Path of the suggestion file of an image (``labels/suggestions/<base>.yaml``).
 
+        Asked for every image shown (LabelService.overlay_signature) and every read or write,
+        so a base is parsed, checked and joined once and its path kept.
+
         Raises:
             ValueError: *base* is empty, absolute, climbs with ``..`` or has a
                 channel folder name (visible, lwir) as a component.
         """
-        parts = PurePosixPath(base).parts
-        if (not parts or PurePosixPath(base).is_absolute() or ".." in parts
-                or _CHANNEL_NAMES.intersection(parts)):
-            raise ValueError(f"Invalid image base for a suggestion file: {base!r}")
-        return self._suggestions_dir / f"{base}.yaml"
+        path = self._paths.get(base)
+        if path is None:
+            pure = PurePosixPath(base)
+            if (not pure.parts or pure.is_absolute() or ".." in pure.parts
+                    or _CHANNEL_NAMES.intersection(pure.parts)):
+                raise ValueError(f"Invalid image base for a suggestion file: {base!r}")
+            path = self._paths[base] = self._suggestions_dir / f"{base}.yaml"
+        return path
 
     def load(self, base: str) -> ImageSuggestions:
         """Suggestions of an image (empty when it has no file); treat the result as read-only.

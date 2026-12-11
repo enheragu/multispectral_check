@@ -22,12 +22,11 @@ from backend.services.calibration.calibration_resolver import CalibrationSource
 from backend.services.calibration.calibration_store import RESULT_LEFT_OUT, SolveCancelled, save_stereo_solve
 from backend.services.calibration.calibration_views import (CalibrationExtrinsicSample, admit_pairs,
                                                             describe_left_out, merge_left_out, shortfall)
-from backend.services.calibration.outlier_rejection import compute_reject_threshold, unreliable_reason
+from backend.services.calibration.outlier_rejection import reject_round, stereo_rule, unreliable_reason
 from backend.services.dataset_session import DatasetSession
 from common.log_utils import log_info, log_warning
 from common.provenance import stamp
 from common.ui_messages import calibration_source_text
-from config import get_config
 
 __all__ = ["CalibrationExtrinsicSample", "CalibrationExtrinsicSolver"]
 
@@ -255,7 +254,7 @@ class _CalibrationExtrinsicTask(QRunnable):
             # cannot explain a time-desynchronised pair, so those are isolated here instead
             # of biasing the final solve. The solve runs at the top of each round, so the
             # final (R, T) always matches the surviving `active` set.
-            config = get_config()
+            rule = stereo_rule()
             active = list(range(len(obj_points)))
             rejected_bases: List[str] = []
             rotation = translation = essential = fundamental = None
@@ -271,37 +270,23 @@ class _CalibrationExtrinsicTask(QRunnable):
                 )
                 # Detailed line to the terminal; short label to the GUI bar.
                 log_info(
-                    f"[stereo] iter {iteration + 1}/{config.extrinsic_reject_max_iters} · "
+                    f"[stereo] iter {iteration + 1}/{rule.max_iters} · "
                     f"{len(active)} pairs · RMS {retval:.3f}px"
                 )
                 self.signals.progress.emit("stereo", f"i{iteration + 1} {retval:.2f}px")
                 errs = reproj_for(active, rotation, translation)
-                finite = [e for e in errs if np.isfinite(e)]
-                if not finite:
+                # One round of the shared rule (outlier_rejection.reject_round): it drops nothing
+                # when no error is finite or when it would leave fewer than the minimum.
+                threshold, dropped = reject_round(dict(zip(active, errs)), rule)
+                if not dropped or iteration >= rule.max_iters - 1:
                     break
-                # Ceiling-first robust band (shared with the intrinsic solve): drop absurd
-                # pairs before computing median/MAD so they don't loosen the cutoff.
-                threshold = compute_reject_threshold(
-                    errs,
-                    k_mad=config.extrinsic_reject_k_mad,
-                    floor_px=config.extrinsic_reject_floor_px,
-                    ceiling_px=config.extrinsic_reject_ceiling_px,
-                )
-                keep = [i for i, e in zip(active, errs) if e <= threshold]
-                if (
-                    len(keep) == len(active)
-                    or len(keep) < config.extrinsic_reject_min_pairs
-                    or iteration >= config.extrinsic_reject_max_iters - 1
-                ):
-                    break
-                dropped = [valid_samples[i].base for i in active if i not in keep]
-                rejected_bases.extend(dropped)
+                rejected_bases.extend(valid_samples[i].base for i in active if i in dropped)
+                active = [i for i in active if i not in dropped]
                 log_info(
                     f"Extrinsic outlier rejection iter {iteration}: dropped {len(dropped)} pairs "
-                    f"(reproj > {threshold:.2f}px), {len(keep)} remaining, rms {retval:.3f}px",
+                    f"(reproj > {threshold:.2f}px), {len(active)} remaining, rms {retval:.3f}px",
                     "CALIB",
                 )
-                active = keep
                 iteration += 1
 
             if rotation is None or translation is None or essential is None or fundamental is None:
@@ -376,9 +361,7 @@ class _CalibrationExtrinsicTask(QRunnable):
                 "provenance": solve_stamp,
                 "intrinsic_ref": self.intrinsic_ref,
             }
-            reason = unreliable_reason(
-                reproj_rms, ceiling_px=config.extrinsic_reject_ceiling_px, kept=len(active), unit="pairs"
-            )
+            reason = unreliable_reason(reproj_rms, rule, kept=len(active))
             calibration_payload["reliable"] = reason is None
             if reason:
                 calibration_payload["unreliable_reason"] = reason

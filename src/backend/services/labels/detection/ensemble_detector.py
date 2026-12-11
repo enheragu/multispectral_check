@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from common.log_utils import log_debug, log_info
+from common.log_utils import log_debug
 
 from ..bbox_transform import bbox_iou
 from .base import ClassMapper, DetectionModel, DetectionResult, ModelInfo
@@ -91,14 +91,6 @@ class EnsembleDetector(DetectionModel):
     # ------------------------------------------------------------------
     # Sub-model management
     # ------------------------------------------------------------------
-
-    def add_model(self, detector: DetectionModel, mapper: ClassMapper) -> None:
-        """Register an additional sub-model."""
-        self._models.append((detector, mapper))
-
-    @property
-    def num_models(self) -> int:
-        return len(self._models)
 
     def configure_from_schema(self, config: Any) -> None:
         """Set up the schema-dependent sub-models (Grounding DINO) for the label schema

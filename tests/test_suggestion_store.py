@@ -82,6 +82,24 @@ def test_a_base_never_names_a_channel_folder_or_leaves_the_folder(store, base):
         store.path_for(base)
 
 
+def test_a_base_is_checked_once_and_its_path_kept(store, monkeypatch):
+    """path_for runs for every image shown (the overlay signature) and every read: a base is
+    parsed and checked the first time only; an invalid one is refused every time."""
+    from backend.services.labels import suggestion_store as module
+    parsed = []
+    real = module.PurePosixPath
+    monkeypatch.setattr(module, "PurePosixPath", lambda base: parsed.append(base) or real(base))
+
+    paths = [store.path_for("sub/0001") for _ in range(3)]
+
+    assert paths[0] == store._suggestions_dir / "sub" / "0001.yaml"
+    assert all(path is paths[0] for path in paths)
+    assert parsed == ["sub/0001"]
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            store.path_for("visible/0001")
+
+
 def test_threads_updating_different_channels_of_one_image_both_survive(tmp_path, monkeypatch):
     # Widen the read-modify-write window: without the per-file lock updates would be lost.
     real_save = yaml_utils.save_yaml

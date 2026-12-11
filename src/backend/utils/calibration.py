@@ -143,32 +143,6 @@ def _run_enhanced_detection(
     return label, _run_chessboard_detection(enhanced, pattern_size)
 
 
-def _monotonic_increasing(values: List[float], tolerance: float) -> bool:
-    if not values:
-        return True
-    prev = values[0]
-    for current in values[1:]:
-        if current + tolerance <= prev:
-            return False
-        prev = max(prev, current)
-    return True
-
-
-def _span(values: List[float]) -> float:
-    if not values:
-        return 0.0
-    return float(max(values) - min(values))
-
-
-def _stddev(values: List[float]) -> float:
-    count = len(values)
-    if count < 2:
-        return 0.0
-    mean = sum(values) / count
-    variance = sum((value - mean) ** 2 for value in values) / (count - 1)
-    return float(max(0.0, variance) ** 0.5)
-
-
 def _pixmap_to_rgb_array(pixmap: Optional[QPixmap]) -> Optional[Any]:
     if not pixmap or pixmap.isNull():
         return None
@@ -762,71 +736,6 @@ _ENHANCEMENT_PIPELINE = (
 
 # Note: corners from findChessboardCornersSB are already subpixel-accurate, so no
 # additional cornerSubPix refinement is applied (it degraded low-contrast LWIR corners).
-
-
-def evaluate_corner_layout(
-    points: Optional[List[List[float]]],
-    pattern_size: Tuple[int, int],
-    *,
-    min_span: float = 0.05,
-    tolerance: float = 1e-3,
-    jitter_tolerance: float = 0.012,
-    min_cell_ratio: float = 0.6,
-    max_step_ratio: float = 2.5,
-) -> Tuple[bool, str]:
-    """Validate ordering, span, and shape of detected chessboard corners."""
-    if not points:
-        return True, ""
-    cols, rows = pattern_size
-    expected = cols * rows
-    if len(points) != expected:
-        return False, f"Corner count mismatch ({len(points)}/{expected})"
-    xs = [float(pt[0]) for pt in points]
-    ys = [float(pt[1]) for pt in points]
-    width_span = _span(xs)
-    height_span = _span(ys)
-    if width_span < min_span or height_span < min_span:
-        return False, "Corner spread too small"
-    if width_span * height_span < min_span * min_span:
-        return False, "Corner coverage too small"
-    ordered_rows = [points[idx * cols : (idx + 1) * cols] for idx in range(rows)]
-    min_horizontal_step = (width_span / max(1, cols - 1)) * min_cell_ratio
-    for row_idx, row_points in enumerate(ordered_rows):
-        row_xs = [pt[0] for pt in row_points]
-        if not _monotonic_increasing(row_xs, tolerance):
-            return False, f"Row {row_idx + 1} has reversed points"
-        row_jitter = _stddev([pt[1] for pt in row_points])
-        if row_jitter > jitter_tolerance:
-            return False, f"Row {row_idx + 1} is too wavy"
-        row_steps = [abs(a - b) for a, b in zip(row_xs, row_xs[1:])]
-        if row_steps:
-            min_step = min(row_steps)
-            max_step = max(row_steps)
-            if min_step < max(1e-6, min_horizontal_step):
-                return False, f"Row {row_idx + 1} has collapsed spacing"
-            if max_step / max(min_step, 1e-6) > max_step_ratio:
-                return False, f"Row {row_idx + 1} spacing skewed"
-    row_centers = [sum(pt[1] for pt in row) / cols for row in ordered_rows]
-    if not _monotonic_increasing(row_centers, tolerance):
-        return False, "Rows overlap vertically"
-    column_blocks = [[ordered_rows[row_idx][col_idx] for row_idx in range(rows)] for col_idx in range(cols)]
-    min_vertical_step = (height_span / max(1, rows - 1)) * min_cell_ratio
-    for col_idx, column_points in enumerate(column_blocks):
-        column_ys = [pt[1] for pt in column_points]
-        if not _monotonic_increasing(column_ys, tolerance):
-            return False, f"Column {col_idx + 1} has reversed points"
-        column_jitter = _stddev([pt[0] for pt in column_points])
-        if column_jitter > jitter_tolerance:
-            return False, f"Column {col_idx + 1} is too wavy"
-        column_steps = [abs(a - b) for a, b in zip(column_ys, column_ys[1:])]
-        if column_steps:
-            min_step = min(column_steps)
-            max_step = max(column_steps)
-            if min_step < max(1e-6, min_vertical_step):
-                return False, f"Column {col_idx + 1} has collapsed spacing"
-            if max_step / max(min_step, 1e-6) > max_step_ratio:
-                return False, f"Column {col_idx + 1} spacing skewed"
-    return True, ""
 
 
 def _detect_channel_safely(

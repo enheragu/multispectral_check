@@ -34,19 +34,11 @@ echo "Press Ctrl+C to stop"
 echo "======================================================"
 echo ""
 
-# Lanzar aplicación con coverage acumulado y todos los flags de debug
+# Lanzar aplicación con coverage acumulado y todo el debug: LOG_LEVEL=DEBUG activa todas las
+# categorías de is_debug_enabled; DEBUG_TIMING mide además las funciones con @timed.
 (cd "$PROJECT_DIR/src"
 LOG_LEVEL="DEBUG" \
-DEBUG_HANDLER=1 \
-DEBUG_WORKSPACE=1 \
-DEBUG_SESSION=1 \
-DEBUG_CORNERS=1 \
-DEBUG_CACHE=1 \
-DEBUG_COLLECTION=1 \
-DEBUG_MARKS=1 \
 DEBUG_TIMING=1 \
-DEBUG_STATS=1 \
-DEBUG_PATTERN=1 \
 COVERAGE_FILE="$COVERAGE_DIR/.coverage" \
 python3 -m coverage run -a main.py 2>&1 | tee "$LOG_FILE")
 

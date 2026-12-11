@@ -11,6 +11,8 @@ from PyQt6.QtGui import QColor, QPainter, QPixmap
 from backend.dataset_layout import CHANNEL_DIR_NAMES
 from backend.services.dataset_session import DatasetSession
 from backend.utils.calibration import CalibrationCorners, CalibrationResult
+from common.log_utils import log_error
+from config import get_config
 
 # One channel's overlay: detected, corners_found, expected_corners, refined, pixmap
 CalibrationDebugPayload = Dict[str, Any]
@@ -24,11 +26,9 @@ class CalibrationDebugger:
         self,
         session: DatasetSession,
         chessboard_size: Tuple[int, int],
-        debug_dir_name: str = "_calibration_debug",
     ) -> None:
         self.session = session
         self.chessboard_size = chessboard_size
-        self.debug_dir_name = debug_dir_name
 
     # ------------------------------------------------------------------
     # Detection state
@@ -197,10 +197,13 @@ class CalibrationDebugger:
         channel: str,
         pixmap: Optional[QPixmap],
     ) -> Optional[Path]:
+        """Save one overlay in the open dataset's debug folder (config.calibration_debug_dir)."""
         if not pixmap or pixmap.isNull():
             return None
-        root = self.session.dataset_path or Path.cwd()
-        debug_dir = root / self.debug_dir_name
+        if self.session.dataset_path is None:
+            log_error(f"No dataset is open: the debug overlay of {base} ({channel}) is not saved", "CALIB")
+            return None
+        debug_dir = Path(self.session.dataset_path) / get_config().calibration_debug_dir
         try:
             debug_dir.mkdir(parents=True, exist_ok=True)
         except OSError:

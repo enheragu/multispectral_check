@@ -7,8 +7,9 @@ At startup the app opens ``logs/session_<timestamp>.log`` as the log-file sink a
 On an uncaught Python exception (PyQt routes unhandled slot and ``QRunnable.run`` exceptions
 through ``sys.excepthook``, from whichever thread raised them), the app writes
 ``reports/crash_<version>_<timestamp>.zip`` under the project root, so a user can email a single
-file. The same failure point writes one bundle per session, and the dialog that announces it is
-always shown from the GUI thread. Help > Report a problem… (and ``scripts/make_report.sh``, which
+file. The same failure point writes one bundle per session. The GUI passes the dialog that
+announces it (``announce``, in the frontend: ``common`` has no widgets), and it is always called
+from the GUI thread. Help > Report a problem… (and ``scripts/make_report.sh``, which
 needs no GUI) writes the same kind of bundle on demand, with no crash, as
 ``reports/report_<version>_<timestamp>.zip``.
 
@@ -43,28 +44,35 @@ import traceback
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Optional, Tuple
+from typing import Callable, Iterable, Optional, Tuple
 
 from common import compute_device
 from common.log_utils import get_log_file_path, log_error, log_info, set_log_file
 from common.provenance import host_name
+from config import PROJECT_ROOT
 
 SESSION_END_MARKER = "===== SESSION END ====="
 _SESSION_PID_PREFIX = "Session log opened by pid "
 # The marker is the last thing a session logs, so only the end of a (possibly large) log is read.
 _LOG_TAIL_BYTES = 64 * 1024
-_LOCK_FILE = Path(__file__).resolve().parents[2] / "requirements.lock"
+_LOCK_FILE = PROJECT_ROOT / "requirements.lock"
 _CLI_LOG_PREFIX = "cli_"
 
 _fault_log = None  # keep the faulthandler file handle alive for the process lifetime
 _previous_unclean_log: Optional[Path] = None  # set by init_session_log
-_gui_notifier = None  # QObject in the GUI thread that shows the crash dialog (install_crash_handler)
+_gui_notifier = None  # QObject in the GUI thread that calls _announcer (install_crash_handler)
+_announcer: Optional[Callable[[Path], None]] = None  # the GUI's crash dialog, if any
 _reported_failures: set = set()  # failure points that already produced a crash bundle
-_dialog_open = False
 
 
 def _timestamp() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def logs_dir(project_root: Path) -> Path:
+    """The logs folder under ``project_root`` (config.PROJECT_ROOT in the app): the session, CLI
+    and faulthandler logs, and the table logs of table_writer."""
+    return project_root / "logs"
 
 
 def init_session_log(project_root: Path) -> Optional[Path]:
@@ -74,7 +82,7 @@ def init_session_log(project_root: Path) -> Optional[Path]:
     shutdown (see ``previous_session_unclean``).
     """
     global _previous_unclean_log
-    log_dir = project_root / "logs"
+    log_dir = logs_dir(project_root)
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
         latest = log_dir / "latest.log"
@@ -101,7 +109,7 @@ def open_cli_log(project_root: Path, tool: str) -> Optional[Path]:
     Unlike ``init_session_log`` it leaves ``logs/latest.log`` and the unclean-session detection
     alone, so a CLI run never hides or fakes a GUI session. None if the log cannot be opened.
     """
-    path = project_root / "logs" / f"{_CLI_LOG_PREFIX}{tool}_{_timestamp()}.log"
+    path = logs_dir(project_root) / f"{_CLI_LOG_PREFIX}{tool}_{_timestamp()}.log"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -152,7 +160,7 @@ def previous_session_unclean() -> Optional[Path]:
 def _enable_faulthandler(project_root: Path) -> None:
     global _fault_log
     try:
-        log_dir = project_root / "logs"
+        log_dir = logs_dir(project_root)
         log_dir.mkdir(parents=True, exist_ok=True)
         _fault_log = open(log_dir / "faulthandler.log", "a", encoding="utf-8")
         faulthandler.enable(file=_fault_log, all_threads=True)
@@ -327,7 +335,7 @@ def _collect_artifacts(project_root: Path):
     lp = get_log_file_path()  # in-process session log (when the app is running)
     if lp:
         logs.append(Path(lp))
-    log_dir = project_root / "logs"
+    log_dir = logs_dir(project_root)
     if log_dir.is_dir():
         latest = log_dir / "latest.log"
         if latest.exists():  # exists() is False for a dangling link
@@ -388,49 +396,8 @@ def build_report_bundle(
     )
 
 
-def _show_dialog(bundle: Path) -> None:
-    """Best-effort modal telling the user which file was generated and to send it.
-
-    GUI thread only (a widget built in a worker thread crashes the process). One at a time: an
-    error raised again while the dialog is open (e.g. from a repaint) does not stack dialogs.
-    """
-    global _dialog_open
-    if _dialog_open:
-        return
-    _dialog_open = True
-    try:
-        from PyQt6.QtCore import QUrl
-        from PyQt6.QtGui import QDesktopServices
-        from PyQt6.QtWidgets import QApplication, QMessageBox
-        if QApplication.instance() is None:
-            return
-        try:
-            from config import SUPPORT_EMAIL
-            send_to = f"Please send it to {SUPPORT_EMAIL}"
-        except Exception:
-            send_to = "Please send this file to the developer"
-
-        box = QMessageBox()
-        box.setIcon(QMessageBox.Icon.Critical)
-        box.setWindowTitle("Unexpected error")
-        box.setText("The application hit an unexpected error.")
-        box.setInformativeText(
-            f"A diagnostic report was saved to:\n\n{bundle}\n\n{send_to} so the issue can be fixed."
-            "\n\nYou can keep working, but restart the application if something does not look right."
-        )
-        open_btn = box.addButton("Open folder", QMessageBox.ButtonRole.ActionRole)
-        box.addButton(QMessageBox.StandardButton.Close)
-        box.exec()
-        if box.clickedButton() is open_btn:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(bundle.parent.resolve())))
-    except Exception:
-        pass
-    finally:
-        _dialog_open = False
-
-
 def _create_gui_notifier():
-    """A QObject owned by the calling (GUI) thread that shows the crash dialog.
+    """A QObject owned by the calling (GUI) thread that calls the GUI's announcement.
 
     Emitting its signal from a worker thread queues the call to the GUI thread's event loop. It
     can be created before the QApplication: the queued call runs once the event loop is running.
@@ -441,7 +408,8 @@ def _create_gui_notifier():
         bundle_saved = pyqtSignal(str)
 
         def _on_bundle_saved(self, path: str) -> None:
-            _show_dialog(Path(path))
+            if _announcer is not None:
+                _announcer(Path(path))
 
     notifier = _CrashNotifier()
     notifier.bundle_saved.connect(notifier._on_bundle_saved)
@@ -449,9 +417,11 @@ def _create_gui_notifier():
 
 
 def _announce(bundle: Path) -> None:
-    """Show the crash dialog on the GUI thread, whichever thread the exception came from."""
+    """Call the GUI's announcement on the GUI thread, whichever thread the exception came from."""
+    if _announcer is None:
+        return
     if threading.current_thread() is threading.main_thread():
-        _show_dialog(bundle)
+        _announcer(bundle)
     elif _gui_notifier is not None:
         try:
             _gui_notifier.bundle_saved.emit(str(bundle))
@@ -467,14 +437,18 @@ def _failure_point(exc_type, exc_tb) -> tuple:
             last.filename if last else "", last.lineno if last else 0)
 
 
-def install_crash_handler(project_root: Path, version: str, commit: str = "") -> None:
+def install_crash_handler(project_root: Path, version: str, commit: str = "", *,
+                          announce: Optional[Callable[[Path], None]] = None) -> None:
     """Route unhandled exceptions through a bundle-building ``sys.excepthook``.
 
-    Call it from the GUI thread: the dialog notifier is created in the calling thread.
+    ``announce`` (the GUI's crash dialog) is called with each new bundle, always on the GUI
+    thread; without it the bundle is only logged. Call it from the GUI thread: the notifier
+    that hands the call to that thread is created in the calling thread.
     """
-    global _gui_notifier
+    global _gui_notifier, _announcer
     crash_dir = project_root / "reports"
     previous = sys.excepthook
+    _announcer = announce
     try:
         _gui_notifier = _create_gui_notifier()
     except Exception:
@@ -533,9 +507,10 @@ def install_crash_handler(project_root: Path, version: str, commit: str = "") ->
     sys.excepthook = _hook
 
 
-def init_crash_reporting(project_root: Path, version: str, commit: str = "") -> Optional[Path]:
-    """One-call setup: session log + faulthandler + crash-bundle excepthook."""
+def init_crash_reporting(project_root: Path, version: str, commit: str = "", *,
+                         announce: Optional[Callable[[Path], None]] = None) -> Optional[Path]:
+    """One-call setup: session log + faulthandler + crash-bundle excepthook (install_crash_handler)."""
     log_path = init_session_log(project_root)
     _enable_faulthandler(project_root)
-    install_crash_handler(project_root, version, commit)
+    install_crash_handler(project_root, version, commit, announce=announce)
     return log_path

@@ -204,6 +204,30 @@ def test_outlier_rejection_drops_corrupted_view_and_keeps_K():
     assert abs(Krec[1, 1] - fy) / fy < 0.02
 
 
+def test_intrinsic_solve_with_fewer_views_than_the_rejection_needs_is_unreliable():
+    """3 views are enough to solve, but the outlier rejection needs intrinsic_reject_min_views:
+    a solve with fewer is saved, flagged unreliable for its few views."""
+    from backend.services.calibration.calibration_solver import CalibrationSample
+    from config import get_config
+
+    task = _solver_task((7, 7))
+    objp = task._object_points().astype(np.float64)
+    W, H = 640, 480
+    K = np.array([[600.0, 0, 320.0], [0, 600.0, 240.0], [0, 0, 1]], dtype=np.float64)
+    tilts = [(0.30, 0.0), (-0.30, 0.0), (0.0, 0.30), (0.0, -0.30), (0.25, 0.20)]
+    assert len(tilts) < get_config().intrinsic_reject_min_views
+    samples = []
+    for i, (ax, ay) in enumerate(tilts):
+        px = cv2.projectPoints(objp, np.array([ax, ay, 0.05]), np.array([-3.0, -3.0, 15.0]), K, np.zeros(5))[0]
+        samples.append(CalibrationSample(base=f"v{i}", channel="lwir", image_size=(W, H),
+                                         corners=[[float(u) / W, float(v) / H] for (u, v) in px.reshape(-1, 2)]))
+
+    calibration = task._channel_payload(samples)["calibration"]
+    assert calibration["samples"] == len(tilts) and calibration["reprojection_error"] < 0.5
+    assert calibration["reliable"] is False
+    assert "Few views" in calibration["unreliable_reason"]
+
+
 # --- OpenCV 4.x / 5.x compatibility ---
 # OpenCV 5 changed the chessboard corner layout from (N, 1, 2) to (N, 2), which broke every
 # successful detection. These tests run each detection path on whatever OpenCV is installed and
@@ -323,10 +347,12 @@ def test_detection_task_reports_channel_errors_before_completion(tmp_path, monke
     assert events[1][2] == {"lwir": None, "visible": True}
 
 
-@pytest.mark.parametrize("noise_px, expect_reliable", [(0.0, True), (40.0, False)])
-def test_extrinsic_solve_flags_unreliable_result(tmp_path, noise_px, expect_reliable):
+@pytest.mark.parametrize("noise_px, pairs, expect_reason", [(0.0, 12, None), (40.0, 12, "ceiling"),
+                                                            (0.0, 5, "Few pairs")])
+def test_extrinsic_solve_flags_unreliable_result(tmp_path, noise_px, pairs, expect_reason):
     """A stereo solve whose pairs are all inconsistent cannot reject them (it keeps a minimum
-    number), so its error stays above the ceiling: it is still saved, but flagged unreliable."""
+    number), so its error stays above the ceiling; one solved with fewer pairs than the rejection
+    needs could keep a bad one. Either is still saved, but flagged unreliable."""
     _ensure_qt()
     from backend.services.calibration.calibration_extrinsic_solver import (
         CalibrationExtrinsicSample,
@@ -345,7 +371,7 @@ def test_extrinsic_solve_flags_unreliable_result(tmp_path, noise_px, expect_reli
     samples = []
     for i, (ax, ay) in enumerate([(0.3, 0.0), (-0.3, 0.0), (0.0, 0.3), (0.0, -0.3), (0.25, 0.2),
                                   (-0.2, 0.25), (0.2, -0.25), (-0.25, -0.2), (0.15, 0.1), (-0.1, 0.15),
-                                  (0.35, 0.15), (-0.15, -0.3)]):
+                                  (0.35, 0.15), (-0.15, -0.3)][:pairs]):
         rvec = np.array([ax, ay, 0.05]); tvec = np.array([[-3.0], [-3.0], [15.0]])
         R_i, _ = cv2.Rodrigues(rvec)
         lwir_px = cv2.projectPoints(objp, rvec, tvec, K, dist)[0].reshape(-1, 2)
@@ -364,8 +390,8 @@ def test_extrinsic_solve_flags_unreliable_result(tmp_path, noise_px, expect_reli
 
     assert results and "failed" not in results[0], results
     payload = results[0]
-    assert payload["reliable"] is expect_reliable
-    assert ("unreliable_reason" in payload) is (not expect_reliable)
+    assert payload["reliable"] is (expect_reason is None)
+    assert expect_reason in payload["unreliable_reason"] if expect_reason else "unreliable_reason" not in payload
 
 
 def test_detection_passes_flags_by_keyword(tmp_path, monkeypatch):

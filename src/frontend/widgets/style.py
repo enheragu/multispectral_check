@@ -118,15 +118,6 @@ def heading_style(size: float = HEADING_FONT_SIZE) -> str:
     """Shared heading style for panel titles."""
     return f"font-size: {size}px; {TITLE_STYLE_BASE}"
 
-def button_style() -> str:
-    """Inline style for QPushButton to guarantee consistent color/height."""
-    return (
-        f"color: {TEXT_PRIMARY}; background: {BUTTON_BG_GRADIENT};"
-        f" border: 1px solid {BUTTON_BORDER_STRONG}; border-radius: 6px; padding: 5px 10px;"
-        f" min-height: {BUTTON_HEIGHT}px; max-height: {BUTTON_HEIGHT}px; font-size: {BODY_FONT_SIZE};"
-    )
-
-
 def scoped_button_style(object_name: str) -> str:
     """Per-button stylesheet including hover/pressed/disabled states."""
     return (
@@ -210,10 +201,6 @@ def app_stylesheet() -> str:
         f"QCheckBox::indicator:disabled {{ background: {BUTTON_BG_DISABLED}; border-color: {BUTTON_BORDER_STRONG}; }}"
         f"QCheckBox:disabled {{ color: #8d95a3; }}"
     )
-
-
-def section_title_style() -> str:
-    return SECTION_TITLE_STYLE
 
 
 def monospace_text_style() -> str:

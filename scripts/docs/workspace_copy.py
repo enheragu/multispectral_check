@@ -16,11 +16,10 @@ from pathlib import Path
 from typing import Iterable, Set
 
 from backend.dataset_layout import CHANNEL_DIR_NAMES
+from backend.dataset_loader import IMAGE_EXTS
 from config import get_config
 
 _CONFIG = get_config()
-
-IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 
 
 def copy_ignore(folder: str, names: Iterable[str]) -> Set[str]:
@@ -53,7 +52,7 @@ def link_images_copy_rest(source: Path, target: Path) -> None:
             if name in ignored:
                 continue
             src = folder_path / name
-            if folder_path.name in CHANNEL_DIR_NAMES and src.suffix.lower() in IMAGE_SUFFIXES:
+            if folder_path.name in CHANNEL_DIR_NAMES and src.suffix.lower() in IMAGE_EXTS:
                 (dest / name).symlink_to(src.resolve())
             else:
                 shutil.copy2(src, dest / name)

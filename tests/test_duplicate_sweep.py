@@ -337,6 +337,7 @@ def test_base_with_a_dot_is_compared_and_shows_its_reprojection_error(tmp_path, 
         get_label_signature=lambda base, channel: None,
         get_label_notice=lambda base, channel: None,
         get_error_thresholds=lambda: {},
+        is_view_rectified=lambda: False,
     )
     orchestrator.render_pair("1733412345.123456")
     assert rendered == [("lwir", {"lwir": 0.42, "visible": None}),

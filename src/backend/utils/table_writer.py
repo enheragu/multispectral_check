@@ -7,7 +7,9 @@ from typing import Any, Dict, List, Optional
 
 from tabulate import tabulate
 
+from common.crash_reporter import logs_dir as app_logs_dir
 from common.log_utils import log_info, log_warning
+from config import PROJECT_ROOT
 
 
 def write_table_to_log(
@@ -26,17 +28,14 @@ def write_table_to_log(
         headers: List of column headers
         log_name: Base name for the log file (e.g., "workspace_sweep", "calibration_outliers")
         tablefmt: Table format for tabulate (default: "grid"). Options: grid, simple, fancy_grid, etc.
-        logs_dir: Directory to write logs (default: <project_root>/logs/)
+        logs_dir: Directory to write logs (default: the repository's logs/, as the session log)
         overwrite: If True, overwrite existing file. If False, append timestamp to filename.
 
     Returns:
         Path to the written log file, or None if writing failed
     """
-    # Determine logs directory
     if logs_dir is None:
-        # Default: <project_root>/logs/
-        project_root = Path(__file__).resolve().parent.parent.parent
-        logs_dir = project_root / "logs"
+        logs_dir = app_logs_dir(PROJECT_ROOT)
 
     # Ensure logs directory exists
     logs_dir.mkdir(parents=True, exist_ok=True)

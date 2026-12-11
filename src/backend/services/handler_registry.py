@@ -12,21 +12,18 @@ if TYPE_CHECKING:
 
 class HandlerRegistry:
     """
-    Global singleton registry for DatasetHandlers.
+    Global singleton registry for DatasetHandlers: the only place that creates them, so a
+    dataset has one handler, whoever asks for it (the viewer's save status, the workspace
+    table, which refreshes on its saveStatusChanged).
 
     Allows any component (workspace_dialog, image_viewer, etc.) to:
-    - Register handlers when creating them
-    - Retrieve existing handlers by path
-    - Notify handlers when dataset cache changes
+    - Get or create the handler of a dataset path (on the GUI thread: a handler is a QObject
+      with a timer)
+    - Notify the handler when the dataset cache was written (from any thread)
     """
 
     def __init__(self) -> None:
         self._handlers: Dict[Path, 'DatasetHandler'] = {}
-
-    def register(self, dataset_path: Path, handler: 'DatasetHandler') -> None:
-        """Register a handler for a dataset path."""
-        self._handlers[dataset_path] = handler
-        log_debug(f"Registered handler for {dataset_path.name}", "REGISTRY")
 
     def get(self, dataset_path: Path) -> Optional['DatasetHandler']:
         """Get handler for a dataset path if it exists."""
@@ -41,7 +38,8 @@ class HandlerRegistry:
         from backend.services.dataset_handler import DatasetHandler
 
         handler = DatasetHandler(dataset_path)
-        self.register(dataset_path, handler)
+        self._handlers[dataset_path] = handler
+        log_debug(f"Registered handler for {dataset_path.name}", "REGISTRY")
         return handler
 
     def notify_cache_changed(self, dataset_path: Path) -> None:
@@ -61,10 +59,6 @@ class HandlerRegistry:
         log_debug(f"Flushing {len(self._handlers)} handlers", "REGISTRY")
         for handler in self._handlers.values():
             handler.force_flush()
-
-    def clear(self) -> None:
-        """Clear all registered handlers."""
-        self._handlers.clear()
 
 
 # Global singleton instance

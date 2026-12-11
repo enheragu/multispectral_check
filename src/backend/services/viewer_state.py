@@ -1,52 +1,38 @@
 """Mutable state container for per-dataset viewer data."""
 from __future__ import annotations
 
-import os
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from PyQt6.QtGui import QPixmap
 
-from backend.dataset_layout import CHANNEL_DIR_NAMES
 from backend.services.calibration.calibration_entries import (add_candidate,
                                                               apply_chessboard_detection,
                                                               corners_have_interp,
                                                               entry_from_corner_file,
                                                               reset_outliers,
                                                               set_outliers)
-from backend.utils.cache import overrides_from_yaml
+from backend.utils.cache import empty_dataset_entry, overrides_from_yaml
 from backend.utils.duplicates import SignatureCache
-from common.log_utils import log_debug, log_info
+from common.log_utils import is_debug_enabled, log_debug, log_info
 from common.provenance import ORIGIN_MANUAL
 from common.provenance import stamp as new_stamp
 from common.reasons import reason_matches
 
 
 def _empty_cache_data() -> Dict[str, Any]:
-    """Create empty cache data structure matching YAML schema.
+    """The state of a dataset with nothing saved: the sections of a dataset entry
+    (utils/cache.empty_dataset_entry, the one definition of them; overrides a set in memory, a
+    list in YAML) plus the runtime-only fields, never persisted.
 
     Marks format (unified): marks[base] = {reason: str, auto: bool, provenance: stamp}
     """
-    return {
-        "marks": {},  # {base: {reason: str, auto: bool, provenance: stamp}}
-        "reason_counts": {},
-        "calibration": {},
-        "reproj_errors": {"lwir": {}, "visible": {}},
-        "extrinsic_errors": {},
-        "overrides": set(),  # Set[str] in memory, List[str] in YAML
-        "archived": {},
-        "sweep_flags": {
-            "duplicates": False,
-            "missing": False,
-            "quality": False,
-            "patterns": False,
-        },
-        # Runtime-only fields (not persisted to YAML)
-        "_detection_bins": {},
-        "_detection_counts": {"both": 0, "partial": 0, "missing": 0},
-        "_corners": {},  # base -> corners loaded from (or waiting for) calibration/<base>.yaml
-    }
+    data = empty_dataset_entry()
+    # Runtime-only fields (not persisted to YAML)
+    data["reproj_errors"] = {"lwir": {}, "visible": {}}  # from .calibration_errors_cached.yaml
+    data["_corners"] = {}  # base -> corners loaded from (or waiting for) calibration/<base>.yaml
+    return data
 
 
 @dataclass
@@ -54,7 +40,7 @@ class ViewerState:
     """State container with dict as single source of truth.
 
     - cache_data: Dict is the ONLY storage (matches YAML structure)
-    - Properties provide typed access for compatibility
+    - Properties are read-only views of it (typed access, derived sets)
     - ViewerState is the only writer of cache_data["marks"], cache_data["overrides"] and
       cache_data["calibration"] (with backend/utils/cache.py at the YAML boundary; calibration
       entries change through calibration_entries); tests/test_single_write_point.py enforces it.
@@ -73,9 +59,7 @@ class ViewerState:
     # Simple dict access: Use cache_data["key"] directly!
     # Path access: index keys explicitly; a dotted get_dict_path breaks on bases containing "."
 
-    # Properties ELIMINADOS - acceso directo:
-    # - calibration_detection_bins → cache_data["_detection_bins"]
-    # - calibration_detection_counts → cache_data["_detection_counts"]
+    # Read directly from cache_data (no property):
     # - auto_override → cache_data["overrides"]
     # - calibration_reproj_errors → cache_data["reproj_errors"]
     # - extrinsic_pair_errors → cache_data["extrinsic_errors"]
@@ -210,7 +194,7 @@ class ViewerState:
     def hydrate(self, entry: Dict[str, Any]) -> None:
         """Replace the persisted state with ``entry`` (a dataset entry as loaded by utils/cache).
 
-        The runtime fields start empty, missing sweep flags stay False, and the derived
+        The runtime fields start empty, missing sweep flags stay False, and the reason
         counts are rebuilt. The entry is copied: the state never shares it with its source.
         """
         data = _empty_cache_data()
@@ -223,7 +207,6 @@ class ViewerState:
                 data[key] = value
         self.cache_data = data
         self.rebuild_reason_counts()
-        self.rebuild_calibration_summary()
 
     def retain_bases(self, valid: Iterable[str]) -> None:
         """Drop the state of every base not in ``valid``: marks, overrides, calibration entries,
@@ -245,7 +228,6 @@ class ViewerState:
                 del mapping[base]
         cd["overrides"].intersection_update(keep)
         self.rebuild_reason_counts()
-        self.rebuild_calibration_summary()
 
     def archive_base(self, base: str) -> Dict[str, Any]:
         """Snapshot of ``base`` for the trash archive, independent of the live state.
@@ -301,12 +283,10 @@ class ViewerState:
             cd["calibration"][base] = entry
             if corners is not None:
                 cd["_corners"][base] = corners
-            self._refresh_detection_bin(base)
 
     # ===================================================================
     # CALIBRATION WRITES (the only writer of cache_data["calibration"])
-    # Each one delegates the entry change to calibration_entries and keeps
-    # the detection summary (_detection_bins/_detection_counts) in step.
+    # Each one delegates the entry change to calibration_entries.
     # ===================================================================
 
     def set_calibration_candidate(self, base: str, enabled: bool, *, origin: str) -> bool:
@@ -318,10 +298,7 @@ class ViewerState:
         """
         if not enabled:
             return self.remove_calibration(base)
-        if not add_candidate(self.cache_data["calibration"], base, origin=origin):
-            return False
-        self._refresh_detection_bin(base)
-        return True
+        return add_candidate(self.cache_data["calibration"], base, origin=origin)
 
     def record_calibration_detection(
         self,
@@ -338,10 +315,7 @@ class ViewerState:
         ``corners``. Callers go through DatasetSession.record_calibration_detection, which
         stores the corners with the detection's provenance stamp when this returns True.
         """
-        if not apply_chessboard_detection(self.cache_data["calibration"], base, results, corners, origin=origin):
-            return False
-        self._refresh_detection_bin(base)
-        return True
+        return apply_chessboard_detection(self.cache_data["calibration"], base, results, corners, origin=origin)
 
     def reconcile_calibration_with_corner_file(self, base: str, corners: Dict[str, Any]) -> bool:
         """Bring the entry of ``base`` in line with its corner file; return whether it changed.
@@ -364,7 +338,6 @@ class ViewerState:
                 entry.setdefault("provenance", {})["detection"] = detection
         else:
             return False
-        self._refresh_detection_bin(base)
         return True
 
     def set_calibration_outliers(self, flags: Dict[str, Dict[str, bool]], *, origin: str) -> int:
@@ -386,10 +359,7 @@ class ViewerState:
 
     def remove_calibration(self, base: str) -> bool:
         """Drop the calibration entry of ``base``; return whether it was a candidate."""
-        if self.cache_data["calibration"].pop(base, None) is None:
-            return False
-        self._drop_detection_bin(base)
-        return True
+        return self.cache_data["calibration"].pop(base, None) is not None
 
     def refresh_has_interp(self, base: str, corners: Optional[Dict[str, Any]]) -> None:
         """Update the has_interp of a candidate from its corners (non-candidates are ignored)."""
@@ -422,59 +392,6 @@ class ViewerState:
         sweep_flags = self.cache_data.get("sweep_flags", {})
         return bool(sweep_flags.get(sweep_type, False))
 
-    def rebuild_calibration_summary(self) -> None:
-        self.cache_data["_detection_bins"].clear()
-        self.cache_data["_detection_counts"] = {"both": 0, "partial": 0, "missing": 0}
-        for base in self.calibration_marked:
-            self._apply_calibration_summary_delta(base)
-
-    def breakdown_marks(self) -> Dict[str, int]:
-        """Compute manual/auto breakdown using new unified marks format."""
-        marks = self.cache_data["marks"]
-        reason_counts = self.cache_data["reason_counts"]
-
-        # Count by reason and auto status
-        auto_by_reason: Dict[str, int] = {}
-        for entry in marks.values():
-            if isinstance(entry, dict):
-                reason = entry.get("reason", "")
-                if entry.get("auto", False) and reason:
-                    auto_by_reason[reason] = auto_by_reason.get(reason, 0) + 1
-
-        total_marked = sum(reason_counts.values())
-        duplicate_marked = reason_counts.get("duplicate", 0)
-        missing_pair_marked = reason_counts.get("missing_pair", 0)
-        manual_delete = reason_counts.get("user_marked", 0)
-        blurry_marked = reason_counts.get("blurry", 0)
-        motion_marked = reason_counts.get("motion", 0)
-
-        auto_blurry = auto_by_reason.get("blurry", 0)
-        auto_motion = auto_by_reason.get("motion", 0)
-        manual_blurry = max(0, blurry_marked - auto_blurry)
-        manual_motion = max(0, motion_marked - auto_motion)
-        manual_marked = max(0, total_marked - duplicate_marked - missing_pair_marked - auto_blurry - auto_motion)
-        sync_marked = reason_counts.get("sync_error", 0)
-
-        pattern_marked = sum(count for reason, count in reason_counts.items() if isinstance(reason, str) and reason.startswith("pattern"))
-        auto_pattern = sum(count for reason, count in auto_by_reason.items() if isinstance(reason, str) and reason.startswith("pattern"))
-        manual_patterns = max(0, pattern_marked - auto_pattern)
-
-        return {
-            "manual_total": manual_marked,
-            "manual_delete": manual_delete,
-            "manual_blurry": manual_blurry,
-            "auto_blurry": auto_blurry,
-            "manual_motion": manual_motion,
-            "auto_motion": auto_motion,
-            "sync": sync_marked,
-            "detected_blurry": auto_blurry,
-            "detected_motion": auto_motion,
-            "detected_duplicates": duplicate_marked,
-            "detected_missing": missing_pair_marked,
-            "detected_patterns": auto_pattern,
-            "manual_patterns": manual_patterns,
-        }
-
     def _adjust_reason_count(self, reason: Optional[str], delta: int) -> None:
         if not reason:
             return
@@ -484,44 +401,6 @@ class ViewerState:
             reason_counts.pop(reason, None)
         else:
             reason_counts[reason] = next_value
-
-    def _refresh_detection_bin(self, base: str) -> None:
-        if not self.is_calibration_marked(base):
-            self._drop_detection_bin(base)
-            return
-        self._apply_calibration_summary_delta(base)
-
-    def _drop_detection_bin(self, base: str) -> None:
-        bins = self.cache_data["_detection_bins"]
-        counts = self.cache_data["_detection_counts"]
-        detected = bins.pop(base, None)
-        if detected:
-            counts[detected] = max(0, counts.get(detected, 0) - 1)
-
-    def _apply_calibration_summary_delta(self, base: str) -> None:
-        bins = self.cache_data["_detection_bins"]
-        counts = self.cache_data["_detection_counts"]
-        classification = self._classify_calibration_detection(base)
-        previous = bins.get(base)
-        if previous == classification:
-            pass
-        else:
-            if previous:
-                counts[previous] = max(
-                    0,
-                    counts.get(previous, 0) - 1,
-                )
-            bins[base] = classification
-            counts[classification] = counts.get(classification, 0) + 1
-
-    def _classify_calibration_detection(self, base: str) -> str:
-        results = self.get_calibration_results(base)
-        positives = sum(1 for cam in CHANNEL_DIR_NAMES if results.get(cam) is True)
-        if positives >= 2:
-            return "both"
-        if positives == 1:
-            return "partial"
-        return "missing"
 
     @staticmethod
     def _new_mark(reason: str, mark_stamp: Dict[str, str]) -> Dict[str, Any]:
@@ -558,7 +437,7 @@ class ViewerState:
         """
         if stamp is not None and stamp["origin"] != origin:
             raise ValueError(f"set_mark_reason: stamp origin {stamp['origin']!r} is not {origin!r}")
-        debug = os.environ.get("DEBUG_MARKS", "").lower() in {"1", "true", "on"}
+        debug = is_debug_enabled("marks")
         marks = self.cache_data["marks"]
 
         if reason is None:

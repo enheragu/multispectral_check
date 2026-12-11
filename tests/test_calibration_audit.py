@@ -780,3 +780,32 @@ def test_the_viewer_does_not_undistort_an_image_of_another_size(viewer, monkeypa
     loaded = viewer.session.loaded_calibration
     assert intrinsics_for_image(loaded, "lwir", (16, 16)) is None
     assert intrinsics_for_image(loaded, "lwir", LWIR_SIZE) is loaded.matrices["lwir"]
+
+
+def test_debug_overlays_go_to_the_dataset_and_never_to_the_working_directory(tmp_path, monkeypatch):
+    """Export calibration debug overlays writes into the open dataset's _calibration_debug/
+    folder; with no dataset open there is nowhere to write, and nothing lands in the working
+    directory."""
+    from PyQt6.QtGui import QPixmap
+
+    from backend.services.calibration.calibration_debugger import CalibrationDebugger
+    from backend.services.dataset_session import DatasetSession
+
+    vh.isolate_app_home(tmp_path, monkeypatch)
+    pixmap = QPixmap(8, 8)
+    pixmap.fill()
+    bundle = {"lwir": {"detected": True, "corners_found": 49, "expected_corners": 49, "pixmap": pixmap},
+              "visible": None}
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    saved, _lines = CalibrationDebugger(DatasetSession(), (7, 7)).save_debug_bundle("b1", bundle)
+    assert saved is None
+    assert list(cwd.iterdir()) == []
+
+    ds = vh.make_dataset(tmp_path / "ds", ["b1"])
+    session = DatasetSession()
+    assert session.load(ds)
+    saved, _lines = CalibrationDebugger(session, (7, 7)).save_debug_bundle("b1", bundle)
+    assert saved == ds / get_config().calibration_debug_dir / "b1_lwir_debug.png" and saved.is_file()

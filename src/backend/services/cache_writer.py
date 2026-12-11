@@ -6,7 +6,7 @@ from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
 from backend.services.cache_service import (SAVE_CONFLICT, SAVE_FAILED, SAVE_WRITTEN, CachePersistPayload,
                                             SaveOutcome, save_dataset_cache_file)
-from common.log_utils import log_debug
+from common.log_utils import is_debug_enabled, log_debug
 
 
 def write_cache_payload(payload: CachePersistPayload) -> SaveOutcome:
@@ -17,11 +17,9 @@ def write_cache_payload(payload: CachePersistPayload) -> SaveOutcome:
     payload's corner changes follow what it did: written into the dataset after the file, or
     kept next to its conflict copy.
     """
-    import os
-    debug = os.environ.get("DEBUG_CACHE", "").lower() in {"1", "true", "on"}
     # NOTE: Collections never produce a payload; they save through
     # DatasetSession.distribute_to_children() (each child writes its own cache).
-    if debug:
+    if is_debug_enabled("cache"):
         log_debug(f"Writing dataset cache: {payload.dataset_cache_path.parent.name}", "CACHE_WRITE")
     outcome = save_dataset_cache_file(payload.dataset_cache_path, payload.dataset_entry, payload.base,
                                       payload.corner_changes)

@@ -2,17 +2,16 @@
 from __future__ import annotations
 
 import sys
-import os
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from PyQt6.QtCore import (QObject, QRunnable, Qt, QThreadPool, QTimer,
-                          pyqtSignal)
+                          pyqtSignal, pyqtSlot)
 from PyQt6.QtGui import QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                              QDialog, QDialogButtonBox, QHBoxLayout,
@@ -23,20 +22,24 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
 
 from backend.dataset_layout import discover_workspace, is_dataset_dir
 from backend.services.cache_service import SAVE_UNREADABLE, SAVE_WRITTEN
+from backend.services.dataset_handler import DatasetHandler
 from backend.services.dataset_session import (SKIPPED, DatasetSession, DatasetsWriteOutcome,
                                               DatasetWriteOutcome, DatasetWriteStatus,
                                               write_dataset)
+from backend.services.handler_registry import get_handler_registry
 from backend.services.patterns.pattern_matcher import PatternMatcher
 from backend.services.progress_reporter import NestedProgress
 from backend.services.progress_tracker import ProgressTracker
 from backend.services.thread_pool_manager import get_thread_pool_manager
 from backend.services.workspace_cache_coordinator import get_cache_coordinator
 from backend.services.workspace_inspector import (WorkspaceDatasetInfo,
+                                                  fill_labels_totals,
+                                                  invalidate_workspace_cache,
                                                   load_labels_total,
                                                   save_dataset_note,
                                                   scan_workspace)
-from backend.services.workspace_manager import WorkspaceManager
-from common.log_utils import log_debug, log_error, log_info, log_perf, log_warning
+from common.log_utils import (is_debug_enabled, log_debug, log_error, log_info, log_perf,
+                              log_warning)
 from common.ui_messages import (OP_WORKSPACE_RESET, OP_WORKSPACE_RESET_SELECTED, OP_WORKSPACE_SWEEP,
                                 dataset_display_name, dataset_skipped_label, lock_unavailable_message,
                                 note_kept_message, note_not_saved_message, note_unreadable_message,
@@ -58,35 +61,12 @@ SWEEP_DATASET_BAR_MININTERVAL = 0.5  # seconds between redraws of a per-dataset 
 LABELS_COLUMN = 5  # index of the "Labels" column of the workspace table
 
 
-class _ScanSignals(QObject):
-    finished = pyqtSignal(list)
-
-
-class _ScanWorker(QRunnable):
-    def __init__(self, workspace_dir: Path, workspace_manager: Optional[WorkspaceManager] = None) -> None:
-        super().__init__()
-        self.workspace_dir = workspace_dir
-        self.workspace_manager = workspace_manager
-        self.signals = _ScanSignals()
-
-    def run(self) -> None:
-        if self.workspace_manager:
-            results = self.workspace_manager.scan_workspace()
-        else:
-            results = scan_workspace(self.workspace_dir)
-        try:
-            self.signals.finished.emit(results)
-        except RuntimeError:
-            # Dialog may be gone; ignore late emission
-            pass
-
-
 class _LabelsTotalsSignals(QObject):
     finished = pyqtSignal(object)  # {dataset folder: label total}
 
 
 class _LabelsTotalsWorker(QRunnable):
-    """Derive the label totals that WorkspaceManager.scan_workspace found uncached.
+    """Derive the label totals the workspace table's scan left labels_pending.
 
     load_labels_total reads every label YAML of such a dataset (and writes its summary
     cache), too slow for the UI thread where the scan runs.
@@ -206,7 +186,7 @@ class _WorkspaceSweepWorker(QRunnable):
             return
 
         cfg = get_config()
-        matcher = PatternMatcher(Path(cfg.patterns_dir), threshold=float(getattr(cfg, "pattern_match_threshold", 0.85)))
+        matcher = PatternMatcher(Path(cfg.patterns_dir), threshold=cfg.pattern_match_threshold)
         matcher.load()
 
         coordinator = get_cache_coordinator()
@@ -533,9 +513,6 @@ class WorkspacePanel(QWidget):
         self._progress_tracker = progress_tracker
         self._cancel_controller = cancel_controller
         self._on_cancel_state = on_cancel_state
-        self.sweep_button = None
-        self.refresh_button: Optional[QPushButton] = None
-        self.reset_button: Optional[QPushButton] = None
         self.progress_placeholder: Optional[QWidget] = None
         self.setMinimumWidth(820)
         self._infos: List[WorkspaceDatasetInfo] = []
@@ -545,8 +522,9 @@ class WorkspacePanel(QWidget):
         self._selected_index: Optional[int] = None
         self._row_to_info_index: Dict[int, Optional[int]] = {}
         self._reselect_path: Optional[Path] = None  # selected before a refresh: selected again after it
-        self._workers: List[_ScanWorker] = []
         self._labels_workers: List[_LabelsTotalsWorker] = []
+        # The handlers whose save status refreshes the table (_do_scan, _on_handler_status)
+        self._status_handlers: Set[DatasetHandler] = set()
         self._sweep_workers: List[_WorkspaceSweepWorker] = []
         self._sweep_updater = None
         self._sweep_task_id = "workspace-sweep"
@@ -564,16 +542,22 @@ class WorkspacePanel(QWidget):
         self._unsaved_notes: Dict[Path, str] = {}
         self._note_timer = QTimer(self)
         self._note_timer.setSingleShot(True)
-        self._note_timer.setInterval(800)
+        self._note_timer.setInterval(get_config().workspace_note_save_debounce_ms)
         self._note_timer.timeout.connect(self._save_note)
-
-        # Create workspace manager for efficient stats handling (must be in main thread)
-        self.workspace_manager = WorkspaceManager(workspace_dir, on_dataset_changed=self._on_dataset_changed)
 
         self._build_ui()
         self.thread_pool = QThreadPool.globalInstance()
         if autoload:
             self._refresh()
+
+    @pyqtSlot(str)
+    def _on_handler_status(self, status: str) -> None:
+        """saveStatusChanged of a handler of the table's datasets (_do_scan connects them), on
+        this GUI thread whatever thread saved: "pending" follows each write of the dataset's
+        cache (HandlerRegistry.notify_cache_changed)."""
+        handler = self.sender()
+        if status == "pending" and isinstance(handler, DatasetHandler):
+            self._on_dataset_changed(handler.dataset_path)
 
     def _on_dataset_changed(self, dataset_path: Path) -> None:
         """Called when a dataset in this workspace changes - refresh the table."""
@@ -588,7 +572,7 @@ class WorkspacePanel(QWidget):
         if not hasattr(self, '_refresh_timer'):
             self._refresh_timer = QTimer(self)
             self._refresh_timer.setSingleShot(True)
-            self._refresh_timer.setInterval(1000)  # 1 second debounce
+            self._refresh_timer.setInterval(get_config().workspace_refresh_debounce_ms)
             self._refresh_timer.timeout.connect(self._refresh_if_shown)
         self._refresh_timer.start()
 
@@ -603,8 +587,7 @@ class WorkspacePanel(QWidget):
         # Stop queued workers to avoid callbacks after dialog destruction
         self.cancel_all()
         # Flush all handlers before closing
-        if hasattr(self, 'workspace_manager'):
-            self.workspace_manager.flush_all()
+        get_handler_registry().flush_all()
         super().closeEvent(event)
 
     def resizeEvent(self, event) -> None:
@@ -683,19 +666,13 @@ class WorkspacePanel(QWidget):
         self.workspace_dir = workspace_dir
         self.path_label.setText(f"Workspace: {self.workspace_dir}")
 
-        # Update workspace manager
-        if hasattr(self, 'workspace_manager'):
-            self.workspace_manager.workspace_path = workspace_dir
-        else:
-            self.workspace_manager = WorkspaceManager(workspace_dir)
-
         if same and not force_refresh:
             return
         self._has_loaded = False
         self._refresh()
 
     def ensure_loaded(self) -> None:
-        if self._has_loaded or self._workers:
+        if self._has_loaded:
             return
         self._refresh()
 
@@ -900,8 +877,6 @@ class WorkspacePanel(QWidget):
         log_info("Refresh requested, scheduling scan...", "WORKSPACE")
 
         self._has_loaded = True
-        if self.refresh_button:
-            self.refresh_button.setEnabled(False)
         # The rows go: save the note being typed, then drop the selection (its row no longer
         # shows its dataset) without taking the cleared editor for an edit of that dataset.
         self._save_pending_note()
@@ -919,23 +894,37 @@ class WorkspacePanel(QWidget):
         if self.progress_placeholder:
             self.progress_placeholder.setVisible(True)
 
-        # CRITICAL: scan_workspace creates QObject handlers which MUST be in main thread
-        # Use QTimer to ensure we're in main thread
+        # After the "Scanning workspace..." row is shown: the scan runs on this (the GUI) thread
         QTimer.singleShot(0, self._do_scan)
 
     def _do_scan(self) -> None:
-        """Execute scan in main thread (called via QTimer)."""
+        """Scan the workspace (workspace_inspector.scan_workspace, from disk, with the label
+        totals of the label summary caches only) and show its rows. Each dataset and collection
+        gets its handler (HandlerRegistry, one per folder, created on this GUI thread), which
+        rebuilds its .summary_cache.yaml after each save and tells the table
+        (_on_handler_status)."""
         log_info("Executing workspace scan...", "WORKSPACE")
-
-        # CRITICAL: Always scan fresh from handlers, NO memory cache
-        from backend.services.workspace_inspector import \
-            invalidate_workspace_cache
+        invalidate_workspace_cache(self.workspace_dir)  # read from disk, not the scan's memory
         try:
-            invalidate_workspace_cache(self.workspace_dir)
-        except Exception:
-            pass
-
-        infos = self.workspace_manager.scan_workspace()
+            layout = discover_workspace(self.workspace_dir) if self.workspace_dir.is_dir() else None
+            infos = scan_workspace(self.workspace_dir, layout=layout, derive_labels=False)
+        except OSError as exc:  # the workspace cannot be read (a disk unplugged): say so
+            log_error(f"Workspace scan failed: {exc}", "WORKSPACE")
+            self._infos, self._row_to_info_index = [], {}  # no row shows a dataset now
+            self.open_button.setEnabled(False)
+            self.table.setItem(0, 0, QTableWidgetItem(f"Could not read the workspace: {exc}"))
+            if self.progress_placeholder:
+                self.progress_placeholder.setVisible(bool(self._reset_workers))
+            return
+        # Only the handlers of these rows refresh the table: not those of another workspace
+        # or of a dataset gone from this one.
+        registry = get_handler_registry()
+        handlers = {registry.get_or_create(info.path) for info in infos}
+        for handler in self._status_handlers - handlers:
+            handler.saveStatusChanged.disconnect(self._on_handler_status)
+        for handler in handlers - self._status_handlers:
+            handler.saveStatusChanged.connect(self._on_handler_status)
+        self._status_handlers = handlers
 
         # Detect if workspace root is itself a dataset (common user mistake)
         if not infos and self.workspace_dir:
@@ -945,20 +934,18 @@ class WorkspacePanel(QWidget):
                 self._show_dataset_detected_dialog(ws.name)
 
         log_info(f"Scan complete, applying {len(infos)} results to table...", "WORKSPACE")
-        self._update_reserved_banner(self.workspace_manager.skipped_reserved)
+        self._update_reserved_banner(layout.skipped_reserved if layout is not None else [])
         self._apply_scan_results(infos)
         datasets = len([i for i in self._infos if not i.is_collection])
         collections = len([i for i in self._infos if i.is_collection])
         self.refreshed.emit(datasets, collections)
-        if self.reset_button:
-            self.reset_button.setEnabled(bool(self._infos))
         if self.progress_placeholder:
             self.progress_placeholder.setVisible(bool(self._reset_workers))
         self._start_labels_totals()
 
     def _start_labels_totals(self) -> None:
         """Derive the label totals the scan found uncached in the background (they show 0 until then)."""
-        pending = self.workspace_manager.uncached_labels_totals
+        pending = [info.path for info in self._infos if info.labels_pending]
         if not pending or self.thread_pool is None:
             return
         worker = _LabelsTotalsWorker(pending)
@@ -973,11 +960,11 @@ class WorkspacePanel(QWidget):
         if self._closing:
             return
         # A newer scan may have read caches written meanwhile: fill only what it still lacks.
-        pending = set(self.workspace_manager.uncached_labels_totals)
+        pending = {info.path for info in self._infos if info.labels_pending}
         totals = {path: total for path, total in totals.items() if path in pending}
         if not any(totals.values()):
             return  # no labels: the column already shows none
-        self.workspace_manager.fill_labels_totals(self._infos, totals)
+        fill_labels_totals(self._infos, totals)
         workspace_total = self._workspace_totals()
         for row, info_index in self._row_to_info_index.items():
             info = workspace_total if info_index is None else self._infos[info_index]
@@ -1109,8 +1096,6 @@ class WorkspacePanel(QWidget):
                 worker.signals.finished.connect(self._handle_sweep_finished)
                 self._sweep_workers.append(worker)
                 self._sweep_cancelled = False
-                if self.refresh_button:
-                    self.refresh_button.setEnabled(False)
                 if self._progress_tracker:
                     total = max(1, len([i for i in self._infos if not i.is_collection])) if self._infos else 1
                     self._sweep_updater = self._progress_tracker.start_task(
@@ -1155,8 +1140,6 @@ class WorkspacePanel(QWidget):
                 worker.signals.finished.connect(self._handle_reset_finished)
                 self._reset_workers.append(worker)
                 self._reset_cancelled = False
-                if self.refresh_button:
-                    self.refresh_button.setEnabled(False)
                 if self._progress_tracker:
                     self._reset_updater = self._progress_tracker.start_task(
                         self._reset_task_id, "Workspace reset", max(1, total)
@@ -1294,8 +1277,6 @@ class WorkspacePanel(QWidget):
             self._on_cancel_state()
         if self._sweep_workers:
             self._sweep_workers.clear()
-        if self.refresh_button:
-            self.refresh_button.setEnabled(True)
         if self.progress_placeholder:
             self.progress_placeholder.setVisible(bool(self._sweep_workers))
 
@@ -1321,8 +1302,6 @@ class WorkspacePanel(QWidget):
             self._on_cancel_state()
         if self._reset_workers:
             self._reset_workers.clear()
-        if self.refresh_button:
-            self.refresh_button.setEnabled(True)
         if self.progress_placeholder:
             self.progress_placeholder.setVisible(False)
 
@@ -1345,12 +1324,11 @@ class WorkspacePanel(QWidget):
         self._cancel_reset()
         for labels_worker in self._labels_workers:
             labels_worker.cancel()
-        for worker in list(self._workers) + list(self._labels_workers):
+        for worker in self._labels_workers:
             try:
                 worker.signals.finished.disconnect()
             except Exception:
                 pass
-        self._workers.clear()
         self._labels_workers.clear()
         try:
             if self.thread_pool is not None:
@@ -1395,10 +1373,6 @@ class WorkspacePanel(QWidget):
         pat_status = "✓" if info.stats.sweep_patterns_done else "–"
         parts.append(f"Patterns: {pat_status}  ")
         return "  ".join(parts)
-
-    def _format_outliers(self, info: WorkspaceDatasetInfo) -> str:
-        """Format outlier statistics (delegate to stats)."""
-        return info.stats.format_outliers(compact=True)
 
     def _format_tagged(self, info: WorkspaceDatasetInfo) -> str:
         """Format tagged (marked for deletion) summary (delegate to stats)."""
@@ -1614,7 +1588,7 @@ class WorkspacePanel(QWidget):
         self._reselect_path = None
         self._infos = infos or []
 
-        debug = os.environ.get("DEBUG_WORKSPACE", "").lower() in {"1", "true", "on"}
+        debug = is_debug_enabled("workspace")
 
         if debug:
             log_debug("\\n===== _apply_scan_results START =====", "WORKSPACE")
@@ -1676,8 +1650,7 @@ class WorkspacePanel(QWidget):
 
         self.table.setRowCount(len(rows))
         for row, info in enumerate(rows):
-            # DEBUG: Log stats for each row
-            if os.environ.get("DEBUG_WORKSPACE", "").lower() in {"1", "true", "on"}:
+            if debug:
                 log_debug(f"Row {row}: {info.name} - pairs={info.stats.total_pairs}, "
                       f"manual={info.stats.tagged_manual}, auto={info.stats.tagged_auto}, "
                       f"calib_marked={info.stats.calibration_marked}, calib_both={info.stats.calibration_both}", "WORKSPACE")
@@ -1736,13 +1709,7 @@ class WorkspacePanel(QWidget):
             self.note_edit.clear()
             self._selected_index = None
             self.note_edit.setEnabled(False)
-        if self.refresh_button:
-            self.refresh_button.setEnabled(True)
-        if self.sweep_button:
-            self.sweep_button.setEnabled(True)
         self.open_button.setEnabled(bool(self._on_open and self._infos))
-        if self.reset_button:
-            self.reset_button.setEnabled(bool(self._infos))
 
         # Adjust column widths to fit content and window
         self._adjust_column_widths()

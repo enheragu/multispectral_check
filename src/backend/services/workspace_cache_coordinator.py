@@ -4,13 +4,12 @@ Ensures consistent cache invalidation and persistence across the entire workspac
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Optional, Set
 from threading import Lock
 
 from backend.services.workspace_inspector import invalidate_workspace_cache
-from common.log_utils import log_debug
+from common.log_utils import is_debug_enabled, log_debug
 
 
 class WorkspaceCacheCoordinator:
@@ -39,7 +38,7 @@ class WorkspaceCacheCoordinator:
 
         This will also invalidate parent collection and workspace caches.
         """
-        debug = os.environ.get("DEBUG_CACHE", "").lower() in {"1", "true", "on"}
+        debug = is_debug_enabled("cache")
 
         with self._lock:
             self._dirty_datasets.add(dataset_path)
@@ -61,7 +60,7 @@ class WorkspaceCacheCoordinator:
 
         Should be called after dataset caches are saved.
         """
-        debug = os.environ.get("DEBUG_CACHE", "").lower() in {"1", "true", "on"}
+        debug = is_debug_enabled("cache")
 
         with self._lock:
             if self._workspace_dirty and self._workspace_path:
@@ -70,11 +69,6 @@ class WorkspaceCacheCoordinator:
                 invalidate_workspace_cache(self._workspace_path)
                 self._workspace_dirty = False
                 self._dirty_datasets.clear()
-
-    def is_dirty(self) -> bool:
-        """Check if there are pending cache changes."""
-        with self._lock:
-            return bool(self._dirty_datasets) or self._workspace_dirty
 
     def reset(self) -> None:
         """Reset all dirty flags (used when closing/switching workspaces)."""

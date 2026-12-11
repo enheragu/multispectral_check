@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Tuple
 
 
+# The repository (where src/ is): the app writes logs/ and reports/ in it, and reads config/
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
 APP_NAME = "Multispectral Dataset Viewer"
 APP_VERSION = "0.12.3"
 APP_DESCRIPTION = "GUI for multispectral dataset review, calibration, and labelling."
@@ -50,7 +53,7 @@ class AppConfig:
     # Labels
     # Repo default label schema, used when no workspace copy or chosen schema exists
     default_labels_schema_path: Path = (
-        Path(__file__).resolve().parent.parent / "config" / "labels_multispectral_dataset.yaml"
+        PROJECT_ROOT / "config" / "labels_multispectral_dataset.yaml"
     )
     # Folders walked up from a dataset looking for the workspace labels_config.yaml
     labels_config_search_levels: int = 5
@@ -66,7 +69,7 @@ class AppConfig:
     suggestion_match_iou: float = 0.7
 
     # Pattern sweep
-    patterns_dir: Path = Path(__file__).resolve().parent.parent / "config" / "patterns"
+    patterns_dir: Path = PROJECT_ROOT / "config" / "patterns"
     pattern_match_threshold: float = 0.85
 
     # Calibration settings
@@ -97,6 +100,10 @@ class AppConfig:
     signature_scan_timer_interval_ms: int = 20
     cache_flush_timer_interval_ms: int = 2000
     calibration_queue_interval_ms: int = 200
+    # Debounce timers (milliseconds): wait this long after the last change
+    summary_save_debounce_ms: int = 2000         # save a dataset's summary cache
+    workspace_refresh_debounce_ms: int = 1000    # refresh the workspace table after a dataset changed
+    workspace_note_save_debounce_ms: int = 800   # save the dataset note being typed
 
     # Progress task identifiers
     progress_task_detection: str = "calibration-detect"
@@ -135,12 +142,13 @@ class AppConfig:
     calibration_extrinsic_filename: str = "calibration_extrinsic.yaml"
     calibration_errors_filename: str = ".calibration_errors_cached.yaml"  # Hidden cache file
     calibration_report_cache_filename: str = ".calibration_report_cache.yaml"  # Report plot data (quads, poses)
+    calibration_debug_dir: str = "_calibration_debug"  # <dataset>/_calibration_debug/: debug overlays
 
     # Intrinsic outlier rejection: iterative drop of views whose per-view reprojection
     # error is a robust (median + k*1.4826*MAD) outlier, refitting after each round.
-    # k=2.5 ≈ 3.7×MAD; the panel highlights at 2.5×raw-MAD (~1.7σ), so this keeps
-    # slightly more views than the panel threshold while still being tighter than the
-    # previous k=3.5 (≈5.2×MAD).
+    # k=2.5 ≈ 3.7×MAD, tighter than the previous k=3.5 (≈5.2×MAD). The red cells of the
+    # outliers dialog use the same rule (outlier_rejection.reject_round). A solve with fewer
+    # than intrinsic_reject_min_views views is saved but marked unreliable.
     intrinsic_reject_max_iters: int = 5
     intrinsic_reject_k_mad: float = 2.5
     intrinsic_reject_floor_px: float = 0.5
@@ -157,7 +165,8 @@ class AppConfig:
     intrinsic_max_views_default: int = 150
 
     # Extrinsic outlier rejection: iterative drop of pairs whose stereo reprojection
-    # error is a robust (median + k*1.4826*MAD) outlier, refitting after each round.
+    # error is a robust (median + k*1.4826*MAD) outlier, refitting after each round. A solve
+    # with fewer than extrinsic_reject_min_pairs pairs is saved but marked unreliable.
     extrinsic_reject_max_iters: int = 5
     extrinsic_reject_k_mad: float = 2.5
     extrinsic_reject_floor_px: float = 0.5

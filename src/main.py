@@ -16,9 +16,10 @@ disable_opencl()  # before anything imports cv2
 from PyQt6.QtWidgets import QApplication, QStyleFactory  # noqa: E402
 from PyQt6.QtGui import QIcon  # noqa: E402
 from PyQt6.QtCore import QTimer  # noqa: E402
-from config import APP_NAME, APP_VERSION, SUPPORT_EMAIL  # noqa: E402
+from config import APP_NAME, APP_VERSION, PROJECT_ROOT, SUPPORT_EMAIL  # noqa: E402
 from common.crash_reporter import SESSION_END_MARKER, init_crash_reporting  # noqa: E402
-from common.log_utils import log_debug, log_info, log_perf  # noqa: E402
+from frontend.widgets.crash_dialog import show_crash_dialog  # noqa: E402
+from common.log_utils import log_info, log_perf  # noqa: E402
 from common.version_info import app_commit  # noqa: E402
 
 
@@ -46,13 +47,12 @@ def main() -> int:
     global _START_TIME
     _START_TIME = time.perf_counter()
 
-    project_root = Path(__file__).resolve().parent.parent
-    _commit = app_commit(project_root)
+    _commit = app_commit(PROJECT_ROOT)
 
     # Crash reporting first: opens the always-on session log (so the bundle ships
     # a complete log) and installs the excepthook that writes a sendable bundle.
     try:
-        init_crash_reporting(project_root, APP_VERSION, _commit)
+        init_crash_reporting(PROJECT_ROOT, APP_VERSION, _commit, announce=show_crash_dialog)
     except Exception:
         pass
 

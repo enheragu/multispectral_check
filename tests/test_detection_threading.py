@@ -8,8 +8,8 @@
 - The queue controller keeps a newer task of a base counted when a cancelled task of that base
   finishes, and keeps a forced re-run of a running base queued instead of dropping it.
 - An auto-search counts each of its images once, even when one completes twice.
-- WorkspaceManager delivers "dataset changed" from pool threads to the GUI thread; a hidden
-  workspace table is not rescanned after every save.
+- A dataset save noted on a pool thread reaches the workspace table on the GUI thread (its
+  dataset's handler); a hidden workspace table is not rescanned after every save.
 """
 import dataclasses
 import threading
@@ -18,13 +18,13 @@ import time
 import cv2
 import numpy as np
 import pytest
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QWidget
 
 import viewer_harness as vh
 from backend.services import pattern_sweep as pattern_mod
 from backend.services.calibration import calibration_controller as ctrl_mod
 from backend.services.calibration.calibration_controller import CalibrationController, CalibrationTask
-from backend.services.workspace_manager import WorkspaceManager
+from backend.services.handler_registry import get_handler_registry
 from backend.utils import calibration as calib_mod
 from chessboard_helpers import make_chessboard
 from frontend import image_viewer as viewer_mod
@@ -324,21 +324,57 @@ def test_a_forced_rerun_of_a_running_base_starts_when_it_finishes():
     assert [task.base for task in pool.started] == ["a", "a"] and pool.started[1] is not first
 
 
-# --- workspace manager ---------------------------------------------------------------------
+# --- dataset changed, to the workspace table ------------------------------------------------
 
-def test_dataset_changed_from_a_pool_thread_reaches_the_gui_thread(tmp_path):
-    received = []
-    manager = WorkspaceManager(tmp_path, on_dataset_changed=lambda path: received.append(
-        (path, threading.current_thread() is threading.main_thread())))
-    worker = threading.Thread(target=manager.notify_dataset_changed, args=(tmp_path / "ds",))
-    worker.start()
-    worker.join()
+def test_a_save_noted_on_a_pool_thread_reaches_the_workspace_table_on_the_gui_thread(tmp_path, monkeypatch):
+    vh.isolate_app_home(tmp_path, monkeypatch)
+    registry = get_handler_registry()
+    monkeypatch.setattr(registry, "_handlers", {})
+    workspace = tmp_path / "ws"
+    ds = vh.make_dataset(workspace / "ds", ["b1"])
+    parent = QWidget()  # keep a reference: the panel is deleted with an unreferenced parent
+    panel = workspace_mod.WorkspacePanel(parent, workspace, autoload=False)
+    try:
+        panel._refresh()
+        vh.wait_until(lambda: bool(panel._infos))
+        changed = []
+        monkeypatch.setattr(panel, "_on_dataset_changed", lambda path: changed.append(
+            (path, threading.current_thread() is threading.main_thread())))
 
-    deadline = time.monotonic() + 5
-    while not received and time.monotonic() < deadline:
-        QApplication.processEvents()
-        time.sleep(0.01)
-    assert received == [(tmp_path / "ds", True)]
+        worker = threading.Thread(target=registry.notify_cache_changed, args=(ds,))  # as cache_writer
+        worker.start()
+        worker.join()
+        vh.wait_until(lambda: bool(changed))
+
+        assert changed == [(ds, True)]
+    finally:
+        panel.cancel_all()
+
+
+def test_after_a_workspace_switch_a_save_in_the_old_one_does_not_refresh_the_table(tmp_path, monkeypatch):
+    vh.isolate_app_home(tmp_path, monkeypatch)
+    registry = get_handler_registry()
+    monkeypatch.setattr(registry, "_handlers", {})
+    old_ds = vh.make_dataset(tmp_path / "ws_a" / "ds", ["b1"])
+    new_ds = vh.make_dataset(tmp_path / "ws_b" / "ds", ["b1"])
+    parent = QWidget()  # keep a reference: the panel is deleted with an unreferenced parent
+    panel = workspace_mod.WorkspacePanel(parent, tmp_path / "ws_a", autoload=False)
+    try:
+        panel._refresh()
+        vh.wait_until(lambda: bool(panel._infos))
+        panel.set_workspace_dir(tmp_path / "ws_b")
+        vh.wait_until(lambda: [info.path for info in panel._infos] == [new_ds])
+        changed = []
+        monkeypatch.setattr(panel, "_on_dataset_changed", changed.append)
+
+        registry.notify_cache_changed(old_ds)
+        registry.notify_cache_changed(new_ds)
+        vh.wait_until(lambda: bool(changed))
+        vh.wait_for_workers()
+
+        assert changed == [new_ds]
+    finally:
+        panel.cancel_all()
 
 
 def _count_scans(monkeypatch):

@@ -17,10 +17,7 @@ from backend.services.cache_service import (SAVE_FAILED, SAVE_WRITTEN, CornerCha
                                             load_dataset_cache_file, not_saving, save_dataset_cache_file)
 from backend.services.handler_registry import get_handler_registry
 from backend.services.image_source import ImageSource
-from backend.services.stats_manager import DatasetStats
-from backend.services.summary_derivation import derive_summary_from_entry
-from backend.utils.cache import DatasetCache, serialize_calibration, serialize_dataset_entry
-from common.dict_helpers import get_dict_path
+from backend.utils.cache import SWEEP_TYPES, DatasetCache, serialize_calibration, serialize_dataset_entry
 from common.log_utils import log_debug, log_error, log_info, log_warning
 from common.yaml_utils import without_metadata
 from config import get_config
@@ -58,7 +55,7 @@ class Collection:
 
     RESPONSIBILITIES (SOLID: Single Responsibility):
     - Discover and manage child datasets
-    - Aggregate data FROM children (marks, calibration, overrides, stats, sweep flags)
+    - Aggregate data FROM children (marks, calibration, overrides, sweep flags)
     - Distribute data TO children (changes made at collection level)
     - Provide unified interface like a dataset
 
@@ -80,7 +77,6 @@ class Collection:
         # Aggregated state (from children)
         self.image_bases: List[str] = []  # Namespaced: "child/base"
         self.channel_map: Dict[str, Set[str]] = {}  # Namespaced base -> channels
-        self.stats = DatasetStats()  # Aggregated statistics
 
         # Children's entries, verbatim, keyed by namespaced base
         self._marks: Dict[str, Dict[str, Any]] = {}  # {base: {reason, auto, ...}}
@@ -91,11 +87,7 @@ class Collection:
         self._child_bases: Dict[str, SaveBase] = {}
 
         # Sweep flags (aggregated with AND logic: all children must complete)
-        self._sweep_flags: Dict[str, bool] = {
-            "duplicates": False,
-            "quality": False,
-            "patterns": False,
-        }
+        self._sweep_flags: Dict[str, bool] = dict.fromkeys(SWEEP_TYPES, False)
 
     def discover_children(self) -> bool:
         """
@@ -151,8 +143,8 @@ class Collection:
 
     def aggregate_from_children(self) -> None:
         """
-        Aggregate data from all children: marks, calibration entries, overrides, stats and
-        sweep flags. This is the single source of truth for collection state.
+        Aggregate data from all children: marks, calibration entries, overrides and sweep
+        flags. This is the single source of truth for collection state.
 
         Mark and calibration entries are kept as each child stores them (every key, including
         ones this version does not know), under the namespaced base "<child key>/<local base>".
@@ -164,14 +156,9 @@ class Collection:
         self._calibration.clear()
         self._overrides.clear()
         self._child_bases.clear()
-        self.stats = DatasetStats()
 
         # Track sweep flags from all children (for AND logic)
-        children_sweep_flags: Dict[str, List[bool]] = {
-            'duplicates': [],
-            'quality': [],
-            'patterns': [],
-        }
+        children_sweep_flags: Dict[str, List[bool]] = {sweep: [] for sweep in SWEEP_TYPES}
 
         # Aggregate from each child
         for child_key, child_dir in self._child_dirs.items():
@@ -196,25 +183,17 @@ class Collection:
                 # Aggregate sweep flags
                 child_sweep_flags = child_cache.get('sweep_flags', {})
                 if isinstance(child_sweep_flags, dict):
-                    children_sweep_flags['duplicates'].append(child_sweep_flags.get('duplicates', False))
-                    children_sweep_flags['quality'].append(child_sweep_flags.get('quality', False))
-                    children_sweep_flags['patterns'].append(child_sweep_flags.get('patterns', False))
-
-                # Aggregate stats (using DatasetStats.merge)
-                child_stats = self._extract_stats_from_cache(child_cache)
-                self.stats.merge(child_stats)
+                    for sweep, flags in children_sweep_flags.items():
+                        flags.append(bool(child_sweep_flags.get(sweep, False)))
 
             except Exception as e:
                 log_error(f"Collection {self.name}: Failed to aggregate from child {child_key}: {e}", "COLLECTION")
                 continue
 
         # Set collection sweep flags: ALL children must have completed (AND logic)
-        if children_sweep_flags['duplicates']:
-            self._sweep_flags["duplicates"] = all(children_sweep_flags['duplicates'])
-        if children_sweep_flags['quality']:
-            self._sweep_flags["quality"] = all(children_sweep_flags['quality'])
-        if children_sweep_flags['patterns']:
-            self._sweep_flags["patterns"] = all(children_sweep_flags['patterns'])
+        for sweep, flags in children_sweep_flags.items():
+            if flags:
+                self._sweep_flags[sweep] = all(flags)
 
         # Count auto marks from unified format
         auto_mark_count = sum(1 for entry in self._marks.values() if entry.get("auto"))
@@ -468,15 +447,6 @@ class Collection:
     def sweep_flags(self) -> Dict[str, bool]:
         """Aggregated sweep flags (AND logic)."""
         return dict(self._sweep_flags)
-
-    # Helper methods
-    def _extract_stats_from_cache(self, cache: Dict) -> DatasetStats:
-        """Extract DatasetStats from cache dict using derive_summary_from_entry."""
-
-        # Use derive_summary_from_entry for consistency (single source of truth)
-        summary = derive_summary_from_entry(cache)
-        stats_data = get_dict_path(summary, "stats", {}, dict) or {}
-        return DatasetStats(stats_data)
 
 
 def source_refs(root: Path, source: ImageSource) -> List[DatasetRef]:

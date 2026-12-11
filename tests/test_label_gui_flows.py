@@ -1285,3 +1285,26 @@ def test_covered_suggestions_are_drawn_only_with_the_debug_toggle(two_datasets):
     assert _drawn() == [("1:", False), ("1:", True), ("2:", True)]
     assert viewer.view_state.show_labels  # turned on to show them
     assert viewer.session.cache_service.get_preferences()["show_covered_suggestions"] is True
+
+
+def test_esc_cancels_the_box_being_drawn(viewer, monkeypatch):
+    """Esc cancels the box being drawn in manual label mode (as the shortcut list says): the
+    rubber band goes and releasing the mouse then adds no box."""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    viewer.labelling_workflow.handle_manual_label_mode_toggle(True)
+    view = viewer.vis_view
+    boxes = []  # a finished box would open the label dialog: record it instead
+    monkeypatch.setattr(viewer.labelling_workflow, "handle_manual_box_defined", lambda *box: boxes.append(box))
+    centre = view.viewport().rect().center()
+    QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=centre)
+    QTest.mouseMove(view.viewport(), centre + QPoint(5, 5))
+    assert view._label_start is not None  # a box is being drawn
+
+    QTest.keyClick(viewer, Qt.Key.Key_Escape)
+    QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=centre + QPoint(5, 5))
+
+    assert view._label_start is None and not view._rubber_band.isVisible()
+    assert boxes == []
+    assert viewer.statusBar().currentMessage() == "Label selection cancelled."

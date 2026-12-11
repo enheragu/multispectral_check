@@ -109,6 +109,30 @@ def test_persist_false_writes_nothing(tmp_path):
     assert not (ds / CACHE_NAME).exists()
 
 
+def test_a_summary_derived_before_a_label_write_is_not_cached(tmp_path, monkeypatch):
+    """A label written (and the cache dropped, as LabelStorage.write does) while a summary is
+    being derived: that summary may miss it, so it is returned but not cached as current."""
+    from backend.services.labels import label_summary_derivation as derivation
+
+    ds = make_dataset(tmp_path / "ds", ["b1", "b2"])
+    _write_label(ds, "visible", "b1", [_box(1)])
+    derive = derivation.derive_labels_summary_from_disk
+
+    def derive_while_a_label_is_written(*args, **kwargs):
+        summary = derive(*args, **kwargs)  # read before the write below
+        _write_label(ds, "visible", "b2", [_box(1)])
+        derivation.invalidate_labels_summary_cache(ds)
+        return summary
+
+    monkeypatch.setattr(derivation, "derive_labels_summary_from_disk", derive_while_a_label_is_written)
+    assert get_labels_summary(ds)["total_annotations"] == 1
+    monkeypatch.setattr(derivation, "derive_labels_summary_from_disk", derive)
+
+    assert load_labels_summary_cache(ds) is None
+    assert get_labels_summary(ds)["total_annotations"] == 2
+    assert load_labels_summary_cache(ds)["total_annotations"] == 2
+
+
 def test_no_cache_is_written_into_a_dataset_another_process_holds(tmp_path):
     ds = make_dataset(tmp_path / "ds", ["b1"])
     _write_label(ds, "visible", "b1", [_box(1)])
