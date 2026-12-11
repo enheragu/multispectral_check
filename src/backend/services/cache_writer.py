@@ -5,8 +5,7 @@ from __future__ import annotations
 from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
 from backend.services.cache_service import (SAVE_CONFLICT, SAVE_FAILED, SAVE_WRITTEN, CachePersistPayload,
-                                            SaveOutcome, keep_corners_with_conflict_copy,
-                                            save_dataset_cache_file)
+                                            SaveOutcome, save_dataset_cache_file)
 from common.log_utils import log_debug
 
 
@@ -14,9 +13,9 @@ def write_cache_payload(payload: CachePersistPayload) -> SaveOutcome:
     """Write a dataset cache payload to disk (the global app cache is saved by CacheService.save()).
 
     Concurrent writes are serialised by save_dataset_cache_file, which also refuses to replace
-    a file changed on disk since the payload's entry was read (see its outcome). A save that
-    does not write the file keeps the payload's unsaved corner files next to its conflict copy
-    (keep_corners_with_conflict_copy).
+    a file changed on disk since the payload's entry was read (see its outcome), and makes the
+    payload's corner changes follow what it did: written into the dataset after the file, or
+    kept next to its conflict copy.
     """
     import os
     debug = os.environ.get("DEBUG_CACHE", "").lower() in {"1", "true", "on"}
@@ -24,12 +23,12 @@ def write_cache_payload(payload: CachePersistPayload) -> SaveOutcome:
     # DatasetSession.distribute_to_children() (each child writes its own cache).
     if debug:
         log_debug(f"Writing dataset cache: {payload.dataset_cache_path.parent.name}", "CACHE_WRITE")
-    outcome = save_dataset_cache_file(payload.dataset_cache_path, payload.dataset_entry, payload.base)
+    outcome = save_dataset_cache_file(payload.dataset_cache_path, payload.dataset_entry, payload.base,
+                                      payload.corner_changes)
     if outcome.status == SAVE_WRITTEN:
         # Notify handler registry that cache was written
         from backend.services.handler_registry import get_handler_registry
         get_handler_registry().notify_cache_changed(payload.dataset_cache_path.parent)
-    keep_corners_with_conflict_copy(outcome, payload.unsaved_corners)
     return outcome
 
 

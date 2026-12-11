@@ -52,7 +52,8 @@ from common import compute_device
 from common.cancel_controller import CancelController
 from common.log_utils import log_debug, log_error, log_info, log_warning
 from common.provenance import ORIGIN_GUI, default_author, labeller, set_labeller
-from common.ui_messages import dataset_display_name, with_skipped_datasets
+from common.ui_messages import (dataset_display_name, with_skipped_datasets,
+                                workspace_schema_not_copied_message)
 from config import get_config
 from frontend.utils.ui_guards import require_dataset, require_images
 from frontend.widgets.autolabel_dialog import AutolabelDialog
@@ -485,10 +486,10 @@ class LabellingWorkflow(QObject):
             return
         self.label_yaml_path = path
         self._persist_preferences(label_yaml=path)
-        if self._get_workspace_dir():
-            install_workspace_labels_config(Path(path), Path(self._get_workspace_dir()))
+        copied = self._install_workspace_schema(Path(path), "Configure labels YAML")
         self._on_class_map_updated()
-        self.statusMessage.emit("Label classes loaded and saved to workspace.", 3000)
+        if copied:
+            self.statusMessage.emit("Label classes loaded and saved to workspace.", 3000)
 
     def handle_reload_label_config(self) -> None:
         """Reload label config from source, updating workspace copy."""
@@ -526,10 +527,23 @@ class LabellingWorkflow(QObject):
         # Force reload and copy to workspace (a rejected schema is not copied)
         if not self._load_label_config(source_path):
             return
-        if self._get_workspace_dir():
-            install_workspace_labels_config(source_path, Path(self._get_workspace_dir()))
+        copied = self._install_workspace_schema(source_path, "Reload Config")
         self._on_class_map_updated()
-        self.statusMessage.emit("Label config reloaded from source.", 3000)
+        if copied:
+            self.statusMessage.emit("Label config reloaded from source.", 3000)
+
+    def _install_workspace_schema(self, source: Path, title: str) -> bool:
+        """Make ``source`` the workspace's label schema (install_workspace_labels_config);
+        False, said in a message, when the workspace copy could not be replaced. True as well
+        when there is no workspace (nothing to copy)."""
+        workspace_dir = self._get_workspace_dir()
+        if not workspace_dir:
+            return True
+        if install_workspace_labels_config(source, Path(workspace_dir)) is not None:
+            return True
+        QMessageBox.warning(self._window, title, workspace_schema_not_copied_message(
+            Path(workspace_dir) / config.labels_config_filename))
+        return False
 
     # ------------------------------------------------------------------
     # Detection, modes and box flows

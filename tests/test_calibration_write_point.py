@@ -1,9 +1,11 @@
 """Calibration entries through the real viewer: who set an outlier flag decides whether a solve keeps it.
 
 - A view the solver rejected (origin sweep:intrinsic / sweep:stereo) is re-evaluated by the
-  next solve; a view a person excluded in the outliers dialog stays excluded, also through the
-  dialog's "Rerun" (which re-sends every row) and after the dataset is reopened.
-- A flag written before provenance existed counts as automatic: a solve clears it.
+  next solve, which takes it again; its flag stays until that solve's result is saved and is
+  then replaced by the new rejections. A view a person excluded in the outliers dialog stays
+  excluded, also through the dialog's "Rerun" (which re-sends every row) and after the dataset
+  is reopened.
+- A flag written before provenance existed counts as automatic: a saved solve clears it.
 - Excluding a view that is not a calibration candidate creates nothing.
 - Marking an existing candidate again keeps its has_interp.
 """
@@ -23,10 +25,12 @@ from config import get_config
 
 BASES = ["b1", "b2", "b3", "b4", "b5"]
 BOTH = {"lwir": True, "visible": True}
+# A 7x7 grid of corners (the configured pattern), as fractions of an 80x80 image
+_GRID = [[0.1 + 0.1 * col, 0.1 + 0.1 * row] for row in range(7) for col in range(7)]
 CORNERS = {
-    "lwir": [[1.0, 1.0], [6.0, 1.0], [6.0, 6.0], [1.0, 6.0]],
-    "visible": [[1.5, 1.0], [6.5, 1.0], [6.5, 6.0], [1.5, 6.0]],
-    "image_size": {"lwir": [8, 8], "visible": [8, 8]},
+    "lwir": _GRID,
+    "visible": [[x + 0.01, y] for x, y in _GRID],
+    "image_size": {"lwir": [80, 80], "visible": [80, 80]},
 }
 COLUMN = {"lwir": 5, "visible": 6, "stereo": 7}
 
@@ -63,12 +67,12 @@ def _outliers(viewer, channel):
 def _capture_solves(viewer, monkeypatch):
     """Answer the view-cap popups with "use all" and record the samples each solve gets."""
     solved = {"intrinsic": [], "stereo": []}
-    monkeypatch.setattr(viewer, "_ask_calibration_view_cap", lambda counts: (True, None))
-    monkeypatch.setattr(viewer, "_ask_view_cap", lambda *args, **kwargs: (True, None))
+    monkeypatch.setattr(viewer, "_ask_calibration_view_cap", lambda views: (True, None, None))
+    monkeypatch.setattr(viewer, "_ask_view_cap", lambda *args, **kwargs: (True, None, None))
     monkeypatch.setattr(viewer.calibration_solver, "solve",
-                        lambda samples: solved["intrinsic"].append({(s.base, s.channel) for s in samples}))
+                        lambda samples, **_: solved["intrinsic"].append({(s.base, s.channel) for s in samples}))
     monkeypatch.setattr(viewer.calibration_extrinsic_solver, "solve",
-                        lambda samples: solved["stereo"].append({s.base for s in samples}))
+                        lambda samples, **_: solved["stereo"].append({s.base for s in samples}))
     return solved
 
 
@@ -94,12 +98,15 @@ def test_rerun_intrinsic_keeps_a_manual_lwir_exclusion_and_clears_a_solver_one(v
 
     _rerun_from_dialog(viewer, "intrinsic", exclude=[("b3", "lwir")])
 
-    assert _outliers(viewer, "lwir") == {"b3"}
     assert len(solved["intrinsic"]) == 1
     used = solved["intrinsic"][0]
     assert ("b2", "lwir") in used           # the solver's rejection is re-evaluated
     assert ("b3", "lwir") not in used       # the person's exclusion is honoured
     assert ("b3", "visible") in used
+    assert _outliers(viewer, "lwir") == {"b2", "b3"}  # nothing saved yet: b2's flag stays
+
+    viewer._handle_calibration_solved({"channels": {"lwir": {"rejected_views": []}}})  # saved
+    assert _outliers(viewer, "lwir") == {"b3"}
 
 
 def test_rerun_stereo_keeps_a_manual_exclusion_and_clears_a_solver_one(viewer, monkeypatch):
@@ -112,9 +119,12 @@ def test_rerun_stereo_keeps_a_manual_exclusion_and_clears_a_solver_one(viewer, m
 
     _rerun_from_dialog(viewer, "stereo", exclude=[("b4", "stereo")])
 
-    assert _outliers(viewer, "stereo") == {"b4"}
     assert solved["stereo"] == [{"b1", "b2", "b3", "b5"}]
+    assert _outliers(viewer, "stereo") == {"b2", "b4"}  # nothing saved yet: b2's flag stays
     assert not _outliers(viewer, "lwir") and not _outliers(viewer, "visible")
+
+    viewer._handle_extrinsic_solved({"per_pair_errors": [{"base": "b1", "rejected": True}]})  # saved
+    assert _outliers(viewer, "stereo") == {"b1", "b4"}
 
 
 def test_a_manual_exclusion_survives_reopening_and_the_next_solve(viewer, monkeypatch):
@@ -142,13 +152,16 @@ def test_legacy_flags_without_provenance_are_reset_by_a_solve(tmp_path, monkeypa
         solved = _capture_solves(view, monkeypatch)
 
         view._handle_compute_calibration_action()
+        assert {base for base, channel in solved["intrinsic"][0] if channel == "lwir"} == set(BASES)
+        view._handle_calibration_solved({"channels": {"lwir": {"rejected_views": []},
+                                                      "visible": {"rejected_views": []}}})
         assert not _outliers(view, "lwir")
         assert _outliers(view, "stereo") == {"b1", "b2"}  # an intrinsic solve leaves stereo alone
-        assert {base for base, channel in solved["intrinsic"][0] if channel == "lwir"} == set(BASES)
 
         view._handle_compute_extrinsic_action()
-        assert not _outliers(view, "stereo")
         assert solved["stereo"] == [set(BASES)]
+        view._handle_extrinsic_solved({"per_pair_errors": []})
+        assert not _outliers(view, "stereo")
     finally:
         vh.close_viewer(view)
 

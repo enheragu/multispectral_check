@@ -450,7 +450,7 @@ def test_workspace_reset_reports_a_dataset_that_cannot_be_locked(workspace):
     finally:
         read_only.chmod(0o755)
 
-    [(success, failures, writes)] = finished
+    [(success, failures, writes, _left_in_trash)] = finished
     assert (success, failures) == (1, 0)  # R is reported as skipped, not as a failed reset
     assert (writes.unavailable, writes.in_use, writes.foreign) == ([read_only], [], [])
     assert "cannot be locked (read-only or no permission): R" in writes.with_skipped("Reset", workspace)
@@ -483,7 +483,7 @@ def test_workspace_reset_and_sweep_report_a_lock_from_another_computer_as_foreig
     reset._reset()
 
     [(*_counts, failure_lines, sweep_writes)] = swept
-    [(success, failures, reset_writes)] = reset_done
+    [(success, failures, reset_writes, _left_in_trash)] = reset_done
     assert failure_lines == [] and (success, failures) == (1, 0)
     for writes in (sweep_writes, reset_writes):
         assert (writes.foreign, writes.in_use, writes.unavailable) == ([copied], [], [])
@@ -754,7 +754,8 @@ def test_workspace_untag_skips_a_dataset_held_by_another_process(workspace):
         _workspace_path_or_warn=lambda: workspace,
         _safe_status_message=lambda msg, *args, **kwargs: shown.append(msg),
         workspace_panel=None,
-        _hold_open_dataset=lambda targets: None,
+        _hold_open_dataset=lambda targets: (True, None),
+        _changes_not_saved=lambda held_dataset: (),
         _finish_workspace_write=lambda held_dataset, written: None,
     )
     with pytest.MonkeyPatch.context() as patch:

@@ -77,8 +77,9 @@ class ZoomPanView(QScrollArea):
     def set_placeholder(self, text: str) -> None:
         self._base_pixmap = None
         self._scale = 1.0
-        self._label.setText(text)
+        # The text last: QLabel.setPixmap clears the text, which then never showed.
         self._label.setPixmap(QPixmap())
+        self._label.setText(text)
         self._label.adjustSize()
 
         h_bar = self.horizontalScrollBar()

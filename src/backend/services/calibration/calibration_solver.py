@@ -1,31 +1,39 @@
-"""Camera calibration solver and persistence."""
+"""Intrinsic camera calibration solver (per channel, in a background task).
+
+The views come in as CalibrationSample (calibration_views); the task admits them with the one
+view rule (admit_views: known size, pattern's corner count, finite values, the size most views
+have), solves each channel with MIN_VIEWS admitted views or more, and saves through
+calibration_store.save_intrinsic_solve (merged by channel and section, written together, the
+cancel checked before anything is written). A channel with too few views, or whose solve is
+not finite, is not solved and keeps its previous calibration; the result says why.
+"""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import cv2
 import numpy as np
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 
 from backend.services.calibration.calibration_entries import ORIGIN_SWEEP_INTRINSIC
+from backend.services.calibration.calibration_store import (RESULT_LEFT_OUT, RESULT_SKIPPED, ChannelSolve,
+                                                            SolveCancelled, ordered_channels, save_intrinsic_solve)
+from backend.services.calibration.calibration_views import (AdmittedViews, CalibrationSample, admit_views,
+                                                            describe_left_out, merge_left_out, shortfall)
 from backend.services.calibration.outlier_rejection import compute_reject_threshold, unreliable_reason
 from backend.services.dataset_session import DatasetSession
-from common.log_utils import log_debug, log_info, log_warning
+from common.log_utils import log_info, log_warning
 from common.provenance import stamp
-from common.yaml_utils import load_yaml, save_yaml
 from config import get_config
 
+__all__ = ["CalibrationSample", "CalibrationSolver"]
 
-@dataclass(frozen=True)
-class CalibrationSample:
-    base: str
-    channel: str
-    corners: Sequence[List[float]]
-    image_size: Tuple[int, int]  # (width, height)
+
+class _ChannelNotSolved(Exception):
+    """One channel cannot be solved; the message says why (its previous calibration stays)."""
 
 
 class _SolverTaskSignals(QObject):
@@ -43,11 +51,22 @@ class _CalibrationSolverTask(QRunnable):
         dataset_path: Path,
         pattern_size: Tuple[int, int],
         samples: List[CalibrationSample],
+        *,
+        left_out: Optional[Mapping[str, Mapping[str, int]]] = None,
+        workspace_root: Optional[Path] = None,
+        square_size_mm: Optional[float] = None,
     ) -> None:
+        """``left_out``: channel -> views the caller already left out per reason (LEFT_OUT_*),
+        reported with the solve's own. ``workspace_root``: the root the dataset's calibration
+        resolves against (for the square size the solve records). ``square_size_mm``: the
+        square side the person confirmed, recorded instead (save_intrinsic_solve)."""
         super().__init__()
         self.dataset_path = dataset_path
         self.pattern_size = pattern_size
         self.samples = samples
+        self.left_out = {ch: dict(counts) for ch, counts in (left_out or {}).items()}
+        self.workspace_root = workspace_root
+        self.square_size_mm = square_size_mm
         self.signals = _SolverTaskSignals()
         self._cancel_event = Event()
 
@@ -56,7 +75,7 @@ class _CalibrationSolverTask(QRunnable):
 
     def _ensure_not_cancelled(self) -> None:
         if self._cancel_event.is_set():
-            raise RuntimeError("Calibration solve cancelled")
+            raise SolveCancelled("Calibration solve cancelled")
 
     def _object_points(self) -> Any:
         cols, rows = self.pattern_size
@@ -64,40 +83,28 @@ class _CalibrationSolverTask(QRunnable):
         objp[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2)
         return objp
 
-    def _channel_payload(self, channel_samples: List[CalibrationSample]) -> Optional[dict]:
-        """Compute calibration for a single channel using pre-loaded corners and sizes."""
+    def _channel_payload(self, channel_samples: List[CalibrationSample]) -> dict:
+        """Solve one channel from its views (corners and sizes already loaded).
+
+        Returns ``calibration`` (the file section), ``per_view_errors``, ``rejected_views`` and
+        ``left_out`` (views admit_views left out, per reason). Raises _ChannelNotSolved when
+        fewer than MIN_VIEWS views are admitted or the solve is not finite.
+        """
         self._ensure_not_cancelled()
-        if len(channel_samples) < 3:
-            return None
         channel = channel_samples[0].channel
-        obj_points: List[Any] = []
-        img_points: List[Any] = []
-        view_ids: List[str] = []
-        image_size: Optional[Tuple[int, int]] = None
+        admitted = admit_views(channel_samples, self.pattern_size)
+        image_size = admitted.image_sizes.get(channel)
+        if not admitted.enough or image_size is None:
+            raise _ChannelNotSolved(shortfall(admitted, pattern_size=self.pattern_size, image_size=image_size,
+                                              left_out=self.left_out.get(channel)))
         obj_pattern = self._object_points()
-        expected = obj_pattern.shape[0]
-
-        for sample in channel_samples:
-            self._ensure_not_cancelled()
-            # Use image_size from sample (no image loading needed!)
-            width, height = sample.image_size
-            if len(sample.corners) != expected:
-                continue
-            if image_size is None:
-                image_size = (width, height)
-            elif image_size != (width, height):
-                # Skip samples with different image sizes
-                continue
-            obj_points.append(obj_pattern.copy())
-            pts = np.array(
-                [[float(u) * width, float(v) * height] for (u, v) in sample.corners],
-                dtype=np.float32,
-            )
-            img_points.append(pts)
-            view_ids.append(sample.base)
-
-        if not obj_points or not img_points or image_size is None:
-            return None
+        width, height = image_size
+        obj_points: List[Any] = [obj_pattern.copy() for _ in admitted.views]
+        img_points: List[Any] = [
+            np.array([[float(u) * width, float(v) * height] for (u, v) in view.corners], dtype=np.float32)
+            for view in admitted.views
+        ]
+        view_ids: List[str] = [view.base for view in admitted.views]
 
         # Iteratively calibrate and drop views whose per-view reprojection error is a
         # robust (median + k*MAD) outlier, refitting after each round. The solve runs at
@@ -130,7 +137,7 @@ class _CalibrationSolverTask(QRunnable):
                 projected, _ = cv2.projectPoints(obj_points[i], rvecs[pos], tvecs[pos], camera_matrix, distortion)
                 reproj = np.linalg.norm(projected.reshape(-1, 2) - img_points[i], axis=1)
                 view_err.append(float(np.sqrt(np.mean(reproj ** 2))) if reproj.size else float("inf"))
-            kept_errors = {view_ids[i]: e for i, e in zip(active, view_err)}
+            kept_errors = {view_ids[i]: e for i, e in zip(active, view_err) if np.isfinite(e)}
             finite = [e for e in view_err if np.isfinite(e)]
             if not finite:
                 break
@@ -153,8 +160,10 @@ class _CalibrationSolverTask(QRunnable):
             active = keep
             iteration += 1
 
-        if camera_matrix is None:
-            return None
+        if camera_matrix is None or distortion is None:
+            raise _ChannelNotSolved("the solve gave no camera matrix")
+        if not (np.isfinite(camera_matrix).all() and np.isfinite(distortion).all() and np.isfinite(retval)):
+            raise _ChannelNotSolved(f"the solve gave values that are not finite numbers (RMS {retval})")
 
         # Kept views report their joint-calibration residual; rejected views report their
         # error against the final intrinsics (solvePnP pose) so the outlier dialog shows why
@@ -169,10 +178,10 @@ class _CalibrationSolverTask(QRunnable):
                 continue
             projected, _ = cv2.projectPoints(obj_points[i], rvec, tvec, camera_matrix, distortion)
             reproj = np.linalg.norm(projected.reshape(-1, 2) - img_points[i], axis=1)
-            if reproj.size:
-                per_view_errors[base] = float(np.sqrt(np.mean(reproj ** 2)))
+            error = float(np.sqrt(np.mean(reproj ** 2))) if reproj.size else float("nan")
+            if np.isfinite(error):
+                per_view_errors[base] = error
 
-        # Return clean calibration data + errors separately
         calibration = {
             "camera_matrix": camera_matrix.tolist(),
             "distortion": distortion.reshape(-1).tolist(),
@@ -192,125 +201,76 @@ class _CalibrationSolverTask(QRunnable):
             "calibration": calibration,
             "per_view_errors": per_view_errors,
             "rejected_views": rejected_ids,
+            "left_out": admitted.left_out,
         }
+
+    def _solve_channel(self, channel_samples: List[CalibrationSample]) -> dict:
+        """_channel_payload, with a channel that cannot be solved turned into its reason."""
+        try:
+            return self._channel_payload(channel_samples)
+        except SolveCancelled:
+            raise
+        except _ChannelNotSolved as exc:
+            return {"skipped": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - one channel failing must not lose the other
+            log_warning(f"Calibration channel '{channel_samples[0].channel}' failed: {exc}", "CALIB")
+            return {"skipped": f"the solve failed: {exc}"}
 
     def run(self) -> None:  # noqa: D401
         try:
             self._ensure_not_cancelled()
-            channel_map: Dict[str, List[CalibrationSample]] = {"lwir": [], "visible": []}
+            channel_map: Dict[str, List[CalibrationSample]] = {}
             for sample in self.samples:
-                self._ensure_not_cancelled()
                 channel_map.setdefault(sample.channel, []).append(sample)
+            channel_map = ordered_channels(channel_map)
+
+            # The channels are independent: solve them in parallel.
+            with ThreadPoolExecutor(max_workers=max(1, len(channel_map))) as executor:
+                futures = {channel: executor.submit(self._solve_channel, samples)
+                           for channel, samples in channel_map.items()}
+                outcomes = {channel: future.result() for channel, future in futures.items()}
+            self._ensure_not_cancelled()
+
+            solved: Dict[str, ChannelSolve] = {}
+            skipped: Dict[str, str] = {}
+            left_out: Dict[str, str] = {}
+            for channel, counts in self.left_out.items():
+                if channel not in outcomes and any(counts.values()):  # every view left out by the caller
+                    outcomes[channel] = {"skipped": shortfall(AdmittedViews([]), pattern_size=self.pattern_size,
+                                                              left_out=counts)}
+            for channel, outcome in ordered_channels(outcomes).items():
+                if "skipped" in outcome:
+                    skipped[channel] = outcome["skipped"]
+                    log_warning(f"[calib {channel}] not solved: {outcome['skipped']}", "CALIB")
+                    continue
+                solved[channel] = ChannelSolve(outcome["calibration"], outcome["per_view_errors"],
+                                               outcome["rejected_views"])
+                text = describe_left_out(merge_left_out(outcome["left_out"], self.left_out.get(channel)),
+                                         pattern_size=self.pattern_size,
+                                         image_size=tuple(outcome["calibration"]["image_size"]))
+                if text:
+                    left_out[channel] = text
+                    log_warning(f"[calib {channel}] {text}", "CALIB")
+            if not solved:
+                reasons = "; ".join(f"{ch.upper()}: {why}" for ch, why in skipped.items()) or "no views"
+                raise RuntimeError(f"Nothing was solved ({reasons})")
 
             # One stamp for the files of this solve. updated_at (the resolver's solved_at) is its
             # time: local with UTC offset (provenance.now_iso).
-            solve_stamp = stamp(ORIGIN_SWEEP_INTRINSIC)
-            calibration_payload: Dict[str, Any] = {
-                "# source": f"Calibration computed for {self.dataset_path.name}",
-                "dataset": self.dataset_path.name,
-                "dataset_path": str(self.dataset_path),
-                "pattern_size": list(self.pattern_size),
-                "updated_at": solve_stamp["at"],
-                "channels": {},
-            }
-            errors_payload: Dict[str, Any] = {
-                "# source": f"Calibration errors cache for {self.dataset_path.name}",
-                "dataset": self.dataset_path.name,
-                "updated_at": solve_stamp["at"],
-                "channels": {},
-            }
-
-            # Parallelize LWIR and Visible calibration (they are independent)
-            channels_to_solve = [(ch, samples) for ch, samples in channel_map.items() if samples]
-            if len(channels_to_solve) >= 2:
-                # Run both channels in parallel
-                with ThreadPoolExecutor(max_workers=2) as executor:
-                    futures = {
-                        executor.submit(self._channel_payload, samples): channel
-                        for channel, samples in channels_to_solve
-                    }
-                    for future in as_completed(futures):
-                        self._ensure_not_cancelled()
-                        channel = futures[future]
-                        try:
-                            solved = future.result()
-                            if solved:
-                                calibration_payload["channels"][channel] = solved["calibration"]
-                                errors_payload["channels"][channel] = {
-                                    "per_view_errors": solved["per_view_errors"],
-                                    "reprojection_error": solved["calibration"]["reprojection_error"],
-                                    "rejected_views": solved.get("rejected_views", []),
-                                }
-                        except Exception as exc:  # noqa: BLE001
-                            # Channel failed; continue with the other, but log so a
-                            # channel silently missing from the output is diagnosable.
-                            log_warning(f"Calibration channel '{channel}' failed: {exc}", "CALIB")
-            else:
-                # Single channel - run sequentially
-                for channel, channel_samples in channels_to_solve:
-                    self._ensure_not_cancelled()
-                    solved = self._channel_payload(channel_samples)
-                    if solved:
-                        calibration_payload["channels"][channel] = solved["calibration"]
-                        errors_payload["channels"][channel] = {
-                            "per_view_errors": solved["per_view_errors"],
-                            "reprojection_error": solved["calibration"]["reprojection_error"],
-                            "rejected_views": solved.get("rejected_views", []),
-                        }
-
-            if not calibration_payload["channels"]:
-                raise RuntimeError("Not enough samples to solve calibration")
-
-            config = get_config()
-
-            # Save clean calibration file (exportable)
-            output_path = self.dataset_path / config.calibration_intrinsic_filename
-            final_payload: Dict[str, Any] = {}
-            if output_path.exists():
-                self._ensure_not_cancelled()
-                final_payload = load_yaml(output_path) or {}
-                self._ensure_not_cancelled()
-            final_payload["channels"] = calibration_payload["channels"]
-            final_payload["pattern_size"] = calibration_payload["pattern_size"]
-            final_payload["updated_at"] = calibration_payload["updated_at"]
-            final_payload["provenance"] = solve_stamp
-            if config.chessboard_square_size_mm > 0:
-                final_payload["square_size"] = {
-                    "value": config.chessboard_square_size_mm,
-                    "unit": "mm",
-                }
-            self._ensure_not_cancelled()
-            save_yaml(output_path, final_payload, sort_keys=False)
-
-            # Pre-compute and cache report data (quads + poses for plot charts)
-            try:
-                from backend.services.calibration.calibration_report_cache import build_report_cache
-                build_report_cache(
-                    dataset_path=self.dataset_path,
-                    matrices={ch: v for ch, v in final_payload.get("channels", {}).items()},
-                    file_metadata=final_payload,
-                )
-            except Exception as exc:  # noqa: BLE001
-                # Report cache is a non-essential chart pre-compute; the calibration
-                # itself already succeeded and was saved.
-                log_debug(f"Report cache pre-compute failed (non-fatal): {exc}", "CALIB")
-
-            # Save errors to separate cache file (hidden)
-            errors_path = self.dataset_path / config.calibration_errors_filename
-            self._ensure_not_cancelled()
-            save_yaml(errors_path, errors_payload, sort_keys=False)
-
-            # Return combined payload for GUI with per_view_errors for reproj display
-            result_payload = dict(final_payload)
-            result_payload["file_path"] = str(output_path)
-            # Inject per_view_errors + rejected_views back into channels for GUI consumption
-            for channel, err_data in errors_payload["channels"].items():
-                if channel in result_payload["channels"]:
-                    result_payload["channels"][channel]["per_view_errors"] = err_data["per_view_errors"]
-                    result_payload["channels"][channel]["rejected_views"] = err_data.get("rejected_views", [])
+            result = save_intrinsic_solve(
+                self.dataset_path,
+                pattern_size=self.pattern_size,
+                solved=solved,
+                solve_stamp=stamp(ORIGIN_SWEEP_INTRINSIC),
+                workspace_root=self.workspace_root,
+                square_size_mm=self.square_size_mm,
+                check_cancel=self._ensure_not_cancelled,
+            )
+            result[RESULT_SKIPPED] = skipped
+            result[RESULT_LEFT_OUT] = left_out
 
             try:
-                self.signals.completed.emit(result_payload)
+                self.signals.completed.emit(result)
             except RuntimeError:
                 # Signals object may be deleted if GUI closed
                 pass
@@ -341,7 +301,13 @@ class CalibrationSolver(QObject):
         self.thread_pool = thread_pool or QThreadPool.globalInstance()
         self._active_task: Optional[_CalibrationSolverTask] = None
 
-    def solve(self, samples: Iterable[CalibrationSample]) -> bool:
+    def solve(self, samples: Iterable[CalibrationSample], *,
+              left_out: Optional[Mapping[str, Mapping[str, int]]] = None,
+              square_size_mm: Optional[float] = None) -> bool:
+        """Start solving ``samples`` in the background; False (and calibrationFailed) when it
+        cannot start. ``left_out``: views the caller left out per channel and reason, reported
+        with the result. ``square_size_mm``: the chessboard square side the person confirmed,
+        recorded in the file (None: the size of the chain)."""
         dataset_path = self.session.dataset_path
         if not dataset_path:
             self.calibrationFailed.emit("Dataset path is not available")
@@ -353,7 +319,10 @@ class CalibrationSolver(QObject):
         if not sample_list:
             self.calibrationFailed.emit("No calibration samples available")
             return False
-        task = _CalibrationSolverTask(dataset_path, self.pattern_size, sample_list)
+        loaded = self.session.loaded_calibration
+        task = _CalibrationSolverTask(dataset_path, self.pattern_size, sample_list, left_out=left_out,
+                                      workspace_root=loaded.resolution.workspace_root if loaded else None,
+                                      square_size_mm=square_size_mm)
         task.signals.completed.connect(self._handle_task_completed)
         task.signals.failed.connect(self._handle_task_failed)
         task.signals.progress.connect(self.calibrationProgress)

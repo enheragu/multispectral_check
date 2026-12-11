@@ -1,14 +1,17 @@
 """Stereo calibration solver to recover the rigid transform between LWIR and visible cameras.
 
-Runs a background task that aggregates per-pair chessboard samples, computes extrinsics, and persists
-results back into the dataset calibration file with detailed per-pair errors.
+Runs a background task on the pairs (CalibrationExtrinsicSample, calibration_views) with the
+intrinsics fixed: the one view rule admits the pairs (admit_pairs: known sizes, the pattern's
+corner count, finite values, each channel at the size its intrinsics were solved for), the
+robust loop drops outlier pairs, and calibration_store.save_stereo_solve writes the extrinsic
+file and the ``stereo`` section of the errors cache together, after the last cancel check. A
+result with a value that is not a finite number is never saved.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -16,22 +19,17 @@ from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 
 from backend.services.calibration.calibration_entries import ORIGIN_SWEEP_STEREO
 from backend.services.calibration.calibration_resolver import CalibrationSource
+from backend.services.calibration.calibration_store import RESULT_LEFT_OUT, SolveCancelled, save_stereo_solve
+from backend.services.calibration.calibration_views import (CalibrationExtrinsicSample, admit_pairs,
+                                                            describe_left_out, merge_left_out, shortfall)
 from backend.services.calibration.outlier_rejection import compute_reject_threshold, unreliable_reason
 from backend.services.dataset_session import DatasetSession
 from common.log_utils import log_info, log_warning
 from common.provenance import stamp
 from common.ui_messages import calibration_source_text
-from common.yaml_utils import load_yaml, save_yaml
 from config import get_config
 
-
-@dataclass(frozen=True)
-class CalibrationExtrinsicSample:
-    base: str
-    lwir_path: Path
-    visible_path: Path
-    lwir_corners: Sequence[List[float]]
-    visible_corners: Sequence[List[float]]
+__all__ = ["CalibrationExtrinsicSample", "CalibrationExtrinsicSolver"]
 
 
 class _ExtrinsicTaskSignals(QObject):
@@ -53,14 +51,18 @@ class _CalibrationExtrinsicTask(QRunnable):
         visible_intrinsic: dict,
         *,
         intrinsic_ref: Dict[str, Any],
+        left_out: Optional[Mapping[str, int]] = None,
     ) -> None:
         """``intrinsic_ref`` ({file, solved_at, sha256}, CalibrationFileRef.record) names the
         intrinsic file the intrinsics come from; the extrinsic file records it, so the resolver
-        can tell when the intrinsics change afterwards (extrinsic_stale)."""
+        can tell when the intrinsics change afterwards (extrinsic_stale). ``left_out``: pairs the
+        caller already left out per reason (LEFT_OUT_*), reported with the solve's own."""
         super().__init__()
         self.dataset_path = dataset_path
         self.pattern_size = pattern_size
         self.samples = samples
+        self.left_out = dict(left_out or {})
+        self._pairs_left_out: Dict[str, int] = {}
         self.lwir_intrinsic = lwir_intrinsic
         self.visible_intrinsic = visible_intrinsic
         self.intrinsic_ref = dict(intrinsic_ref)
@@ -72,7 +74,7 @@ class _CalibrationExtrinsicTask(QRunnable):
 
     def _ensure_not_cancelled(self) -> None:
         if self._cancel_event.is_set():
-            raise RuntimeError("Extrinsic solve cancelled")
+            raise SolveCancelled("Extrinsic solve cancelled")
 
     def _object_points(self) -> Any:
         cols, rows = self.pattern_size
@@ -80,7 +82,7 @@ class _CalibrationExtrinsicTask(QRunnable):
         objp[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2)
         return objp
 
-    def _normalized_to_pixels(self, corners: Sequence[List[float]], width: int, height: int) -> Any:
+    def _normalized_to_pixels(self, corners: Sequence[Sequence[float]], width: int, height: int) -> Any:
         return np.array(
             [[float(pt[0]) * width, float(pt[1]) * height] for pt in corners],
             dtype=np.float32,
@@ -94,17 +96,16 @@ class _CalibrationExtrinsicTask(QRunnable):
         return None
 
     def _prepare_samples(self) -> Tuple[List[Any], List[Any], List[Any], List[CalibrationExtrinsicSample], Tuple[int, int]]:
-        """Prepare calibration samples using corners from cache (no image loading needed).
+        """The pixel points of the pairs admit_pairs admits (no image is loaded).
 
-        Returns the per-pair object/image points alongside the list of samples that
-        produced them (aligned by index, so a skipped sample does not desync later
-        per-pair bookkeeping).
+        Each channel's corners are scaled by their own image size, which the rule requires to
+        be the one that channel's intrinsics were solved for. Returns the per-pair object/image
+        points alongside the pairs that produced them (aligned by index) and the visible image
+        size. Raises RuntimeError with fewer than MIN_VIEWS pairs.
         """
         self._ensure_not_cancelled()
         obj_pattern = self._object_points()
-        expected = obj_pattern.shape[0]
 
-        # Get image sizes from intrinsic calibration (no need to load images!)
         lwir_size = self._extract_image_size(self.lwir_intrinsic)
         visible_size = self._extract_image_size(self.visible_intrinsic)
         if not lwir_size or not visible_size:
@@ -112,33 +113,20 @@ class _CalibrationExtrinsicTask(QRunnable):
                 "Could not determine image sizes from intrinsic calibration. "
                 "Ensure calibration files contain 'image_size' field."
             )
-
-        obj_points: List[Any] = []
-        lwir_points: List[Any] = []
-        visible_points: List[Any] = []
-        valid_samples: List[CalibrationExtrinsicSample] = []
-
-        for sample in self.samples:
-            self._ensure_not_cancelled()
-            # Validate corner counts
-            if len(sample.lwir_corners) != expected or len(sample.visible_corners) != expected:
-                continue
-            obj_points.append(obj_pattern.copy())
-            lwir_points.append(
-                self._normalized_to_pixels(sample.lwir_corners, lwir_size[0], lwir_size[1])
-            )
-            visible_points.append(
-                self._normalized_to_pixels(sample.visible_corners, visible_size[0], visible_size[1])
-            )
-            valid_samples.append(sample)
-
-        image_size = visible_size
-        if len(obj_points) < 3:
+        admitted = admit_pairs(self.samples, self.pattern_size, {"lwir": lwir_size, "visible": visible_size})
+        self._pairs_left_out = admitted.left_out
+        if not admitted.enough:
             raise RuntimeError(
-                f"Could not prepare enough valid samples for extrinsic calibration ({len(obj_points)} usable). "
-                "Ensure both channels have detections with consistent corner counts."
+                "Not enough pairs for the stereo calibration: "
+                + shortfall(admitted, pattern_size=self.pattern_size, noun="pair", left_out=self.left_out)
+                + f" (the intrinsics are for LWIR {lwir_size[0]}x{lwir_size[1]} and visible "
+                f"{visible_size[0]}x{visible_size[1]} images)"
             )
-        return obj_points, lwir_points, visible_points, valid_samples, image_size
+        valid_samples: List[CalibrationExtrinsicSample] = list(admitted.views)
+        obj_points = [obj_pattern.copy() for _ in valid_samples]
+        lwir_points = [self._normalized_to_pixels(p.lwir_corners, *lwir_size) for p in valid_samples]
+        visible_points = [self._normalized_to_pixels(p.visible_corners, *visible_size) for p in valid_samples]
+        return obj_points, lwir_points, visible_points, valid_samples, visible_size
 
     def _convert_intrinsics(self, source: dict) -> Tuple[Any, Any]:
         camera = np.array(source.get("camera_matrix"), dtype=np.float64)
@@ -232,20 +220,6 @@ class _CalibrationExtrinsicTask(QRunnable):
         except cv2.error:
             return None
 
-    def _persist_results(self, payload: dict) -> dict:
-        self._ensure_not_cancelled()
-        # Save extrinsic calibration to separate file
-        config = get_config()
-        output_path = self.dataset_path / config.calibration_extrinsic_filename
-        try:
-            self._ensure_not_cancelled()
-            save_yaml(output_path, payload, sort_keys=False)
-        except OSError as exc:  # noqa: BLE001
-            raise RuntimeError(f"Could not write extrinsic calibration file: {exc}") from exc
-        payload_with_path = dict(payload)
-        payload_with_path["file_path"] = str(output_path)
-        return payload_with_path
-
     def run(self) -> None:  # noqa: D401
         try:
             self._ensure_not_cancelled()
@@ -332,6 +306,8 @@ class _CalibrationExtrinsicTask(QRunnable):
 
             if rotation is None or translation is None or essential is None or fundamental is None:
                 raise RuntimeError("Stereo calibration did not produce a solution")
+            if not all(np.isfinite(m).all() for m in (rotation, translation, essential, fundamental)):
+                raise RuntimeError("The stereo solve gave values that are not finite numbers; nothing was saved")
 
             # Per-pair diagnostics against the final transform, flagging auto-rejected pairs.
             # stereo_reproj_error is the discriminating metric; translation/rotation deltas
@@ -368,7 +344,10 @@ class _CalibrationExtrinsicTask(QRunnable):
                 e["stereo_reproj_error"] for e in per_pair_errors
                 if not e["rejected"] and isinstance(e["stereo_reproj_error"], float)
             ]
-            reproj_rms = float(np.sqrt(np.mean(np.square(kept_errs)))) if kept_errs else float(retval)
+            if not kept_errs:
+                raise RuntimeError("No kept pair has a finite stereo reprojection error (the board pose "
+                                   "could not be recovered); nothing was saved")
+            reproj_rms = float(np.sqrt(np.mean(np.square(kept_errs))))
 
             log_info(
                 f"Extrinsic calibration: {len(rejected_bases)} outlier pairs rejected, "
@@ -405,24 +384,13 @@ class _CalibrationExtrinsicTask(QRunnable):
                 calibration_payload["unreliable_reason"] = reason
                 log_warning(f"Extrinsic calibration flagged as unreliable: {reason}", "CALIB")
 
-            # Save clean extrinsic file
-            enriched = self._persist_results(calibration_payload)
-
-            # Save errors to cache file
-            errors_path = self.dataset_path / config.calibration_errors_filename
-            errors_data: Dict[str, Any] = {}
-            if errors_path.exists():
-                errors_data = load_yaml(errors_path) or {}
-            errors_data["stereo"] = {
-                "per_pair_errors": per_pair_errors,
-                "reprojection_error": reproj_rms,
-                "rejected_pairs": len(rejected_bases),
-                "updated_at": solve_stamp["at"],
-            }
-            save_yaml(errors_path, errors_data, sort_keys=False)
-
-            # Add per_pair_errors to result for GUI consumption
-            enriched["per_pair_errors"] = per_pair_errors
+            text = describe_left_out(merge_left_out(self._pairs_left_out, self.left_out),
+                                     pattern_size=self.pattern_size, noun="pair")
+            if text:
+                log_warning(f"[stereo] {text}", "CALIB")
+            enriched = save_stereo_solve(self.dataset_path, extrinsic=calibration_payload,
+                                         per_pair_errors=per_pair_errors, check_cancel=self._ensure_not_cancelled)
+            enriched[RESULT_LEFT_OUT] = {"stereo": text} if text else {}
 
             try:
                 self.signals.completed.emit(enriched)
@@ -456,7 +424,11 @@ class CalibrationExtrinsicSolver(QObject):
         self.thread_pool = thread_pool or QThreadPool.globalInstance()
         self._active_task: Optional[_CalibrationExtrinsicTask] = None
 
-    def solve(self, samples: Iterable[CalibrationExtrinsicSample]) -> bool:
+    def solve(self, samples: Iterable[CalibrationExtrinsicSample], *,
+              left_out: Optional[Mapping[str, int]] = None) -> bool:
+        """Start the stereo solve of ``samples`` in the background; False (and extrinsicFailed)
+        when it cannot start. ``left_out``: pairs the caller left out per reason, reported with
+        the result."""
         dataset_path = self.session.dataset_path
         if not dataset_path:
             self.extrinsicFailed.emit("Dataset path unavailable")
@@ -480,8 +452,8 @@ class CalibrationExtrinsicSolver(QObject):
             self.extrinsicFailed.emit("Compute individual camera matrices before running extrinsic calibration")
             return False
         sample_list = list(samples)
-        if len(sample_list) < 3:
-            self.extrinsicFailed.emit("Need at least 3 paired calibration samples for extrinsic solve")
+        if not sample_list:
+            self.extrinsicFailed.emit("No paired calibration samples for the stereo solve")
             return False
         # The intrinsics are the dataset's own (checked above), so the file sits next to the
         # extrinsic one and its name is the path relative to it.
@@ -492,6 +464,7 @@ class CalibrationExtrinsicSolver(QObject):
             lwir_intrinsic,
             visible_intrinsic,
             intrinsic_ref=resolution.intrinsic.record(),
+            left_out=left_out,
         )
         task.signals.completed.connect(self._handle_task_completed)
         task.signals.failed.connect(self._handle_task_failed)

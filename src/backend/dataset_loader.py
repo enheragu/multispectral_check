@@ -16,7 +16,7 @@ from PIL import Image
 from backend.dataset_layout import CHANNEL_DIR_NAMES, MANAGED_SUBDIRS
 from common.provenance import ORIGIN_MANUAL, stamp
 from common.reasons import reason_matches
-from common.yaml_utils import load_yaml, save_yaml
+from common.yaml_utils import YamlReadError, load_yaml, save_yaml
 from config import get_config
 
 
@@ -70,6 +70,25 @@ def _channel_base(rel_parent: Path, stem: str, channel: str) -> str:
     if stem.startswith(prefix):
         stem = stem[len(prefix):]
     return stem if rel_parent == Path(".") else str(rel_parent / stem)
+
+
+def _image_file(folder: Path, stem: str) -> Optional[Path]:
+    """The file of ``folder`` named ``stem`` plus an extension of IMAGE_EXTS (any case), or None.
+
+    The name is compared whole, never as a pattern: "100" does not match "100.5.png", and a
+    stem with glob characters ("img[1]") matches itself. When several extensions exist for
+    one stem, the first name in sorted order is taken, so the choice does not depend on the
+    order the folder is listed in.
+    """
+    try:
+        with os.scandir(folder) as entries:
+            names = sorted(entry.name for entry in entries
+                           if os.path.splitext(entry.name)[0] == stem
+                           and os.path.splitext(entry.name)[1].lower() in IMAGE_EXTS
+                           and entry.is_file())
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return folder / names[0] if names else None
 
 
 class DatasetLoader:
@@ -130,40 +149,19 @@ class DatasetLoader:
         return dict(self._missing_counts_cache)
 
     def get_image_path(self, base: str, type_dir: str) -> Optional[Path]:
+        """The image file of ``base`` in a channel, or None when it has none.
+
+        The exact inverse of list_channel_bases: the file in the base's subfolder whose name
+        is the base's last part, bare or with the "<channel>_" prefix, plus an extension of
+        IMAGE_EXTS in any case. Nothing else matches: base "100" is never "100.5.png".
+        """
         img_dir = self.lwir_dir if type_dir == "lwir" else self.vis_dir
         base_path = Path(base)
-
-        # Resolve by stem and accept extension case variants (.jpg/.JPG, etc.).
-        def _resolve_by_stem(stem_path: Path) -> Optional[Path]:
-            parent = stem_path.parent
-            if not parent.exists():
-                return None
-            pattern = f"{stem_path.name}.*"
-            for candidate in parent.glob(pattern):
-                if candidate.is_file() and candidate.suffix.lower() in IMAGE_EXTS:
-                    return candidate
-            return None
-
-        # Try relative path first (supports nested dirs)
-        resolved = _resolve_by_stem(img_dir / base_path)
-        if resolved is not None:
-            return resolved
-
-        # Try prefixed filename variants
-        prefixed_name = f"{type_dir}_{base_path.name}"
-        resolved = _resolve_by_stem(img_dir / base_path.parent / prefixed_name)
-        if resolved is not None:
-            return resolved
-
-        # Fallback to flat bare names at root
-        resolved = _resolve_by_stem(img_dir / f"{type_dir}_{base}")
-        if resolved is not None:
-            return resolved
-
-        resolved = _resolve_by_stem(img_dir / base)
-        if resolved is not None:
-            return resolved
-
+        folder = img_dir / base_path.parent
+        for stem in (base_path.name, f"{type_dir}_{base_path.name}"):
+            resolved = _image_file(folder, stem)
+            if resolved is not None:
+                return resolved
         return None
 
     def read_image(self, base: str, type_dir: str, *, gray: bool = False) -> Optional[np.ndarray]:
@@ -225,6 +223,31 @@ class DatasetLoader:
                 logger.warning("Failed to parse metadata %s: %s", yaml_path, exc)
         return None
 
+    def _companion_files(self, base: str) -> List[Tuple[str, Path]]:
+        """(companion folder, file) for each companion file of ``base``.
+
+        A companion file is named ``<base name>.<extension>`` (any extension, also a double
+        one such as ``.pcd.gz``) and sits in the base's own subfolder of the companion folder.
+        The name is compared whole, never as a glob pattern. A file that also fits a longer
+        base belongs to that base: ``100.5.npy`` goes with base ``100.5``, not with ``100``.
+        """
+        base_path = Path(base)
+        prefix = base_path.name + "."
+        longer = [other for other in self.channel_map if other.startswith(base + ".")]
+        found: List[Tuple[str, Path]] = []
+        for companion in self.companion_dirs:
+            folder = self.root_dir / companion / base_path.parent
+            if not folder.is_dir():
+                continue
+            for src in sorted(folder.iterdir()):
+                if not src.name.startswith(prefix) or not src.is_file():
+                    continue
+                as_base = (base_path.parent / src.name).as_posix()
+                if any(as_base.startswith(other + ".") for other in longer):
+                    continue
+                found.append((companion, src))
+        return found
+
     def delete_entry(self, base: str, mark: Dict[str, Any]) -> bool:
         """Move the pair of ``base`` and its companion files to to_delete/.
 
@@ -252,17 +275,11 @@ class DatasetLoader:
                     "yaml": True,
                 })
 
-        # Companion dirs: move any file whose stem matches the base (any extension)
-        base_stem = Path(base).name
-        for companion in self.companion_dirs:
-            companion_dir = self.root_dir / companion
-            for src in companion_dir.glob(f"{base_stem}.*"):
-                if not src.is_file():
-                    continue
-                destination = self._compute_to_delete_destination(src, companion)
-                if destination is None:
-                    return False
-                move_plan.append({"src": src, "dst": destination, "type": companion})
+        for companion, src in self._companion_files(base):
+            destination = self._compute_to_delete_destination(src, companion)
+            if destination is None:
+                return False
+            move_plan.append({"src": src, "dst": destination, "type": companion})
 
         if not move_plan:
             return False
@@ -349,20 +366,35 @@ class DatasetLoader:
     def count_trash_pairs(self) -> int:
         """Trashed pairs: the bases with an image of either channel in the trash (as
         restore_from_trash counts them, a missing pair included)."""
-        return len({self._trash_base(path, channel)
-                    for channel in CHANNEL_DIR_NAMES for path in self._trash_images(channel)})
+        return len(self.trash_bases())
+
+    def trash_bases(self) -> Set[str]:
+        """The bases with an image of either channel in the trash (count_trash_pairs)."""
+        return {self._trash_base(path, channel)
+                for channel in CHANNEL_DIR_NAMES for path in self._trash_images(channel)}
 
     def remove_trash_records(self) -> int:
         """After a full restore (a reset): delete the delete records and the empty folders of
-        to_delete/; return how many files are left in it.
+        to_delete/; return how many files that were not restored are left in it (images and
+        their companion files: the records kept with them are not counted).
 
         Nothing else is deleted: a file that could not be restored stays, with the record that
-        names it, so a later restore can still bring it back. to_delete/ goes only when empty.
+        names it, so a later restore can still bring it back. So does a record that cannot be
+        read, is malformed or names no file (logged): what it names cannot be told, so it may
+        be the only record of a pair still in the trash. to_delete/ goes only when empty.
         """
         reasons_dir = self.to_delete_dir / "reasons"
         if reasons_dir.is_dir():
             for record_path in list(reasons_dir.rglob("*.yaml")):
-                if any(path.is_file() for path in self._record_paths(load_yaml(record_path))):
+                try:
+                    named = self._record_paths(load_yaml(record_path, strict=True))
+                except (OSError, YamlReadError) as exc:
+                    logger.warning("Kept delete record %s: it cannot be read (%s)", record_path, exc)
+                    continue
+                if not named:
+                    logger.warning("Kept delete record %s: it names no trashed file", record_path)
+                    continue
+                if any(path.is_file() for path in named):
                     continue
                 try:
                     record_path.unlink()
@@ -371,7 +403,8 @@ class DatasetLoader:
         left = 0
         if self.to_delete_dir.is_dir():
             for current, dirs, files in os.walk(self.to_delete_dir, topdown=False):
-                left += len(files)
+                if not Path(current).is_relative_to(reasons_dir):
+                    left += len(files)
                 if not files and not os.listdir(current):
                     try:
                         os.rmdir(current)
@@ -537,10 +570,10 @@ class DatasetLoader:
 
     def _record_paths(self, payload: Any) -> List[Path]:
         """The trash files a delete record names (to_delete/<category>/.../<file>), whether or
-        not they are still there; none for a record that cannot be read."""
+        not they are still there; none for a record that cannot be read or has no file list."""
         paths: List[Path] = []
         items = payload.get("files") if isinstance(payload, dict) else None
-        for item in items or []:
+        for item in items if isinstance(items, list) else []:
             rel = item.get("path") if isinstance(item, dict) else None
             if not isinstance(rel, str):
                 continue

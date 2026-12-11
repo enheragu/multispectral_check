@@ -40,8 +40,12 @@ def unreliable_reason(rms_px: Optional[float], *, ceiling_px: float, kept: int, 
     number of them. When too few are under the ceiling, it cannot act and keeps them all, so the
     final RMS stays above the ceiling. The result is still saved (it may be better than nothing),
     but it is flagged so the report and the GUI can warn about it. `unit` is "views" or "pairs".
+    An RMS that is missing or not a finite number is never fine (the solvers do not save such a
+    result at all).
     """
-    if rms_px is None or not np.isfinite(rms_px) or rms_px <= ceiling_px:
+    if rms_px is None or not np.isfinite(rms_px):
+        return f"RMS error {rms_px} is not a finite number ({kept} {unit} kept)."
+    if rms_px <= ceiling_px:
         return None
     return (
         f"RMS error {rms_px:.2f} px is above the {ceiling_px:g} px ceiling: too few {unit} were "

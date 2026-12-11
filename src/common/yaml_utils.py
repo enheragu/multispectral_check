@@ -231,9 +231,6 @@ def save_yaml(file_path: Union[str, Path], data: Any, *, sort_keys: bool = False
     Returns:
         True if successful, False on error.
     """
-    target = Path(file_path).resolve()
-    # pid + thread id: concurrent writers of the same file never share a temp file.
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         # Serialize to string first so a failed serialization never creates the temp file.
         content = yaml.dump(
@@ -244,6 +241,34 @@ def save_yaml(file_path: Union[str, Path], data: Any, *, sort_keys: bool = False
             allow_unicode=True,
             width=5000,  # Prevent line wrapping in flow style
         )
+    except yaml.YAMLError as exc:
+        log_warning(f"Failed to write YAML to {file_path}: {exc}", "YAML")
+        return False
+    return _write_text_atomically(file_path, content)
+
+
+def copy_yaml(source: Union[str, Path], file_path: Union[str, Path]) -> bool:
+    """Copy a YAML file as it is (comments and layout kept), atomically as save_yaml writes.
+
+    For a file a person wrote and keeps editing (a label schema): its text is copied, not
+    parsed and dumped again. Returns True if it was copied; False when the source cannot be
+    read or the target cannot be written (logged), the target then left as it was.
+    """
+    try:
+        content = Path(source).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        log_warning(f"Failed to read {source} to copy it to {file_path}: {exc}", "YAML")
+        return False
+    return _write_text_atomically(file_path, content)
+
+
+def _write_text_atomically(file_path: Union[str, Path], content: str) -> bool:
+    """The one write of save_yaml and copy_yaml (see save_yaml): a hidden temp file in the
+    target's folder, fsynced, then renamed onto the target. False on error (logged)."""
+    target = Path(file_path).resolve()
+    # pid + thread id: concurrent writers of the same file never share a temp file.
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
         # Plain open(): the mode follows the umask like a direct write, whereas
         # tempfile creates 0600 files that other users of a shared drive cannot read.
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -254,7 +279,7 @@ def save_yaml(file_path: Union[str, Path], data: Any, *, sort_keys: bool = False
             _copy_mode(target, tmp_path)
         os.replace(tmp_path, target)
         return True
-    except (OSError, yaml.YAMLError) as exc:
+    except OSError as exc:
         tmp_path.unlink(missing_ok=True)
         # Single low-level write point: surfacing it covers every persistence
         # failure (cache, calibration, labels) that callers otherwise drop silently.

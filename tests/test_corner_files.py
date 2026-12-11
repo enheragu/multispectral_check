@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.services.cache_writer import write_cache_payload
 from backend.services.calibration.calibration_report_cache import (compute_report_data,
                                                                     load_report_cache,
                                                                     save_report_cache)
@@ -22,7 +23,8 @@ from config import get_config
 from viewer_harness import isolate_app_home, make_dataset
 
 PATTERN = (7, 7)
-KEY = ("intrinsic-sha256", None)  # calibration_report_cache.cache_key of an intrinsic-only calibration
+# calibration_report_cache.cache_key of an intrinsic-only calibration (with its corner files' digest)
+KEY = ("intrinsic-sha256", None, "corner-files-digest")
 
 
 @pytest.fixture
@@ -95,6 +97,8 @@ def test_collection_corners_go_to_the_resolved_child(tmp_path, home):
     assert reopened.load_collection(col)
     assert reopened.get_corners("a/b/seq1/y") == _corners()
     reopened.delete_corners("a/b/seq1/y")
+    assert (col / "a" / "b" / calib / "seq1" / "y.yaml").exists()  # it goes with the save
+    reopened.distribute_to_children()
     assert not (col / "a" / "b" / calib / "seq1" / "y.yaml").exists()
 
 
@@ -103,7 +107,7 @@ def test_nested_corner_file_makes_a_calibration_candidate(tmp_path, home):
     session = DatasetSession()
     assert session.load(ds)
     session.set_corners("seq1/b2", _corners())
-    session.snapshot_cache_payload()
+    write_cache_payload(session.snapshot_cache_payload())  # the corner file follows the save
     assert (ds / get_config().calibration_corners_dir / "seq1" / "b2.yaml").is_file()
 
     reopened = DatasetSession()

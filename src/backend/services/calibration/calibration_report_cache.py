@@ -2,15 +2,20 @@
 
 compute_report_data reads the corner files under a calibration's source folder and writes
 nothing. The cache file (calibration_report_cache_filename in that folder) keeps the result
-between opens, keyed by the sha256 of the calibration files (cache_key), so a new solve
-makes it stale. report_data decides which one a report uses: only a calibration of the
+between opens, keyed by everything it is computed from (cache_key): the sha256 of the
+calibration files and a digest of the corner files (corner_files_digest: their names, inodes,
+sizes and modification times). A new solve, or a corner file added, re-detected, deleted or
+moved to the trash, makes it stale. The outlier flags are not part of the key: the charts
+show every corner file. report_data decides which one a report uses: only a calibration of the
 dataset's own (OWN) builds and saves the cache; an inherited one uses its source's cache
 when it is fresh and otherwise computes in memory, so a report never writes into another
 dataset.
 """
 from __future__ import annotations
 
+import hashlib
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,24 +25,55 @@ import numpy as np
 from backend.dataset_layout import namespaced_base
 from backend.services.calibration.calibration_resolver import (CalibrationResolution, CalibrationSource,
                                                                LoadedCalibration, resolve_calibration)
-from backend.services.calibration_corners_io import load_corners_for_dataset
+from backend.services.calibration_corners_io import (get_corners_file, list_images_with_corners,
+                                                     load_corners_for_dataset)
 from backend.services.collection import open_datasets
 from common.log_utils import log_info, log_warning
-from common.yaml_utils import load_yaml, save_yaml
+from common.yaml_utils import file_stamp, load_yaml, save_yaml
 from config import get_config
 
-# (intrinsic sha256, extrinsic sha256) of the calibration a report charts; None for a missing file.
-CacheKey = Tuple[Optional[str], Optional[str]]
+# (intrinsic sha256, extrinsic sha256, corner files digest) of what a report charts; None for a
+# missing calibration file, or for corner files that cannot be listed.
+CacheKey = Tuple[Optional[str], Optional[str], Optional[str]]
+
+
+@dataclass(frozen=True)
+class PreparedReport:
+    """Report data computed for a calibration not written yet, and the corner files it read."""
+
+    corners_digest: Optional[str]
+    data: Dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def cache_key(resolution: CalibrationResolution) -> CacheKey:
-    """The cache key of a resolution: the sha256 of its intrinsic and extrinsic files."""
+def corner_files_digest(source_dir: Path) -> Optional[str]:
+    """A digest of the corner files compute_report_data reads under ``source_dir``: their
+    names, inodes, sizes and modification times (a stat each, no file is read). Any corner file
+    added, rewritten or removed changes it; None when the folder cannot be listed."""
+    entries: List[str] = []
+    try:
+        for ref in open_datasets(source_dir):
+            for base in list_images_with_corners(ref.path):
+                stamp = file_stamp(get_corners_file(ref.path, base))
+                if stamp is not None:
+                    entries.append(f"{ref.key}\t{base}\t{stamp}")
+    except Exception as exc:  # noqa: BLE001
+        log_warning(f"Calibration report: cannot list the corner files under {source_dir}: {exc}", "CALIB")
+        return None
+    return hashlib.sha256("\n".join(sorted(entries)).encode("utf-8")).hexdigest()
+
+
+def cache_key(resolution: CalibrationResolution, corners_digest: Optional[str] = None) -> CacheKey:
+    """The cache key of a resolution: the sha256 of its intrinsic and extrinsic files and the
+    digest of its source's corner files (``corners_digest`` when taken already, else now)."""
+    if corners_digest is None and resolution.source_dir is not None:
+        corners_digest = corner_files_digest(resolution.source_dir)
     return (resolution.intrinsic.sha256 if resolution.intrinsic else None,
-            resolution.extrinsic.sha256 if resolution.extrinsic else None)
+            resolution.extrinsic.sha256 if resolution.extrinsic else None,
+            corners_digest)
 
 
 def compute_report_data(
@@ -91,7 +127,7 @@ def compute_report_data(
 
 def save_report_cache(source_dir: Path, key: CacheKey, data: Dict[str, Any]) -> None:
     """Write ``data`` as the report cache of ``source_dir`` under ``key``; a failure is logged."""
-    cache = {"intrinsic_sha256": key[0], "extrinsic_sha256": key[1], **data}
+    cache = {"intrinsic_sha256": key[0], "extrinsic_sha256": key[1], "corner_files_digest": key[2], **data}
     if not save_yaml(source_dir / get_config().calibration_report_cache_filename, cache, sort_keys=False):
         log_warning(f"Calibration report cache: cannot write it in {source_dir}", "CALIB")
 
@@ -105,7 +141,9 @@ def load_report_cache(source_dir: Path, key: CacheKey) -> Optional[Dict[str, Any
     if not cache_path.exists():
         return None
     data = load_yaml(cache_path)
-    if not data or (data.get("intrinsic_sha256"), data.get("extrinsic_sha256")) != key:
+    if not data or key[2] is None:
+        return None
+    if (data.get("intrinsic_sha256"), data.get("extrinsic_sha256"), data.get("corner_files_digest")) != key:
         return None
     return data
 
@@ -134,25 +172,46 @@ def report_data(loaded: LoadedCalibration) -> Optional[Dict[str, Any]]:
     return data
 
 
+def prepare_report_cache(
+    dataset_path: Path,
+    matrices: Dict[str, Any],
+    file_metadata: Dict[str, Any],
+) -> Optional[PreparedReport]:
+    """The report data of a calibration about to be written in ``dataset_path`` (the slow part,
+    so a solve does it before it writes anything); None without corner files. Writes nothing.
+
+    ``matrices`` and ``file_metadata`` are what the solve will write. The corner files are
+    digested before they are read, so a change while computing leaves the cache stale.
+    """
+    digest = corner_files_digest(dataset_path)
+    data = compute_report_data(dataset_path, matrices, file_metadata)
+    return PreparedReport(digest, data) if data is not None else None
+
+
+def save_prepared_report(dataset_path: Path, prepared: PreparedReport,
+                         workspace_root: Optional[Path] = None) -> None:
+    """Save ``prepared`` as the report cache of ``dataset_path``, keyed by the calibration files
+    now in it; a folder without its own usable calibration is logged and gets no cache."""
+    resolution = resolve_calibration(dataset_path, workspace_root)
+    if resolution.source is not CalibrationSource.OWN or resolution.broken:
+        log_warning(f"Calibration report cache: {dataset_path} has no usable calibration of its own "
+                    f"({resolution.problem or resolution.source.value})", "CALIB")
+        return
+    save_report_cache(dataset_path, cache_key(resolution, prepared.corners_digest), prepared.data)
+
+
 def build_report_cache(
     dataset_path: Path,
     matrices: Dict[str, Any],
     file_metadata: Dict[str, Any],
 ) -> None:
-    """Compute and save the report cache of a calibration just solved in ``dataset_path``.
-
-    For the calibration solver: ``matrices`` and ``file_metadata`` are what it wrote. The key
-    is that of the folder's own calibration files; a folder without them (or with broken ones)
-    is logged and gets no cache. Never raises for a missing or unreadable corner file.
+    """Compute and save the report cache of the calibration written in ``dataset_path``
+    (prepare_report_cache, then save_prepared_report). Never raises for a missing or
+    unreadable corner file.
     """
-    resolution = resolve_calibration(dataset_path)
-    if resolution.source is not CalibrationSource.OWN or resolution.broken:
-        log_warning(f"Calibration report cache: {dataset_path} has no usable calibration of its own "
-                    f"({resolution.problem or resolution.source.value})", "CALIB")
-        return
-    data = compute_report_data(dataset_path, matrices, file_metadata)
-    if data is not None:
-        save_report_cache(dataset_path, cache_key(resolution), data)
+    prepared = prepare_report_cache(dataset_path, matrices, file_metadata)
+    if prepared is not None:
+        save_prepared_report(dataset_path, prepared)
 
 
 # ---------------------------------------------------------------------------

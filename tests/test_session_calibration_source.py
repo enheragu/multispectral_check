@@ -26,6 +26,7 @@ import viewer_harness as vh
 from backend.services.calibration.calibration_extrinsic_solver import (CalibrationExtrinsicSample,
                                                                        CalibrationExtrinsicSolver)
 from backend.services.calibration.calibration_resolver import CalibrationReadError, CalibrationSource
+from backend.services.calibration.calibration_views import AdmittedViews
 from backend.services.dataset_session import DatasetSession
 from backend.services.workspace_config import WorkspaceConfigService
 from common.yaml_utils import load_yaml, save_yaml
@@ -286,8 +287,7 @@ def test_an_extrinsic_solve_on_intrinsics_it_does_not_own_is_refused_and_writes_
     failures = []
     solver.extrinsicFailed.connect(failures.append)
     corners = [[0.1, 0.1]] * 54
-    samples = [CalibrationExtrinsicSample(b, ds / "lwir" / f"{b}.png", ds / "visible" / f"{b}.png",
-                                          corners, corners) for b in BASES]
+    samples = [CalibrationExtrinsicSample(b, corners, corners, (8, 8), (8, 8)) for b in BASES]
 
     assert solver.solve(samples) is False
 
@@ -312,7 +312,7 @@ def _intrinsic_solve_detail(view, monkeypatch) -> str:
     asked = {}
     monkeypatch.setattr(view, "_ask_view_cap",
                         lambda *args, **kwargs: asked.update(kwargs) or (False, None))
-    view._ask_calibration_view_cap({"lwir": 3, "visible": 3})
+    view._ask_calibration_view_cap({channel: AdmittedViews([None] * 3) for channel in ("lwir", "visible")})
     return asked["detail"]
 
 

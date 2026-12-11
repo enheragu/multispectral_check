@@ -7,12 +7,14 @@ visualization.
 from __future__ import annotations
 
 import math
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Union
 
 import cv2
 import numpy as np
 from PyQt6.QtGui import QPixmap, QImage
 
+from backend.services.export.image_pipeline import max_overlap_crop, resize_patch, undistorted_valid_rect
+from backend.services.labels.bbox_transform import undistorted_to_rectified_view
 from common.log_utils import log_debug, log_warning
 
 
@@ -31,7 +33,9 @@ class AlignmentTransform:
         vis_matrix: 2x3 affine transformation matrix for visible image
         vis_matrix_inv: Inverse transformation (output → original visible)
         lwir_offset: (x, y) offset of LWIR image in output
-        lwir_scale: Scale factor applied to LWIR image
+        lwir_scale: (x, y) scale factors applied to the LWIR image; a single number is
+            the same factor on both axes (Max overlap resizes the LWIR crop to the visible
+            one, which needs not keep its aspect ratio)
         output_size: (width, height) of the output images
         fov_corners_out: FOV corners in output coordinates (4x2 array)
         homography: Optional 3x3 homography matrix for LWIR→Visible mapping
@@ -45,7 +49,7 @@ class AlignmentTransform:
         self,
         vis_matrix: Any,
         lwir_offset: Tuple[int, int],
-        lwir_scale: float,
+        lwir_scale: Union[float, Tuple[float, float]],
         output_size: Tuple[int, int],
         fov_corners_out: Any,
         lwir_crop_offset: Tuple[int, int] = (0, 0),
@@ -57,7 +61,9 @@ class AlignmentTransform:
     ):
         self.vis_matrix = vis_matrix
         self.lwir_offset = lwir_offset
-        self.lwir_scale = lwir_scale
+        self.lwir_scale: Tuple[float, float] = (
+            (float(lwir_scale), float(lwir_scale)) if isinstance(lwir_scale, (int, float))
+            else (float(lwir_scale[0]), float(lwir_scale[1])))
         self.output_size = output_size
         self.fov_corners_out = fov_corners_out
         self.lwir_crop_offset = lwir_crop_offset
@@ -152,8 +158,8 @@ class AlignmentTransform:
 
         # For cropped coords: just scale and translate (crop offset already applied)
         transformed = pts.copy()
-        transformed[:, 0] = pts[:, 0] * self.lwir_scale + self.lwir_offset[0]
-        transformed[:, 1] = pts[:, 1] * self.lwir_scale + self.lwir_offset[1]
+        transformed[:, 0] = pts[:, 0] * self.lwir_scale[0] + self.lwir_offset[0]
+        transformed[:, 1] = pts[:, 1] * self.lwir_scale[1] + self.lwir_offset[1]
 
         return transformed
 
@@ -180,15 +186,15 @@ class AlignmentTransform:
         # 2. Multiply by lwir_scale (cropped image is scaled to output)
         # 3. Add lwir_offset (position of scaled LWIR in output canvas)
         transformed = pts.copy()
-        transformed[:, 0] = (pts[:, 0] - self.lwir_crop_offset[0]) * self.lwir_scale + self.lwir_offset[0]
-        transformed[:, 1] = (pts[:, 1] - self.lwir_crop_offset[1]) * self.lwir_scale + self.lwir_offset[1]
+        transformed[:, 0] = (pts[:, 0] - self.lwir_crop_offset[0]) * self.lwir_scale[0] + self.lwir_offset[0]
+        transformed[:, 1] = (pts[:, 1] - self.lwir_crop_offset[1]) * self.lwir_scale[1] + self.lwir_offset[1]
 
         # Log first point transformation for debugging
         if len(pts) > 0:
             log_debug(
                 f"transform_lwir_points_from_original: ({pts[0,0]:.1f},{pts[0,1]:.1f}) -> "
                 f"({transformed[0,0]:.1f},{transformed[0,1]:.1f}) "
-                f"[crop_off={self.lwir_crop_offset}, scale={self.lwir_scale:.3f}, off={self.lwir_offset}]",
+                f"[crop_off={self.lwir_crop_offset}, scale={self.lwir_scale}, off={self.lwir_offset}]",
                 "ALIGN"
             )
 
@@ -209,8 +215,8 @@ class AlignmentTransform:
 
         # Inverse: subtract offset, divide by scale, add crop offset
         transformed = pts.copy()
-        transformed[:, 0] = (pts[:, 0] - self.lwir_offset[0]) / self.lwir_scale + self.lwir_crop_offset[0]
-        transformed[:, 1] = (pts[:, 1] - self.lwir_offset[1]) / self.lwir_scale + self.lwir_crop_offset[1]
+        transformed[:, 0] = (pts[:, 0] - self.lwir_offset[0]) / self.lwir_scale[0] + self.lwir_crop_offset[0]
+        transformed[:, 1] = (pts[:, 1] - self.lwir_offset[1]) / self.lwir_scale[1] + self.lwir_crop_offset[1]
 
         return transformed
 
@@ -967,13 +973,18 @@ def align_max_overlap(
     homography: Any,
     lwir_calib_size: Tuple[int, int],
     vis_calib_size: Tuple[int, int],
+    rectified_with: Optional[Dict[str, Tuple[Any, Any]]] = None,
 ) -> Tuple[QPixmap, QPixmap, Optional[AlignmentTransform]]:
-    """Align images showing only the maximum overlap area with NO green padding.
+    """Crop both images to the region the two cameras share: the crop the export's FOV
+    alignment keeps (image_pipeline.max_overlap_crop), with NO padding.
 
-    This mode crops both images to show exactly the overlapping region:
-    - FOV Focus = LWIR valid region projected to visible
-    - Max Overlap = intersection of FOV Focus with visible image bounds
-    - Both images are cropped to this region, no padding
+    The crop is computed where the export computes it: in the raw images, or with
+    ``rectified_with`` in the undistorted images that keep the camera matrix, over each
+    one's valid area (image_pipeline.undistorted_valid_rect). It is then placed on the
+    images shown, which the rectified view undistorts keeping the whole raw image
+    (bbox_transform.undistorted_to_rectified_view). The visible crop is shown at its size
+    and the LWIR crop resized to it on each axis (the export's "upsample to largest");
+    the transform scales LWIR points by the same two factors.
 
     Args:
         lwir_pixmap: LWIR camera pixmap
@@ -981,149 +992,69 @@ def align_max_overlap(
         homography: Homography matrix (LWIR→Visible mapping)
         lwir_calib_size: LWIR calibration size (width, height)
         vis_calib_size: Visible calibration size (width, height)
+        rectified_with: The (camera matrix, distortion) each channel's image was undistorted
+            with (the rectified view); None for the raw images.
 
     Returns:
-        Tuple of (aligned_lwir, aligned_vis, transform)
+        Tuple of (aligned_lwir, aligned_vis, transform); the pixmaps unchanged and no
+        transform (logged) when the views do not overlap or OpenCV fails on the calibration.
     """
     if homography is None:
         return (lwir_pixmap, vis_pixmap, None)
+    lwir_arr = _pixmap_to_array(lwir_pixmap)
+    vis_arr = _pixmap_to_array(vis_pixmap)
+    if lwir_arr is None or vis_arr is None:
+        return (lwir_pixmap, vis_pixmap, None)
+    calib_sizes = {"lwir": tuple(lwir_calib_size), "visible": tuple(vis_calib_size)}
+    shown_sizes = {"lwir": (lwir_arr.shape[1], lwir_arr.shape[0]), "visible": (vis_arr.shape[1], vis_arr.shape[0])}
+
+    def _valid(channel: str) -> Tuple[int, int, int, int]:
+        if rectified_with is None:
+            return (0, 0, *calib_sizes[channel])
+        return undistorted_valid_rect(*rectified_with[channel], calib_sizes[channel])
+
+    def _shown_rect(channel: str, rect: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+        """A rect of the export's frame -> whole pixels of the image shown."""
+        x, y, w, h = rect
+        corners = np.array([[x, y], [x + w, y + h]], dtype=np.float64)
+        if rectified_with is None:
+            corners = corners * np.divide(shown_sizes[channel], calib_sizes[channel])
+        else:
+            corners = undistorted_to_rectified_view(*rectified_with[channel], shown_sizes[channel], corners)
+        (x1, y1), (x2, y2) = np.clip(np.rint(corners), 0, shown_sizes[channel]).astype(int)
+        return int(x1), int(y1), int(x2 - x1), int(y2 - y1)
 
     try:
-        # Convert to arrays
-        lwir_arr = _pixmap_to_array(lwir_pixmap)
-        vis_arr = _pixmap_to_array(vis_pixmap)
-
-        if lwir_arr is None or vis_arr is None:
-            return (lwir_pixmap, vis_pixmap, None)
-
-        # === LWIR: Crop black borders to get valid region ===
-        lwir_cropped, crop_rect = _crop_black_borders(lwir_arr)
-        lwir_h, lwir_w = lwir_cropped.shape[:2]
-
-        log_debug(f"align_max_overlap: LWIR cropped {lwir_w}x{lwir_h}", "ALIGN")
-
-        # Get display sizes
-        vis_h, vis_w = vis_arr.shape[:2]
-
-        fov_corners_display = _project_lwir_fov_to_display(
-            homography, lwir_calib_size, vis_calib_size, vis_w, vis_h
-        )
-
-        # FOV Focus bounding box
-        fov_x1 = int(fov_corners_display[:, 0].min())
-        fov_y1 = int(fov_corners_display[:, 1].min())
-        fov_x2 = int(fov_corners_display[:, 0].max())
-        fov_y2 = int(fov_corners_display[:, 1].max())
-
-        # Max Overlap = intersection of FOV Focus with visible image bounds
-        crop_x1 = max(0, fov_x1)
-        crop_y1 = max(0, fov_y1)
-        crop_x2 = min(vis_w, fov_x2)
-        crop_y2 = min(vis_h, fov_y2)
-
-        overlap_w = crop_x2 - crop_x1
-        overlap_h = crop_y2 - crop_y1
-
-        if overlap_w <= 0 or overlap_h <= 0:
-            log_warning("align_max_overlap: no valid overlap region", "ALIGN")
-            return (lwir_pixmap, vis_pixmap, None)
-
-        # FOV dimensions in visible display space
-        fov_w = fov_x2 - fov_x1
-        fov_h = fov_y2 - fov_y1
-
-        if fov_w <= 0 or fov_h <= 0:
-            log_warning("align_max_overlap: invalid FOV dimensions", "ALIGN")
-            return (lwir_pixmap, vis_pixmap, None)
-
-        # Calculate how much of the FOV is clipped by image bounds
-        # These are fractions (0.0 = no clip, 1.0 = fully clipped)
-        clip_left = (crop_x1 - fov_x1) / fov_w  # How much is clipped on left
-        clip_top = (crop_y1 - fov_y1) / fov_h   # How much is clipped on top
-        clip_right = (fov_x2 - crop_x2) / fov_w  # How much is clipped on right
-        clip_bottom = (fov_y2 - crop_y2) / fov_h  # How much is clipped on bottom
-
-        # Calculate the corresponding crop region in LWIR
-        # The FOV represents the full lwir_cropped, so we need to crop the same fractions
-        lwir_crop_x1 = int(clip_left * lwir_w)
-        lwir_crop_y1 = int(clip_top * lwir_h)
-        lwir_crop_x2 = int(lwir_w - clip_right * lwir_w)
-        lwir_crop_y2 = int(lwir_h - clip_bottom * lwir_h)
-
-        # Ensure valid bounds
-        lwir_crop_x1 = max(0, lwir_crop_x1)
-        lwir_crop_y1 = max(0, lwir_crop_y1)
-        lwir_crop_x2 = min(lwir_w, lwir_crop_x2)
-        lwir_crop_y2 = min(lwir_h, lwir_crop_y2)
-
-        lwir_visible_w = lwir_crop_x2 - lwir_crop_x1
-        lwir_visible_h = lwir_crop_y2 - lwir_crop_y1
-
-        if lwir_visible_w <= 0 or lwir_visible_h <= 0:
-            log_warning("align_max_overlap: no visible LWIR region after crop", "ALIGN")
-            return (lwir_pixmap, vis_pixmap, None)
-
-        # Crop LWIR to only the visible portion
-        lwir_visible = lwir_cropped[lwir_crop_y1:lwir_crop_y2, lwir_crop_x1:lwir_crop_x2]
-
-
-        # Output size: use the visible overlap dimensions, both images will match
-        out_w = overlap_w
-        out_h = overlap_h
-
-        log_debug(f"align_max_overlap: FOV ({fov_x1},{fov_y1})-({fov_x2},{fov_y2})", "ALIGN")
-        log_debug(f"align_max_overlap: LWIR visible crop ({lwir_crop_x1},{lwir_crop_y1})-({lwir_crop_x2},{lwir_crop_y2})", "ALIGN")
-        log_debug(f"align_max_overlap: Max Overlap ({crop_x1},{crop_y1}) {out_w}x{out_h}", "ALIGN")
-
-        # === VISIBLE: Crop to max overlap region ===
-        vis_result = vis_arr[crop_y1:crop_y2, crop_x1:crop_x2].copy()
-
-        # === LWIR: Scale the cropped visible portion to match visible output size ===
-        lwir_result = cv2.resize(lwir_visible, (out_w, out_h), interpolation=cv2.INTER_AREA)
-
-        # Calculate effective scale for transform
-        uniform_scale = out_w / lwir_visible_w if lwir_visible_w > 0 else 1.0
-
-        # Draw "Max Overlap" text on both images
-        cv2.putText(
-            vis_result, "Max Overlap",
-            (5, 25),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2
-        )
-        cv2.putText(
-            lwir_result, "Max Overlap",
-            (5, 25),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2
-        )
-
-        # Create transform object with uniform scale
-        # lwir_crop_offset now includes both the black border crop AND the visible crop
-        total_lwir_offset_x = crop_rect[0] + lwir_crop_x1
-        total_lwir_offset_y = crop_rect[1] + lwir_crop_y1
-        transform = AlignmentTransform(
-            vis_matrix=np.array([[1, 0, -crop_x1], [0, 1, -crop_y1]], dtype=np.float32),
-            lwir_offset=(0, 0),
-            lwir_scale=uniform_scale,
-            output_size=(out_w, out_h),
-            fov_corners_out=np.array([
-                [0, 0], [out_w, 0], [out_w, out_h], [0, out_h]
-            ], dtype=np.float32),
-            lwir_crop_offset=(total_lwir_offset_x, total_lwir_offset_y),
-        )
-
-        # Convert back to pixmaps
-        lwir_pm = _array_to_pixmap(lwir_result)
-        vis_pm = _array_to_pixmap(vis_result)
-
-        log_debug(f"align_max_overlap: result {out_w}x{out_h}", "ALIGN")
-
-        return (_pixmap_or(lwir_pm, lwir_pixmap), _pixmap_or(vis_pm, vis_pixmap), transform)
-
-    except Exception as e:
-        log_warning(f"align_max_overlap failed: {e}", "ALIGN")
-        import traceback
-        log_debug(f"Traceback: {traceback.format_exc()}", "ALIGN")
+        crop = max_overlap_crop(_valid("lwir"), _valid("visible"), homography)
+    except cv2.error as exc:
+        log_warning(f"align_max_overlap: the calibration cannot be applied: {exc}", "ALIGN")
         return (lwir_pixmap, vis_pixmap, None)
+    if crop is None:
+        log_warning("align_max_overlap: the two channels' views do not overlap", "ALIGN")
+        return (lwir_pixmap, vis_pixmap, None)
+    lx, ly, lw, lh = _shown_rect("lwir", crop.lwir)
+    vx, vy, vw, vh = _shown_rect("visible", crop.visible)
+    if min(lw, lh, vw, vh) <= 0:
+        log_warning("align_max_overlap: the overlap is empty in the images shown", "ALIGN")
+        return (lwir_pixmap, vis_pixmap, None)
+    log_debug(f"align_max_overlap: crops lwir={crop.lwir} visible={crop.visible}; shown lwir=({lx},{ly},{lw},{lh}) "
+              f"visible=({vx},{vy},{vw},{vh})", "ALIGN")
+
+    vis_result = vis_arr[vy:vy + vh, vx:vx + vw].copy()
+    lwir_result = np.ascontiguousarray(resize_patch(lwir_arr[ly:ly + lh, lx:lx + lw], (vw, vh)))
+    for image in (vis_result, lwir_result):
+        cv2.putText(image, "Max Overlap", (5, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+
+    transform = AlignmentTransform(
+        vis_matrix=np.array([[1, 0, -vx], [0, 1, -vy]], dtype=np.float64),
+        lwir_offset=(0, 0),
+        lwir_scale=(vw / lw, vh / lh),
+        output_size=(vw, vh),
+        fov_corners_out=np.array([[0, 0], [vw, 0], [vw, vh], [0, vh]], dtype=np.float32),
+        lwir_crop_offset=(lx, ly),
+    )
+    return (_pixmap_or(_array_to_pixmap(lwir_result), lwir_pixmap),
+            _pixmap_or(_array_to_pixmap(vis_result), vis_pixmap), transform)
 
 
 def draw_fov_overlay(

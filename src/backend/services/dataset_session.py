@@ -6,12 +6,13 @@ so none works on one that another process holds.
 """
 from __future__ import annotations
 
+import itertools
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterable, List,
+from typing import (TYPE_CHECKING, Any, Callable, Collection, Dict, Iterable, List,
                     Optional, Sequence, Set, Tuple)
 
 from PyQt6.QtGui import QPixmap
@@ -19,8 +20,8 @@ from PyQt6.QtGui import QPixmap
 from backend.dataset_layout import CHANNEL_DIR_NAMES, has_channel_dir, namespaced_base
 from backend.dataset_loader import DatasetLoader
 from backend.services import dataset_lock
-from backend.services.cache_service import (SAVE_WRITTEN, CachePersistPayload, CacheService,
-                                            SaveBase, SaveOutcome, save_refused)
+from backend.services.cache_service import (SAVE_WRITTEN, CachePersistPayload, CacheService, CornerChange,
+                                            SaveBase, SaveOutcome, save_recovery_copy, save_refused)
 from backend.services.cache_writer import write_cache_payload
 from backend.services.calibration.calibration_resolver import (CalibrationReadError,
                                                                CalibrationResolution,
@@ -29,10 +30,10 @@ from backend.services.calibration.calibration_resolver import (CalibrationReadEr
                                                                load_calibration,
                                                                load_imported_calibration,
                                                                resolve_calibration)
-from backend.services.calibration_corners_io import (delete_corners,
+from backend.services.calibration.calibration_views import intrinsics_for_image
+from backend.services.calibration_corners_io import (apply_corner_change,
                                                      list_images_with_corners,
-                                                     load_corners,
-                                                     save_corners)
+                                                     load_corners)
 from backend.services.collection import Collection, source_refs
 from backend.services.dataset_lock import (DatasetInUseError, DatasetLocks, LockRefusal,
                                            LockUnavailableError, lock_skip)
@@ -46,11 +47,12 @@ from backend.services.quality.quality_controller import (QualityRecord,
 from backend.services.viewer_state import ViewerState
 from backend.services.workspace_config import find_workspace_root, is_inside
 from backend.services.workspace_inspector import save_dataset_note
+from backend.utils.cache import DatasetCache
 from backend.utils.calibration import undistort_pixmap
 from backend.utils.duplicates import (get_signature, image_signature,
                                       incomplete_sweep_message,
                                       signature_distance, store_signature)
-from common.log_utils import log_debug, log_info, log_perf, log_warning
+from common.log_utils import log_debug, log_error, log_info, log_perf, log_warning
 from common.provenance import stamp, sweep_origin
 from common.reasons import (REASON_BLURRY, REASON_DUPLICATE,
                             REASON_MISSING_PAIR, REASON_MOTION, REASON_PATTERN)
@@ -63,6 +65,14 @@ if TYPE_CHECKING:
     from backend.services.progress_reporter import ProgressReporter
 
 PIXMAP_CACHE_LIMIT = 24
+
+# Tokens of the corner changes of every session (CornerChange.token): unique in the process.
+_CORNER_CHANGE_TOKENS = itertools.count(1)
+
+# Why a dataset cache file of what is loaded cannot be saved now (DatasetSession.unsavable_cache_files).
+CANNOT_SAVE_UNREADABLE = "unreadable"  # it could not be read when it was opened: kept as it is
+CANNOT_SAVE_CONFLICT = "conflict"      # another program changed it since it was read here
+CANNOT_SAVE_FAILED = "failed"          # its last save did not reach the disk
 
 
 def same_folder(first: Path, second: Path) -> bool:
@@ -98,7 +108,9 @@ class DatasetSession:
         self.cache_dirty = False
         self._pixmap_cache_order = LRUIndex(PIXMAP_CACHE_LIMIT)
         self._archived_entries: Dict[str, Dict[str, Any]] = {}
-        self._dirty_corners: Set[str] = set()  # Track which image bases have modified corners
+        # Image bases whose corner file is still to write or delete -> the token of their last
+        # change (CornerChange.token): pending until a save wrote that change (_settle_corner_changes).
+        self._dirty_corners: Dict[str, int] = {}
         self._collection_save_logged = False  # Throttle repetitive collection save logs
         self._locks: Optional[DatasetLocks] = None  # dataset_lock of what is loaded
         # What reload_calibration() / import_calibration() applied, the only record of the
@@ -562,6 +574,64 @@ class DatasetSession:
         state goes to its conflict copy."""
         return [path for path, base in self.save_bases().items() if base.failed and not base.conflicted]
 
+    def unsavable_cache_files(self) -> Dict[Path, str]:
+        """Cache files of what is loaded that a save would not write into the dataset now ->
+        why: CANNOT_SAVE_UNREADABLE, CANNOT_SAVE_CONFLICT (another program changed it since it
+        was read here, or an earlier save found that) or CANNOT_SAVE_FAILED (its last save did
+        not reach the disk). An operation that moves, restores, untags or resets pairs records
+        them in that file (the archive of a trashed pair, the state of a restored one), so the
+        viewer refuses it while the file it touches is listed (OperationGuard). A stat per file,
+        no lock: it never waits for a save in progress."""
+        found: Dict[Path, str] = {}
+        for path, base in self.save_bases().items():
+            if base.unreadable is not None:
+                found[path] = CANNOT_SAVE_UNREADABLE
+            elif base.failed:
+                found[path] = CANNOT_SAVE_FAILED
+            elif save_refused(path, base):
+                found[path] = CANNOT_SAVE_CONFLICT
+        return found
+
+    def unsaved_cache_files(self) -> List[Path]:
+        """Cache files of what is loaded whose changes made here are on disk nowhere: the last
+        save did not reach the file (SaveBase.failed: it failed or raised), or a refused save
+        (conflict, unreadable) could not write its conflict copy either. Closing the dataset
+        now would lose them: the viewer asks first (Retry, Save a copy, Discard)."""
+        return [path for path, base in self.save_bases().items()
+                if base.failed or (base.conflicted and base.copy_target is not None
+                                   and base.conflict_path is None)]
+
+    def save_recovery_copies(self, folder: Path, cache_files: Iterable[Path]) -> Tuple[List[Path], List[Path]]:
+        """Keep in ``folder`` (chosen by the user) the changes made here to ``cache_files``
+        (unsaved_cache_files), one recovery copy each (cache_service.save_recovery_copy): the
+        entry a save would write now, and the corner files not written into that dataset.
+        Nothing is written into the datasets. Returns (copies written, cache files whose copy
+        could not be written)."""
+        self._settle_corner_changes()
+        pending_corners = {dataset_dir: {local_base: change.corners for local_base, change in changes.items()
+                                         if change.corners is not None}
+                           for dataset_dir, changes in self._pending_corner_changes().items()}
+        written: List[Path] = []
+        failed: List[Path] = []
+        for cache_path in cache_files:
+            entry = self._entry_to_save(cache_path)
+            copy = None if entry is None else save_recovery_copy(
+                folder, cache_path, entry, pending_corners.get(cache_path.parent, {}))
+            (written if copy is not None else failed).append(copy if copy is not None else cache_path)
+        return written, failed
+
+    def _entry_to_save(self, cache_path: Path) -> Optional[DatasetCache]:
+        """The entry a save of ``cache_path`` (the dataset's, or a collection child's) would
+        write now; None for a file of nothing loaded."""
+        cd = self.state.cache_data
+        if self.loaded_kind == "collection" and self.collection is not None:
+            return self.collection.child_entry_to_save(cache_path.parent, cd["marks"], cd["calibration"],
+                                                       cd["overrides"], cd["sweep_flags"])
+        if self.dataset_path is None or cache_path not in self.cache_service.save_bases():
+            return None
+        self.cache_service.snapshot_state(self.state, self._archived_entries, self.total_pairs())
+        return deepcopy(self.cache_service.load_dataset_entry())
+
     def discard_unsaved_changes(self) -> None:
         """Drop what is not saved yet, so the next save writes nothing until the state changes
         again: for a state that predates a change made on disk here (a workspace operation),
@@ -574,27 +644,26 @@ class DatasetSession:
     @property
     def has_unsaved_changes(self) -> bool:
         """Whether a save has something to write: a change since the last save was taken
-        (cache_dirty), a corner file not written yet (refused or failed, _write_dirty_corners),
-        or a cache file whose last save did not reach the disk (SaveBase.failed: it failed or
-        raised). So a save that did not happen is made again by the next one, and by the save
-        at close."""
+        (cache_dirty), a corner file not written yet (_dirty_corners: a save in another thread
+        may have written it meanwhile, which the next save settles first), or a cache file whose
+        last save did not reach the disk (SaveBase.failed: it failed or raised). So a save that
+        did not happen is made again by the next one, and by the save at close."""
         return (self.cache_dirty or bool(self._dirty_corners)
                 or any(base.failed for base in self.save_bases().values()))
 
     def snapshot_cache_payload(self) -> Optional[CachePersistPayload]:
-        """The open dataset's cache write (None: nothing to save); its changed corner files are
-        written now, unless the save would be refused (_write_dirty_corners). A collection has
-        no cache of its own: it saves with distribute_to_children()."""
+        """The open dataset's cache write (None: nothing to save), with its corner files still
+        to write or delete (_pending_corner_changes): the save makes them right after it writes
+        the dataset file (cache_service.save_dataset_cache_file). A collection has no cache of
+        its own: it saves with distribute_to_children()."""
         if self.loaded_kind == "collection":
             raise RuntimeError("A collection has no cache payload: use distribute_to_children()")
+        self._settle_corner_changes()
         if not self.has_unsaved_changes:
             return None
         if not self.dataset_path:
             self.cache_dirty = False
             return None
-
-        # Corner files first: the snapshot's entry says which candidates have them.
-        unsaved_corners = self._write_dirty_corners().get(self.dataset_path, {})
 
         # Simplified: snapshot_state now takes ViewerState directly
         self.cache_service.snapshot_state(
@@ -602,7 +671,8 @@ class DatasetSession:
             self._archived_entries,
             self.total_pairs(),
         )
-        payload = self.cache_service.build_persist_payload(deepcopy(unsaved_corners))
+        payload = self.cache_service.build_persist_payload(
+            self._pending_corner_changes().get(self.dataset_path, {}))
         self.cache_dirty = False
         return payload
 
@@ -614,19 +684,22 @@ class DatasetSession:
         """
         if self.loaded_kind != "collection" or self.collection is None:
             raise RuntimeError("distribute_to_children() needs an open collection")
+        self._settle_corner_changes()
         if not self.has_unsaved_changes:
             return []
         if not self._collection_save_logged:
             log_debug("Collection save: changes distributed to children", "SESSION")
             self._collection_save_logged = True
-        # Corners are stored in child datasets
-        unsaved_corners = self._write_dirty_corners()
+        # Corners are stored in child datasets: each child's follow its save
+        corner_changes = self._pending_corner_changes()
         self.cache_dirty = False
         cd = self.state.cache_data
-        return self.collection.distribute_to_children(
+        outcomes = self.collection.distribute_to_children(
             cd["marks"], cd["calibration"], cd["overrides"], cd["sweep_flags"],
-            unsaved_corners=deepcopy(unsaved_corners),
+            corner_changes=corner_changes,
         )
+        self._settle_corner_changes()
+        return outcomes
 
     # ------------------------------------------------------------------
     # Calibration corners management (individual files)
@@ -665,7 +738,7 @@ class DatasetSession:
         log_debug(f"set_corners({base}): LWIR={lwir_count}, VIS={vis_count}", "SESSION")
         self.state.cache_data["_corners"][base] = corners
         self.state.refresh_has_interp(base, corners)
-        self._dirty_corners.add(base)
+        self._dirty_corners[base] = next(_CORNER_CHANGE_TOKENS)
         self.mark_cache_dirty()
 
     def _corners_location(self, base: str) -> Optional[Tuple[Path, str]]:
@@ -685,11 +758,16 @@ class DatasetSession:
         return None
 
     def get_corners(self, base: str) -> Optional[Dict[str, Optional[List[List[float]]]]]:
-        """Get corners for an image (lazy load from disk if needed)."""
+        """Get corners for an image (lazy load from disk if needed).
+
+        A base whose corners changed and are not written yet is answered from memory only: its
+        file on disk is about to be replaced or deleted (_pending_corner_changes)."""
         loaded = self.state.cache_data["_corners"]
         if base in loaded:
             log_debug(f"get_corners({base}): Found in memory", "SESSION")
             return loaded[base]
+        if base in self._dirty_corners:
+            return None  # dropped (delete_corners): the file goes with the next save
 
         # Lazy load from disk
         location = self._corners_location(base)
@@ -704,64 +782,72 @@ class DatasetSession:
         return None
 
     def delete_corners(self, base: str) -> None:
-        """Delete corners for an image (from memory and disk).
+        """Drop the corners of an image: from memory now, and its corner file with the next save.
 
-        While the dataset that owns the file does not take writes (_writes_refused), the file
-        stays: it belongs to the version on disk, which is kept as it is.
+        The file goes when the dataset file that no longer lists the candidate is saved (right
+        after it, by that save: cache_service.save_dataset_cache_file), never earlier: a corner
+        file of an image that is not a candidate makes it one again at the next open
+        (_reconcile_corner_files), so the two change together. While the dataset's saves are
+        not written (a conflict, an unreadable or failed file), the file stays: it belongs to
+        the version on disk, kept as it is.
         """
         log_debug(f"delete_corners({base})", "SESSION")
         self.state.cache_data["_corners"].pop(base, None)
-        self._dirty_corners.discard(base)
-        location = self._corners_location(base)
-        if location and not self._writes_refused(location[0]):
-            delete_corners(*location)
+        self._dirty_corners[base] = next(_CORNER_CHANGE_TOKENS)
+        self.mark_cache_dirty()
 
-    def _writes_refused(self, dataset_dir: Path) -> bool:
-        """Whether nothing is written into ``dataset_dir`` (the dataset, or a collection child)
-        now: a save of its cache file would be refused (cache_service.save_refused: a conflict,
-        an unreadable file, or another writer changed it since it was read here)."""
-        if self.collection is not None:
-            return self.collection.refuses_writes(dataset_dir)
-        return any(save_refused(path, base) for path, base in self.cache_service.save_bases().items())
+    def set_calibration_candidate(self, base: str, enabled: bool, *, origin: str) -> bool:
+        """Make ``base`` a calibration candidate, or stop it being one; return whether it changed.
 
-    def _write_dirty_corners(self) -> Dict[Path, Dict[str, Dict[str, Any]]]:
-        """Write the changed corner files into their datasets; return those not written, by
-        dataset folder (local base -> corners as held here).
-
-        A corner file follows its dataset's cache file: while that file's save would be refused
-        (_writes_refused) nothing is written into the dataset, and the save that is refused
-        keeps the corners next to its conflict copy instead (CachePersistPayload.unsaved_corners).
-        A corner file that is not written, refused or failed, stays changed (has_unsaved_changes):
-        the next save writes it, or keeps it with the conflict copy again.
-
-        Each file keeps the stamp its corners carry under "provenance": the one load_corners
-        read from the file, or the one record_calibration_detection gave a new detection (none
-        for corners found before provenance existed).
+        One step for the entry (ViewerState.set_calibration_candidate), the corner file and
+        the unsaved changes: unmarking drops the corners too (delete_corners), so the corner
+        file leaves the dataset with the save of the entry that no longer lists the candidate.
+        A new candidate has no corners until its detection runs (record_calibration_detection).
         """
-        unsaved: Dict[Path, Dict[str, Dict[str, Any]]] = {}
-        if not self.dataset_path or not self._dirty_corners:
-            return unsaved
+        if not self.state.set_calibration_candidate(base, enabled, origin=origin):
+            return False
+        if not enabled:
+            self.delete_corners(base)
+        self.mark_cache_dirty()
+        return True
 
-        log_debug(f"_write_dirty_corners(): {len(self._dirty_corners)} modified corners", "SESSION")
-        refused: Dict[Path, bool] = {}  # asked once per dataset
-        for base in list(self._dirty_corners):
-            corners = self.state.cache_data["_corners"].get(base)
+    def _pending_corner_changes(self) -> Dict[Path, Dict[str, CornerChange]]:
+        """The corner files still to write into their datasets, or to delete (delete_corners), by
+        dataset folder: local base -> CornerChange (a copy of the corners as held here, None to
+        delete the file). They stay pending until a save writes them (_settle_corner_changes).
+
+        A corner file follows its dataset's cache file: the save makes these changes right after
+        it writes that file, under the same lock, or keeps the corners to write next to its
+        conflict copy when it does not write it (cache_service.save_dataset_cache_file). Each
+        file keeps the stamp its corners carry under "provenance": the one load_corners read
+        from the file, or the one record_calibration_detection gave a new detection (none for
+        corners found before provenance existed).
+        """
+        changes: Dict[Path, Dict[str, CornerChange]] = {}
+        for base, token in list(self._dirty_corners.items()):
             location = self._corners_location(base)
-            if corners is None or location is None:
-                self._dirty_corners.discard(base)
+            if location is None:
+                del self._dirty_corners[base]
                 continue
-            dataset_dir, local_base = location
-            if dataset_dir not in refused:
-                refused[dataset_dir] = self._writes_refused(dataset_dir)
-            if not refused[dataset_dir] and save_corners(dataset_dir, local_base, corners,
-                                                         image_sizes=corners.get("image_size"),
-                                                         provenance=corners.get("provenance")):
-                self._dirty_corners.discard(base)
-            else:
-                unsaved.setdefault(dataset_dir, {})[local_base] = corners
-        if unsaved:
-            log_debug(f"_write_dirty_corners(): {sum(map(len, unsaved.values()))} not written", "SESSION")
-        return unsaved
+            corners = self.state.cache_data["_corners"].get(base)
+            changes.setdefault(location[0], {})[location[1]] = CornerChange(deepcopy(corners), token)
+        return changes
+
+    def _settle_corner_changes(self) -> None:
+        """Drop the corner changes that a save wrote into their dataset (SaveBase.take_written_corners).
+
+        A save may run in another thread (the viewer's background flush), so it records what it
+        wrote and the session settles it here, before the next save is taken. A base changed
+        again since that save keeps its newer change pending (its token differs).
+        """
+        written: Set[int] = set()
+        for base in self.save_bases().values():
+            written |= base.take_written_corners()
+        if not written:
+            return
+        for image_base, token in list(self._dirty_corners.items()):
+            if token in written:
+                del self._dirty_corners[image_base]
 
     # ------------------------------------------------------------------
     # Dangerous operations
@@ -842,9 +928,9 @@ class DatasetSession:
     def _forget_deleted_entry(self, base: str) -> None:
         """Archive the state of a base just moved to the trash, then drop it from the live state.
 
-        The corner file of a candidate is deleted too: its corners are loaded first, so the
-        archive carries them even when this session never read them, and a restore writes the
-        file back. The session is dirty from then on: the archive is the only copy of those
+        The corner file of a candidate goes too, with the save of the archive (delete_corners):
+        its corners are loaded first, so the archive carries them even when this session never
+        read them, and a restore writes the file back. The session is dirty from then on: the archive is the only copy of those
         corners, so it is saved even when the operation stops right after (an error).
         """
         if self.state.is_calibration_marked(base):
@@ -853,7 +939,7 @@ class DatasetSession:
         self.state.forget_base(base)
         self._evict_pixmap_cache_entry(base)
         self.mark_cache_dirty()
-        self.delete_corners(base)  # Use new method to delete from disk too
+        self.delete_corners(base)  # the corner file goes with the save of the archive that holds it
 
     def _refresh_after_delete(self) -> bool:
         """Bring the state in line with the loader after pairs left for the trash."""
@@ -928,7 +1014,10 @@ class DatasetSession:
 
         Only what the app wrote goes: the trash loses its delete records and empty folders
         only (DatasetLoader.remove_trash_records), so a file that could not be restored stays
-        in it, and no other folder of the dataset is touched.
+        in it, and no other folder of the dataset is touched. A pair left in the trash keeps
+        its archived state, the only copy of its marks and corners: the reset writes it back
+        into the dataset file, so a later restore still brings them back. How many pairs were
+        left is logged, and count_trash_pairs gives it afterwards.
         """
         start = time.perf_counter()
         if not self.loader or not self.dataset_path:
@@ -945,15 +1034,25 @@ class DatasetSession:
             self.restore_from_trash()
         except Exception as exc:  # noqa: BLE001
             log_warning(f"reset_dataset_pristine: restore_from_trash failed: {exc}", "SESSION")
-        left = self.loader.remove_trash_records()
-        if left:
-            log_warning(f"reset_dataset_pristine: {left} file(s) could not be restored and stay in "
-                        f"{self.loader.to_delete_dir}", "SESSION")
+        # A restored candidate's corners came back in memory only (set_corners), and other
+        # corner changes may not be saved yet: taken now, as the state that holds them is
+        # cleared below.
+        self._settle_corner_changes()
+        corner_changes = self._pending_corner_changes().get(self.dataset_path, {})
+        left_files = self.loader.remove_trash_records()
+        left_pairs = self.loader.trash_bases()
+        kept_archive = {base: entry for base, entry in self._archived_entries.items() if base in left_pairs}
+        if left_pairs:
+            log_warning(f"reset_dataset_pristine: {len(left_pairs)} pair(s) could not be restored ({left_files} "
+                        f"file(s) stay in {self.loader.to_delete_dir}); their archived state ({len(kept_archive)} "
+                        "with marks or corners) is kept, so a later restore brings it back", "SESSION")
         self.cache_service.clear_dataset_cache(dataset_path)
-        # A restored candidate's corners came back in memory only (set_corners): write them now,
-        # as the state that holds them is cleared below. After clearing the cache file, which
-        # the reset replaces whatever it held, so no earlier conflict holds them back.
-        self._write_dirty_corners()
+        # After clearing the cache file, which the reset replaces whatever it held, so no
+        # earlier conflict holds them back.
+        for local_base, change in corner_changes.items():
+            if not apply_corner_change(dataset_path, local_base, change.corners):
+                log_warning(f"reset_dataset_pristine: the corner file of {local_base} in {dataset_path.name} "
+                            "could not be changed (see above)", "SESSION")
 
         config = get_config()
         cache_files_to_remove = [
@@ -975,16 +1074,28 @@ class DatasetSession:
                 pass
         if isinstance(note, str) and note.strip():
             # The note is the person's, not cached state: a cache file with the note alone.
-            save_dataset_note(dataset_path, note)
+            if save_dataset_note(dataset_path, note).status != SAVE_WRITTEN:
+                log_error(f"reset_dataset_pristine: the note of {dataset_path.name} could not be written "
+                          f"back (see above); its text was: {note!r}", "SESSION")
         # Reuse existing loader to avoid double reload when nothing changed.
-        if not self.loader.load_dataset():
-            return False
+        dataset_available = self.loader.load_dataset()
         self.state.reset()
         self._dirty_corners.clear()
         self._pixmap_cache_order.clear()
-        self._archived_entries.clear()
+        self._archived_entries = kept_archive
         self.cache_service.set_active_dataset(dataset_path)
         self.cache_dirty = False
+        if kept_archive:
+            # Saved now, as part of the reset: it went with the cache file deleted above. Not
+            # written, it stays to save (SaveBase.failed), as after any failed save.
+            self.mark_cache_dirty()
+            payload = self.snapshot_cache_payload()
+            if payload is not None and write_cache_payload(payload).status != SAVE_WRITTEN:
+                log_error(f"reset_dataset_pristine: the archived state of the pairs left in the trash of "
+                          f"{dataset_path.name} could not be written back (see above); it is still to save",
+                          "SESSION")
+        if not dataset_available:
+            return False
         self.state.rebuild_reason_counts()
         self.state.rebuild_calibration_summary()
         # Its own calibration is gone: it now uses what it inherits, as after a reopen.
@@ -1130,7 +1241,9 @@ class DatasetSession:
                 return None
 
             if view_rectified:
-                matrices = self.calibration_matrices(channel)
+                # Only a calibration solved for this image size undistorts it (calibration_views)
+                matrices = intrinsics_for_image(self.loaded_calibration, channel,
+                                                (pixmap.width(), pixmap.height()))
                 if matrices:
                     log_debug(f"Applying undistort to {channel}: camera_matrix={type(matrices.get('camera_matrix'))}", "SESSION")
                     pixmap = undistort_pixmap(
@@ -1322,13 +1435,18 @@ class DatasetSession:
         images of the dataset count, and only those whose entry has no results yet are read:
         a base without an entry becomes an automatic candidate, an entry without results gets
         them (ViewerState.reconcile_calibration_with_corner_file). Every other entry is left
-        as it is.
+        as it is. A dataset whose cache file cannot be read is skipped: its entries are not
+        known here and it is never saved, so its corner files are read again at the next open
+        that can read it (reconciling them now would only make a conflict copy).
         """
         source = self.image_source
         if source is None or not self.dataset_path:
             return 0
+        unreadable = {cache.parent for cache in self.unreadable_cache_files()}
         changed = 0
         for ref in source_refs(self.dataset_path, source):
+            if ref.path in unreadable:
+                continue
             in_loader = set(ref.loader.image_bases)
             for local_base in list_images_with_corners(ref.path):
                 base = namespaced_base(ref.key, local_base)
@@ -1420,12 +1538,15 @@ class DatasetWriteStatus(Enum):
     UNAVAILABLE = LockRefusal.UNAVAILABLE.value  # skipped: it cannot be locked (read-only, no permission)
     UNREADABLE = "unreadable"    # skipped: its cache file cannot be read (kept as it is, never saved)
     NOT_SAVED = "not_saved"      # changed, but the save was not written (conflict, refused, failed)
+    # skipped: the viewer closed it without its changes (copied elsewhere or discarded), so its
+    # file is not what the user was shown when confirming the operation
+    CHANGES_NOT_SAVED = "changes_not_saved"
 
 
 # The statuses of a dataset skipped because it could not be locked.
 LOCKED_OUT = frozenset(DatasetWriteStatus(refusal.value) for refusal in LockRefusal)
 # The statuses of a dataset skipped without running the operation (reported, not a failure).
-SKIPPED = LOCKED_OUT | {DatasetWriteStatus.UNREADABLE}
+SKIPPED = LOCKED_OUT | {DatasetWriteStatus.UNREADABLE, DatasetWriteStatus.CHANGES_NOT_SAVED}
 
 
 @dataclass(frozen=True)
@@ -1447,6 +1568,8 @@ class DatasetsWriteOutcome:
     unreadable: List[Path] = field(default_factory=list)  # skipped: their cache file cannot be read
     # changed but their save was not written (cache_service: conflict, refused or failed)
     not_saved: List[Path] = field(default_factory=list)
+    # skipped: closed in the viewer without their changes (write_dataset's changes_not_saved)
+    changes_not_saved: List[Path] = field(default_factory=list)
 
     def add(self, outcome: DatasetWriteOutcome) -> None:
         """Count one dataset's outcome (not thread-safe: parallel callers serialize it)."""
@@ -1458,13 +1581,16 @@ class DatasetsWriteOutcome:
             DatasetWriteStatus.UNAVAILABLE: self.unavailable,
             DatasetWriteStatus.UNREADABLE: self.unreadable,
             DatasetWriteStatus.NOT_SAVED: self.not_saved,
+            DatasetWriteStatus.CHANGES_NOT_SAVED: self.changes_not_saved,
         }.get(outcome.status)
         if listed is not None:
             listed.append(outcome.path)
 
     def has_skipped(self) -> bool:
-        """Whether some dataset was skipped (locked, unreadable cache file) or not saved."""
-        return bool(self.in_use or self.foreign or self.unavailable or self.unreadable or self.not_saved)
+        """Whether some dataset was skipped (locked, unreadable cache file, closed without its
+        changes) or not saved."""
+        return bool(self.in_use or self.foreign or self.unavailable or self.unreadable or self.not_saved
+                    or self.changes_not_saved)
 
     def with_skipped(self, message: str, root: Optional[Path] = None, *, separator: str = ". ") -> str:
         """``message`` plus the datasets skipped or not saved, named under ``root`` (the one
@@ -1475,11 +1601,18 @@ class DatasetsWriteOutcome:
 
         return with_skipped_datasets(message, names(self.in_use), names(self.unavailable),
                                      names(self.not_saved), foreign=names(self.foreign),
-                                     unreadable=names(self.unreadable), separator=separator)
+                                     unreadable=names(self.unreadable),
+                                     changes_not_saved=names(self.changes_not_saved), separator=separator)
 
 
-def write_dataset(path: Path, operation: Callable[[DatasetSession], int]) -> DatasetWriteOutcome:
+def write_dataset(path: Path, operation: Callable[[DatasetSession], int], *,
+                  changes_not_saved: Collection[Path] = ()) -> DatasetWriteOutcome:
     """Run ``operation`` on one dataset in its own headless session and save it if it changed.
+
+    ``changes_not_saved`` are the dataset folders the viewer closed for the operation without
+    their changes (copied elsewhere or discarded: ImageViewer._save_before_closing): their
+    file is not what the user saw when confirming it, so one of them is skipped untouched
+    (CHANGES_NOT_SAVED), as every operation started from the viewer does.
 
     operation returns how many items it changed (0: nothing to save). The dataset is locked
     by the load: one another process holds is skipped (IN_USE, or FOREIGN for a lock from
@@ -1489,8 +1622,14 @@ def write_dataset(path: Path, operation: Callable[[DatasetSession], int]) -> Dat
     changed dataset is WRITTEN only when its save was written (or it had nothing left to
     save); otherwise NOT_SAVED (changed on disk by another writer since it was loaded here,
     or a write error: save_dataset_cache_file). The session is reset afterwards, which
-    releases the lock. Any other error of the load or the operation propagates.
+    releases the lock. Any other error of the load or the operation propagates; an error of
+    the operation once it changed the state is raised after saving what it did (the pairs it
+    already moved keep their tags in the archive).
     """
+    if any(same_folder(path, folder) for folder in changes_not_saved):
+        log_info(f"Skipped {path}: it was closed without its changes, so its file is not what was shown",
+                 "SESSION")
+        return DatasetWriteOutcome(path, DatasetWriteStatus.CHANGES_NOT_SAVED)
     session = DatasetSession()
     try:
         if not session.load(path):
@@ -1500,7 +1639,11 @@ def write_dataset(path: Path, operation: Callable[[DatasetSession], int]) -> Dat
             detail = "; ".join(f"{cache}: {why}" for cache, why in unreadable.items())
             log_warning(f"Skipped {path}: its cache file cannot be read ({detail})", "SESSION")
             return DatasetWriteOutcome(path, DatasetWriteStatus.UNREADABLE, detail=detail)
-        changed = operation(session)
+        try:
+            changed = operation(session)
+        except BaseException:
+            _save_after_error(session, path)
+            raise
         if not changed:
             return DatasetWriteOutcome(path, DatasetWriteStatus.UNCHANGED)
         payload = session.snapshot_cache_payload()
@@ -1516,9 +1659,32 @@ def write_dataset(path: Path, operation: Callable[[DatasetSession], int]) -> Dat
         session.reset_state()
 
 
-def write_datasets(paths: Iterable[Path], operation: Callable[[DatasetSession], int]) -> DatasetsWriteOutcome:
-    """write_dataset on each dataset in turn, the outcomes counted together."""
+def _save_after_error(session: DatasetSession, path: Path) -> None:
+    """Save what an operation of write_dataset did before it stopped with an error.
+
+    A delete or restore changes the files on disk pair by pair, and records each pair in the
+    session as it goes (the archive of a pair moved to the trash, the state brought back with
+    a restored one): that record must reach the dataset file even when the operation stops
+    half way. Nothing is saved when the operation changed nothing. A save that fails or
+    raises here is logged: the operation's own error is the one that propagates.
+    """
+    if not session.has_unsaved_changes:
+        return
+    try:
+        payload = session.snapshot_cache_payload()
+        if payload is not None and write_cache_payload(payload).status != SAVE_WRITTEN:
+            log_warning(f"{path}: the operation stopped with an error, and what it did could not be "
+                        "saved (see above)", "SESSION")
+    except Exception as exc:  # noqa: BLE001 - the operation's error goes on
+        log_warning(f"{path}: the operation stopped with an error, and saving what it did failed too: {exc}",
+                    "SESSION")
+
+
+def write_datasets(paths: Iterable[Path], operation: Callable[[DatasetSession], int], *,
+                   changes_not_saved: Collection[Path] = ()) -> DatasetsWriteOutcome:
+    """write_dataset on each dataset in turn (each closed without its changes skipped), the
+    outcomes counted together."""
     outcome = DatasetsWriteOutcome()
     for path in paths:
-        outcome.add(write_dataset(path, operation))
+        outcome.add(write_dataset(path, operation, changes_not_saved=changes_not_saved))
     return outcome

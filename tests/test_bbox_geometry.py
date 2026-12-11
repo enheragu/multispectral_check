@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from backend.services.labels.bbox_transform import (
+    BoxMappingError,
     bbox_area,
     bbox_contains,
     bbox_corners,
@@ -74,9 +75,10 @@ def test_map_box_scales_clamps_and_bounds_bent_edges():
     # +20 px in x on a 100 px wide target: box clipped at the right edge
     shift = lambda pixels: pixels + (20.0, 0.0)  # noqa: E731
     assert map_box((0.8, 0.5, 0.2, 0.2), shift, (100, 100), (100, 100)) == pytest.approx((0.95, 0.5, 0.1, 0.2))
-    # Entirely outside the target image, or a mapping without a finite answer -> None
+    # Entirely outside the target image -> None; a mapping without a finite answer is an error
     assert map_box((0.5, 0.5, 0.2, 0.2), lambda pixels: pixels + (500.0, 0.0), (100, 100), (100, 100)) is None
-    assert map_box((0.5, 0.5, 0.2, 0.2), lambda pixels: pixels * np.nan, (100, 100), (100, 100)) is None
+    with pytest.raises(BoxMappingError):
+        map_box((0.5, 0.5, 0.2, 0.2), lambda pixels: pixels * np.nan, (100, 100), (100, 100))
     # An edge bent outwards in its middle (as a lens bends it) widens the box: not only the corners count
     bulge = lambda pixels: pixels + np.column_stack(  # noqa: E731
         [10.0 * np.sin(np.pi * (pixels[:, 1] - 40.0) / 20.0) * (pixels[:, 0] > 59.0), np.zeros(len(pixels))])

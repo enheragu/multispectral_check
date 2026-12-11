@@ -141,7 +141,7 @@ def test_an_inherited_report_uses_a_fresh_source_cache_and_never_rewrites_a_stal
     other = vh.make_dataset(ws / "other", BASES)
     cache = calib / CONFIG.calibration_report_cache_filename
 
-    save_report_cache(calib, ("stale", None), {"lwir_quads": [], "vis_quads": [], "lwir_poses": [],
+    save_report_cache(calib, ("stale", None, None), {"lwir_quads": [], "vis_quads": [], "lwir_poses": [],
                                                "vis_poses": [], "datasets": []})
     stale_mtime = cache.stat().st_mtime_ns
     dialog = _report(other)

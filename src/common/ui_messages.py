@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Iterable, Optional, Sequence, Tuple
+from typing import Iterable, Mapping, Optional, Sequence, Tuple
 
 from config import (APP_NAME, LABELS_CONFIG_FILENAME, SUPPORT_EMAIL, WORKSPACE_SETTINGS_FILENAME,
                     get_config)
@@ -16,6 +16,8 @@ MSG_ALL_PAIRS_TRASHED = "All pairs are in the trash (to_delete). Use Dataset ›
 MSG_WORKSPACE_WRITE_DEFERRED = (
     "A workspace operation is changing this dataset. It opens when the operation ends."
 )
+# A pair "Delete by reason" is moving to the trash: busy until the job ends (DatasetActions.is_moving).
+MSG_PAIR_BEING_MOVED = "Being moved to the trash (Delete by reason)…"
 MSG_DATASET_CHANGED_WHILE_ASKING = "Another dataset was opened while asking. Nothing was changed."
 MSG_RESET_IS_PER_DATASET = (
     "A collection is not reset as a whole: reset works on one dataset at a time. Open each of its "
@@ -37,8 +39,10 @@ TITLE_NOT_SAVING_UNREADABLE = "not saving: unreadable cache file"
 TITLE_CACHE_UNREADABLE = "Dataset file cannot be read"
 # Datasets whose save did not reach the disk (a write error): retried by the next save.
 TITLE_NOT_SAVED = "Changes not saved"
-# Untag all / untag by reason is a reset: no override is recorded (unlike untagging one image).
-MSG_UNTAG_IS_RESET = "Automatic sweeps may mark these images again."
+# Untag all / untag by reason is a reset: no override is recorded (unlike untagging one image),
+# and the ones recorded before stay (ViewerState.remove_marks).
+MSG_UNTAG_IS_RESET = ("Automatic sweeps may tag these images again, except those whose automatic tag "
+                      "a person had already replaced or removed by hand.")
 # The operations that delete, move, restore or reset data, one at a time (OperationGuard),
 # named as the menus name them: the refusal of another one says which one runs.
 OP_DATASET_DELETE = "Dataset › Delete marked"
@@ -53,6 +57,7 @@ OP_WORKSPACE_RESET = "Workspace › Reset workspace"
 OP_WORKSPACE_RESET_SELECTED = "Workspace › Reset selected dataset"
 OP_CLEAR_EMPTY = "Workspace › Clear empty dataset folders"
 TITLE_OPERATION_RUNNING = "Operation in progress"
+TITLE_CANNOT_SAVE_RECORD = "Changes cannot be saved"
 # A dataset asked for while "Delete by reason" moves the open dataset's files (ImageViewer).
 MSG_OPEN_AFTER_DELETE_JOB = (
     "Delete marked is moving files of the open dataset. The dataset you asked for opens when it ends."
@@ -63,6 +68,24 @@ def operation_running_message(running: str) -> str:
     """Refusal of a data operation while ``running`` (another one) runs (OperationGuard)."""
     return (f"Wait for “{running}” to end, then try again: only one operation that deletes, "
             "moves, restores or resets data runs at a time.")
+
+def moving_refused_message(operation: str, datasets: Sequence[Tuple[str, str]]) -> str:
+    """Refusal of an operation that moves, restores, untags or resets pairs while the open
+    dataset it covers cannot save its cache file (OperationGuard). ``datasets``: (name, why),
+    why one of DatasetSession's CANNOT_SAVE_* values."""
+    cache = get_config().dataset_cache_filename
+    why_text = {
+        "unreadable": f"its {cache} could not be read when it was opened, and is kept as it is: fix "
+                      "or remove it, then open the dataset again",
+        "conflict": f"another program changed its {cache} after it was read here: open the dataset "
+                    "again (the changes made here are kept in a hidden copy next to it)",
+        "failed": f"its last save could not be written (the log says why): once the disk can be "
+                  "written, save with File › Save current status",
+    }
+    listed = "\n".join(f"'{name}': {why_text.get(why, why)}." for name, why in datasets)
+    return (f"\u201c{operation}\u201d is not run. What it moves, restores, untags or resets is "
+            f"recorded in the saved marks of the open dataset, and they cannot be saved now:\n{listed}")
+
 
 HELP_OVERVIEW = (
     f"{APP_NAME} shows LWIR and visible image pairs side by side. Use it to review datasets, "
@@ -503,6 +526,19 @@ def reset_warning_message(*, every_dataset: bool = False) -> str:
     )
 
 
+def reset_left_in_trash_message(pairs: int, datasets: Optional[Mapping[str, int]] = None) -> str:
+    """A reset that could not bring every trashed pair back (DatasetSession.reset_dataset_pristine):
+    of one dataset, or of several with ``datasets`` (display name -> pairs left)."""
+    to_delete = get_config().to_delete_dir
+    if datasets:
+        where = ", ".join(f"{name} ({count})" for name, count in sorted(datasets.items()))
+        lead = (f"{_pairs(pairs)} could not be restored and stay in the {to_delete} folder of their "
+                f"dataset: {where} (the log says why).")
+    else:
+        lead = f"Dataset reset, but {_pairs(pairs)} could not be restored and stay in {to_delete} (the log says why)."
+    return f"{lead} Their tags and corners are kept, so a later restore brings them back."
+
+
 def restore_prompt_message() -> str:
     return MSG_LOAD_DATASET_FIRST
 
@@ -761,14 +797,13 @@ def _kept_in_copies(copies: Sequence[Tuple[str, Optional[str]]]) -> str:
 
 
 def not_saved_on_close_message(conflicts: Sequence[Tuple[str, Optional[str]]] = (),
-                               unreadable: Sequence[Tuple[str, Optional[str]]] = (),
-                               failed: Sequence[str] = ()) -> str:
-    """Closing while datasets are not saved (ImageViewer._warn_not_saved_on_close).
+                               unreadable: Sequence[Tuple[str, Optional[str]]] = ()) -> str:
+    """Closing while datasets are not saved in their folder (ImageViewer._warn_not_saved_on_close).
 
     ``conflicts``: (dataset name, name of the hidden file holding the latest changes made
     here, or None when it could not be written), for files another program changed;
-    ``unreadable``: the same, for files that could not be read when they were opened;
-    ``failed``: datasets whose last save could not be written (the log says why).
+    ``unreadable``: the same, for files that could not be read when they were opened. (Changes
+    that could not be saved anywhere are asked about before: unsaved_changes_message.)
     """
     parts = []
     if conflicts:
@@ -781,8 +816,6 @@ def not_saved_on_close_message(conflicts: Sequence[Tuple[str, Optional[str]]] = 
         parts.append(f"The changes made here to {names} were not saved in the dataset folder: its "
                      f"{get_config().dataset_cache_filename} could not be read, and it was kept as it is."
                      + _kept_in_copies(unreadable))
-    if failed:
-        parts.append(unsaved_changes_lost_message(failed))
     return "\n\n".join(parts)
 
 
@@ -802,17 +835,60 @@ def cache_unreadable_message(files: Sequence[Tuple[str, str]]) -> str:
             "Fix or remove the file and open the dataset again to work on it normally.")
 
 
+def workspace_schema_not_copied_message(workspace_copy: Path) -> str:
+    """A label schema was loaded but could not replace the workspace's copy (copy_yaml logged
+    why), which every dataset of the workspace reads when it opens."""
+    return (f"The label schema was loaded, but it could not be copied to the workspace:\n{workspace_copy}\n\n"
+            "That file was left as it was (the log says why), and the datasets of this workspace "
+            "still read it when they open. Fix the cause (free space, permissions), then use "
+            "\u201cReload labels config from source\u201d.")
+
+
 def save_failed_message(names: Sequence[str]) -> str:
     """Status of a save that could not be written: kept in memory, retried by the next save."""
     return (f"Not saved: {', '.join(names)} could not be written (the log says why). "
             "The next save tries again.")
 
 
-def unsaved_changes_lost_message(names: Sequence[str]) -> str:
-    """Closing datasets (the app, or opening another one) whose changes could not be written."""
+# Answers of the question about changes that could not be saved when a dataset closes
+# (frontend/widgets/unsaved_changes_dialog.py).
+BUTTON_SAVE_COPY = "Save a copy in another folder…"
+BUTTON_DISCARD_CHANGES = "Discard changes and continue"
+TITLE_SAVE_COPY = "Save a copy of the changes in…"
+
+
+def unsaved_changes_message(names: Sequence[str]) -> str:
+    """Closing datasets (another one opened, another workspace, a workspace operation, the app)
+    whose changes could not be saved, also when tried again."""
     listed = ", ".join(f"'{name}'" for name in names)
-    return (f"The changes made here to {listed} could NOT be saved: the dataset file could not be "
-            "written (the log says why), and they are lost now that it is closed.")
+    return (f"The changes made here to {listed} could not be saved: the dataset file could not be "
+            "written, also when tried again (the log says why).\n\n"
+            "Retry: try again (after freeing space or reconnecting the disk).\n"
+            f"{BUTTON_SAVE_COPY}: keep them in a file in a folder you choose.\n"
+            f"{BUTTON_DISCARD_CHANGES}: lose them.\n"
+            "Cancel: keep the dataset open, with its changes.")
+
+
+def discard_changes_confirmation(names: Sequence[str]) -> str:
+    """Confirmation of "Discard changes and continue"."""
+    listed = ", ".join(f"'{name}'" for name in names)
+    return f"Discard the changes made here to {listed}? They are saved nowhere and cannot be recovered."
+
+
+def recovery_copies_message(copies: Sequence[Path]) -> str:
+    """Changes that could not be saved into their datasets, kept where the user chose."""
+    listed = "\n".join(str(path) for path in copies)
+    return (f"The changes were kept in:\n{listed}\n\nEach file is in the format of the dataset's "
+            f"{get_config().dataset_cache_filename}: copy it over that file, once it can be written, to "
+            "get them back (a file ending in "
+            f"{get_config().dataset_conflict_corners_suffix} next to it holds corner files: each entry is "
+            "the content of calibration/<image>.yaml).")
+
+
+def recovery_copy_failed_message(folder: Path, names: Sequence[str]) -> str:
+    """A copy of changes that could not be saved could not be written either."""
+    listed = ", ".join(f"'{name}'" for name in names)
+    return f"The changes made here to {listed} could not be written to {folder} either (the log says why)."
 
 
 def _skipped_summary(names: Sequence[str], why: str, *, noun: str = "dataset") -> str:
@@ -827,6 +903,7 @@ _FOREIGN_WHY = "marked as open on another computer"
 _UNAVAILABLE_WHY = "cannot be locked (read-only or no permission)"
 # Without the file name (the open warning and the log give its path): a label has no "_".
 _UNREADABLE_WHY = "its saved marks, calibration and notes cannot be read (the file is kept as it is: fix or remove it)"
+_CHANGES_NOT_SAVED_WHY = "its changes could not be saved, so its file does not hold what was shown"
 
 
 def datasets_in_use_summary(names: Sequence[str]) -> str:
@@ -859,9 +936,21 @@ def datasets_not_saved_summary(names: Sequence[str]) -> str:
     return f"{len(names)} {plural} not saved, {NOT_SAVED_WHY}: {', '.join(names)}"
 
 
+def changes_not_saved_skipped_summary(names: Sequence[str]) -> str:
+    """Datasets an operation on what was shown skipped: closed without their changes (copied
+    elsewhere or discarded), their file on disk is not what was confirmed."""
+    return _skipped_summary(names, _CHANGES_NOT_SAVED_WHY)
+
+
 def note_not_saved_message() -> str:
     """Status of a note typed in the workspace table whose save was not written."""
     return f"Note not saved: {NOT_SAVED_WHY}"
+
+
+def note_kept_message(name: str) -> str:
+    """A note typed in the workspace table that could not be saved when another row was selected."""
+    return (f"The note of '{name}' could not be saved ({NOT_SAVED_WHY}). It is kept: select "
+            f"'{name}' again to see it, and its next edit saves it again.")
 
 
 def note_unreadable_message() -> str:
@@ -882,6 +971,7 @@ _SKIP_REASONS = {
     "foreign": _FOREIGN_WHY,
     "unavailable": _UNAVAILABLE_WHY,
     "unreadable": _UNREADABLE_WHY,
+    "changes_not_saved": _CHANGES_NOT_SAVED_WHY,
 }
 
 
@@ -908,8 +998,8 @@ def dataset_display_name(path: Path, root: Optional[Path] = None) -> str:
 
 def with_skipped_datasets(message: str, in_use: Sequence[str] = (), unavailable: Sequence[str] = (),
                           not_saved: Sequence[str] = (), *, foreign: Sequence[str] = (),
-                          unreadable: Sequence[str] = (), open_here: Sequence[str] = (),
-                          separator: str = ". ") -> str:
+                          unreadable: Sequence[str] = (), changes_not_saved: Sequence[str] = (),
+                          open_here: Sequence[str] = (), separator: str = ". ") -> str:
     """An operation's message plus the datasets it skipped or could not save, and the folders it
     left alone because this viewer has them open (status bar: ". ", dialogs: newlines)."""
     parts = [message]
@@ -921,6 +1011,8 @@ def with_skipped_datasets(message: str, in_use: Sequence[str] = (), unavailable:
         parts.append(datasets_unavailable_summary(unavailable))
     if unreadable:
         parts.append(datasets_unreadable_summary(unreadable))
+    if changes_not_saved:
+        parts.append(changes_not_saved_skipped_summary(changes_not_saved))
     if not_saved:
         parts.append(datasets_not_saved_summary(not_saved))
     if open_here:

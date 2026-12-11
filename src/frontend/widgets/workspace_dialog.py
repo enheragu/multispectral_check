@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import (QObject, QRunnable, Qt, QThreadPool, QTimer,
                           pyqtSignal)
@@ -39,8 +39,8 @@ from backend.services.workspace_manager import WorkspaceManager
 from common.log_utils import log_debug, log_error, log_info, log_perf, log_warning
 from common.ui_messages import (OP_WORKSPACE_RESET, OP_WORKSPACE_RESET_SELECTED, OP_WORKSPACE_SWEEP,
                                 dataset_display_name, dataset_skipped_label, lock_unavailable_message,
-                                note_not_saved_message, note_unreadable_message,
-                                reset_warning_message)
+                                note_kept_message, note_not_saved_message, note_unreadable_message,
+                                reset_left_in_trash_message, reset_warning_message)
 from config import REPO_URL, get_config
 from frontend.resources import icon_path
 from frontend.services.operation_guard import OperationGuard
@@ -126,14 +126,23 @@ class _SweepSignals(QObject):
 
 class _ResetSignals(QObject):
     progress = pyqtSignal(int, int, str)
-    # success, failures, and the DatasetsWriteOutcome of the datasets reset or skipped (locked)
-    finished = pyqtSignal(int, int, object)
+    # success, failures, the DatasetsWriteOutcome of the datasets reset or skipped (locked),
+    # and the pairs each dataset reset left in its trash {folder: pairs}
+    finished = pyqtSignal(int, int, object, object)
     failed = pyqtSignal(str)
 
 
-def _reset_pristine(session: DatasetSession) -> int:
-    """write_dataset operation of a reset: 1 when it was done (it leaves nothing to save)."""
-    return 1 if session.reset_dataset_pristine() else 0
+def _reset_pristine(left_in_trash: Dict[Path, int]) -> Callable[[DatasetSession], int]:
+    """write_dataset operation of a reset: 1 when it was done (it leaves nothing to save). The
+    pairs it could not bring back from the trash go into ``left_in_trash`` by dataset folder."""
+    def operation(session: DatasetSession) -> int:
+        if not session.reset_dataset_pristine():
+            return 0
+        left = session.count_trash_pairs()
+        if left:
+            left_in_trash[Path(session.dataset_path)] = left
+        return 1
+    return operation
 
 
 class _WorkspaceSweepWorker(QRunnable):
@@ -147,9 +156,12 @@ class _WorkspaceSweepWorker(QRunnable):
         run_duplicates: bool,
         run_quality: bool,
         run_patterns: bool,
+        changes_not_saved: Tuple[Path, ...] = (),
     ) -> None:
         super().__init__()
         self.workspace_dir = workspace_dir
+        # Datasets the viewer closed without their changes: skipped (write_dataset)
+        self.changes_not_saved = changes_not_saved
         self.run_missing = run_missing
         self.delete_marked = delete_marked
         self.restore_all = restore_all
@@ -257,7 +269,7 @@ class _WorkspaceSweepWorker(QRunnable):
                 # Saved whenever the sweep (or loading) changed the state, its sweep flags included
                 return 1 if session.cache_dirty else 0
 
-            outcome = write_dataset(path, sweep)
+            outcome = write_dataset(path, sweep, changes_not_saved=self.changes_not_saved)
             if outcome.status is DatasetWriteStatus.WRITTEN:
                 coordinator.mark_dataset_dirty(path)
             with progress_lock:
@@ -345,9 +357,11 @@ class _WorkspaceSweepWorker(QRunnable):
 
 
 class _WorkspaceResetWorker(QRunnable):
-    def __init__(self, workspace_dir: Path) -> None:
+    def __init__(self, workspace_dir: Path, changes_not_saved: Tuple[Path, ...] = ()) -> None:
         super().__init__()
         self.workspace_dir = workspace_dir
+        # Datasets the viewer closed without their changes: skipped (write_dataset)
+        self.changes_not_saved = changes_not_saved
         self.signals = _ResetSignals()
         self._cancelled = False
 
@@ -362,7 +376,7 @@ class _WorkspaceResetWorker(QRunnable):
             log_error(f"Workspace reset failed:\n{traceback.format_exc()}", "WorkspaceReset")
             try:
                 self.signals.failed.emit(str(exc))
-                self.signals.finished.emit(0, 0, DatasetsWriteOutcome())
+                self.signals.finished.emit(0, 0, DatasetsWriteOutcome(), {})
             except RuntimeError:
                 pass
 
@@ -376,18 +390,20 @@ class _WorkspaceResetWorker(QRunnable):
         total = len(dataset_dirs)
         if total == 0:
             try:
-                self.signals.finished.emit(0, 0, DatasetsWriteOutcome())
+                self.signals.finished.emit(0, 0, DatasetsWriteOutcome(), {})
             except RuntimeError:
                 pass
             return
 
         writes = DatasetsWriteOutcome()  # reset (written) and skipped (locked) datasets
+        left_in_trash: Dict[Path, int] = {}  # pairs a reset could not bring back, by dataset
 
         def _process(dataset_dir: Path) -> Optional[DatasetWriteOutcome]:
             """Reset one dataset; None when the reset was cancelled before it started."""
             if self._cancelled:
                 return None
-            return write_dataset(dataset_dir, _reset_pristine)
+            return write_dataset(dataset_dir, _reset_pristine(left_in_trash),
+                                 changes_not_saved=self.changes_not_saved)
 
         max_workers = get_thread_pool_manager().limits.workspace_scan
         try:
@@ -428,7 +444,7 @@ class _WorkspaceResetWorker(QRunnable):
             f"reset datasets={total} success={success} failures={failures} in {time.perf_counter()-reset_start:.3f}s"
         )
         try:
-            self.signals.finished.emit(success, failures, writes)
+            self.signals.finished.emit(success, failures, writes, left_in_trash)
         except RuntimeError:
             pass
 
@@ -482,10 +498,9 @@ class _SweepConfirmDialog(QDialog):
 
 class WorkspacePanel(QWidget):
     refreshed = pyqtSignal(int, int)  # datasets, collections
-    # Around each operation that writes dataset caches or moves files. writeStarted lists
-    # the folders the operation may change (the workspace, or one dataset); every
-    # writeStarted is followed by one writeFinished.
-    writeStarted = pyqtSignal(list)
+    # Ends each operation that writes dataset caches or moves files, once begin_write (the
+    # constructor's hook) let it start: every begin_write that returned True is followed by
+    # one writeFinished.
     writeFinished = pyqtSignal()
     noteSaved = pyqtSignal(object, str)  # dataset folder, note as saved
     def __init__(
@@ -499,10 +514,17 @@ class WorkspacePanel(QWidget):
         *,
         autoload: bool = True,
         operation_guard: Optional[OperationGuard] = None,
+        begin_write: Optional[Callable[[List[Path]], Optional[Tuple[Path, ...]]]] = None,
     ) -> None:
         super().__init__(parent)
         # The viewer's one data operation at a time; a panel on its own has its own.
         self.operation_guard = operation_guard if operation_guard is not None else OperationGuard(self)
+        # Called with the folders an operation may change (the workspace, or one dataset)
+        # before it runs: the viewer saves and closes the open dataset it covers, and returns
+        # the dataset folders it closed without their changes, which the operation skips.
+        # None (the user kept that dataset open) cancels the operation; an error leaves
+        # nothing begun. (ImageViewer._begin_workspace_write; a panel on its own runs without one.)
+        self._begin_write_hook = begin_write
         # The guard's tokens of the sweep and the reset that run (ended when their worker ends).
         self._sweep_token = None
         self._reset_token = None
@@ -537,6 +559,9 @@ class WorkspacePanel(QWidget):
         self._has_loaded = False
         self._sweep_in_progress = False  # CRITICAL: Prevent refresh during sweeps
         self._operation_error: Optional[str] = None  # set by a worker that failed
+        # Notes typed here whose save failed (dataset folder -> text): shown again when their
+        # row is selected, and saved by its next edit, so leaving the row loses nothing.
+        self._unsaved_notes: Dict[Path, str] = {}
         self._note_timer = QTimer(self)
         self._note_timer.setSingleShot(True)
         self._note_timer.setInterval(800)
@@ -1050,70 +1075,117 @@ class WorkspacePanel(QWidget):
     ) -> None:
         """Start a workspace sweep in the background, as the one data operation (it may delete
         or restore): refused while another runs, a sweep included, even a cancelled one that
-        has not ended yet. It ends in _handle_sweep_finished."""
-        token = self.operation_guard.begin(OP_WORKSPACE_SWEEP)
+        has not ended yet. It ends in _handle_sweep_finished.
+
+        Once begun, a start that does not reach the pool (the open dataset kept open, or an
+        error) ends it at once: the guard's token is released, writeFinished balances
+        begin_write, and the panel's state is undone."""
+        if self.thread_pool is None:
+            return  # nowhere to run it
+        moves = [self.workspace_dir] if delete_marked or restore_all else []
+        token = self.operation_guard.begin(OP_WORKSPACE_SWEEP, moves=moves)
         if token is None:
             return
-        self._sweep_token = token
-        self._sweep_in_progress = True  # no table refresh until it ends
-        self.writeStarted.emit([self.workspace_dir])
-        worker = _WorkspaceSweepWorker(
-            self.workspace_dir,
-            run_missing=run_missing,
-            delete_marked=delete_marked,
-            restore_all=restore_all,
-            run_duplicates=run_duplicates,
-            run_quality=run_quality,
-            run_patterns=run_patterns,
-        )
-        worker.signals.progress.connect(self._handle_sweep_progress)
-        worker.signals.failed.connect(self._handle_operation_failed)
-        worker.signals.finished.connect(self._handle_sweep_finished)
-        self._sweep_workers.append(worker)
-        self._sweep_cancelled = False
-        if self.refresh_button:
-            self.refresh_button.setEnabled(False)
-        if self._progress_tracker:
-            total = max(1, len([i for i in self._infos if not i.is_collection])) if self._infos else 1
-            self._sweep_updater = self._progress_tracker.start_task(
-                self._sweep_task_id, "Workspace sweep", total
-            )
-        if self._cancel_controller:
-            self._cancel_controller.register(self._sweep_task_id, self._cancel_sweep)
-        if self._on_cancel_state:
-            self._on_cancel_state()
-        if self.thread_pool is not None:
-            self.thread_pool.start(worker)
+        started = False
+        try:
+            changes_not_saved = self._begin_write([self.workspace_dir])
+            if changes_not_saved is None:
+                return
+            try:
+                worker = _WorkspaceSweepWorker(
+                    self.workspace_dir,
+                    run_missing=run_missing,
+                    delete_marked=delete_marked,
+                    restore_all=restore_all,
+                    run_duplicates=run_duplicates,
+                    run_quality=run_quality,
+                    run_patterns=run_patterns,
+                    changes_not_saved=changes_not_saved,
+                )
+                self._sweep_token = token
+                self._sweep_in_progress = True  # no table refresh until it ends
+                worker.signals.progress.connect(self._handle_sweep_progress)
+                worker.signals.failed.connect(self._handle_operation_failed)
+                worker.signals.finished.connect(self._handle_sweep_finished)
+                self._sweep_workers.append(worker)
+                self._sweep_cancelled = False
+                if self.refresh_button:
+                    self.refresh_button.setEnabled(False)
+                if self._progress_tracker:
+                    total = max(1, len([i for i in self._infos if not i.is_collection])) if self._infos else 1
+                    self._sweep_updater = self._progress_tracker.start_task(
+                        self._sweep_task_id, "Workspace sweep", total
+                    )
+                if self._cancel_controller:
+                    self._cancel_controller.register(self._sweep_task_id, self._cancel_sweep)
+                if self._on_cancel_state:
+                    self._on_cancel_state()
+                self.thread_pool.start(worker)
+                started = True
+            finally:
+                if not started:
+                    self._sweep_in_progress = False
+                    self._sweep_token = None
+                    self._cleanup_sweep_state()
+                    self.writeFinished.emit()
+        finally:
+            if not started:
+                self.operation_guard.end(token)
 
     def _start_reset(self) -> None:
         """Reset every dataset of the workspace in the background, as the one data operation
-        (refused while another runs); it ends in _handle_reset_finished."""
-        token = self.operation_guard.begin(OP_WORKSPACE_RESET)
+        (refused while another runs); it ends in _handle_reset_finished. A start that does not
+        reach the pool ends it at once, as in _start_sweep."""
+        if self.thread_pool is None:
+            return  # nowhere to run it
+        token = self.operation_guard.begin(OP_WORKSPACE_RESET, moves=[self.workspace_dir])
         if token is None:
             return
-        self._reset_token = token
-        total = len(discover_workspace(self.workspace_dir).dataset_dirs())
-        self.writeStarted.emit([self.workspace_dir])
-        worker = _WorkspaceResetWorker(self.workspace_dir)
-        worker.signals.progress.connect(self._handle_reset_progress)
-        worker.signals.failed.connect(self._handle_operation_failed)
-        worker.signals.finished.connect(self._handle_reset_finished)
-        self._reset_workers.append(worker)
-        self._reset_cancelled = False
-        if self.refresh_button:
-            self.refresh_button.setEnabled(False)
-        if self._progress_tracker:
-            self._reset_updater = self._progress_tracker.start_task(
-                self._reset_task_id, "Workspace reset", max(1, total)
-            )
-        if self.progress_placeholder:
-            self.progress_placeholder.setVisible(True)
-        if self._cancel_controller:
-            self._cancel_controller.register(self._reset_task_id, self._cancel_reset)
-        if self._on_cancel_state:
-            self._on_cancel_state()
-        if self.thread_pool is not None:
-            self.thread_pool.start(worker)
+        started = False
+        try:
+            total = len(discover_workspace(self.workspace_dir).dataset_dirs())
+            changes_not_saved = self._begin_write([self.workspace_dir])
+            if changes_not_saved is None:
+                return
+            try:
+                worker = _WorkspaceResetWorker(self.workspace_dir, changes_not_saved)
+                self._reset_token = token
+                worker.signals.progress.connect(self._handle_reset_progress)
+                worker.signals.failed.connect(self._handle_operation_failed)
+                worker.signals.finished.connect(self._handle_reset_finished)
+                self._reset_workers.append(worker)
+                self._reset_cancelled = False
+                if self.refresh_button:
+                    self.refresh_button.setEnabled(False)
+                if self._progress_tracker:
+                    self._reset_updater = self._progress_tracker.start_task(
+                        self._reset_task_id, "Workspace reset", max(1, total)
+                    )
+                if self.progress_placeholder:
+                    self.progress_placeholder.setVisible(True)
+                if self._cancel_controller:
+                    self._cancel_controller.register(self._reset_task_id, self._cancel_reset)
+                if self._on_cancel_state:
+                    self._on_cancel_state()
+                self.thread_pool.start(worker)
+                started = True
+            finally:
+                if not started:
+                    self._reset_token = None
+                    self._cleanup_reset_state()
+                    self.writeFinished.emit()
+        finally:
+            if not started:
+                self.operation_guard.end(token)
+
+    def _begin_write(self, targets: List[Path]) -> Optional[Tuple[Path, ...]]:
+        """Before an operation that changes ``targets`` (begin_write): None when it may not
+        run; otherwise the dataset folders it must skip, closed in the viewer without their
+        changes (write_dataset's changes_not_saved). A start is followed by one
+        writeFinished; None and an error begin nothing."""
+        if self._begin_write_hook is None:
+            return ()
+        return self._begin_write_hook(list(targets))
 
     def _handle_sweep_progress(self, idx: int, total: int, label: str) -> None:
         if self._sweep_updater:
@@ -1176,7 +1248,8 @@ class WorkspacePanel(QWidget):
             self._reset_updater(idx, total)
         self.path_label.setText(f"Workspace: {self.workspace_dir}  ·  {label}")
 
-    def _handle_reset_finished(self, success: int, failures: int, writes: DatasetsWriteOutcome) -> None:
+    def _handle_reset_finished(self, success: int, failures: int, writes: DatasetsWriteOutcome,
+                               left_in_trash: Dict[Path, int]) -> None:
         self._cleanup_reset_state()
         token, self._reset_token = self._reset_token, None
         self.operation_guard.end(token)
@@ -1190,7 +1263,11 @@ class WorkspacePanel(QWidget):
             return
         summary = writes.with_skipped(f"Reset finished. Success: {success}; Failed: {failures}.",
                                       self.workspace_dir, separator="\n\n")
-        show = QMessageBox.warning if failures or writes.has_skipped() else QMessageBox.information
+        if left_in_trash:
+            left = {dataset_display_name(path, self.workspace_dir): pairs for path, pairs in left_in_trash.items()}
+            summary += "\n\n" + reset_left_in_trash_message(sum(left.values()), left)
+        show = (QMessageBox.warning if failures or writes.has_skipped() or left_in_trash
+                else QMessageBox.information)
         show(self, "Reset workspace", summary)
         self._refresh()
 
@@ -1344,8 +1421,11 @@ class WorkspacePanel(QWidget):
             clipboard.setText("\t".join(parts))
 
     def _handle_selection_changed(self) -> None:
-        # A note typed for the row being left is saved to that row's dataset first.
-        self._save_pending_note()
+        # A note typed for the row being left is saved to that row's dataset first; one that
+        # cannot be saved is kept (_unsaved_notes), and the user is told.
+        leaving = self._selected_path()
+        if not self._save_pending_note() and leaving is not None:
+            QMessageBox.warning(self, "Note", note_kept_message(leaving.name))
         sel_model = self.table.selectionModel()
         if sel_model is None:
             return
@@ -1372,8 +1452,10 @@ class WorkspacePanel(QWidget):
         info = self._infos[self._selected_index]
         log_debug(f"Selected info: name={info.name}, is_collection={info.is_collection}, parent={info.parent}", "WORKSPACE")
         self.note_edit.blockSignals(True)
-        self.note_edit.setPlainText(info.note or "")
+        self.note_edit.setPlainText(self._unsaved_notes.get(info.path, info.note or ""))
         self.note_edit.blockSignals(False)
+        if info.path in self._unsaved_notes:
+            self._note_status(note_not_saved_message())
         self.open_button.setEnabled(bool(self._on_open and self._infos))
         self.note_edit.setEnabled(True)
 
@@ -1393,29 +1475,38 @@ class WorkspacePanel(QWidget):
             return None
         return self._infos[self._selected_index].path
 
-    def _save_pending_note(self) -> None:
+    def _save_pending_note(self) -> bool:
         """Save the note being typed (its timer still running) before the selection or the
-        rows change, while _selected_index is still the row it was typed for."""
+        rows change, while _selected_index is still the row it was typed for. False when it
+        could not be saved (kept: _save_note)."""
         if self._note_timer.isActive():
-            self._save_note()
+            return self._save_note()
+        return True
 
-    def _save_note(self) -> None:
+    def _save_note(self) -> bool:
+        """Save the note in the editor to the selected row's dataset; whether it was saved.
+
+        One that was not is kept (_unsaved_notes): in the editor while its row is selected,
+        shown again when the row is selected again, and saved by its next edit
+        (save_dataset_cache_file logged why)."""
         if self._selected_index is None:
-            return
+            return True
         if self._note_timer.isActive():
             self._note_timer.stop()
         info = self._infos[self._selected_index]
         note = self.note_edit.toPlainText()
         status = save_dataset_note(info.path, note).status
         if status != SAVE_WRITTEN:
-            # Kept in the editor: the next edit tries again (save_dataset_cache_file logged why).
+            self._unsaved_notes[info.path] = note
             self._note_status(note_unreadable_message() if status == SAVE_UNREADABLE else note_not_saved_message())
-            return
+            return False
+        self._unsaved_notes.pop(info.path, None)
         self.noteSaved.emit(info.path, note.strip())  # save_dataset_note stores it stripped
         # replace() preserves every other field (labels_total, stats, …); rebuilding the dataclass
         # by hand silently dropped fields like labels_total to their defaults.
         self._infos[self._selected_index] = replace(info, note=note)
         self._note_status("Workspace saved")
+        return True
 
     def _note_status(self, text: str) -> None:
         if hasattr(self, "note_status"):
@@ -1423,7 +1514,9 @@ class WorkspacePanel(QWidget):
 
     def _reset_selected_dataset(self) -> None:
         """Workspace › Reset selected dataset, as the one data operation (OperationGuard)."""
-        self.operation_guard.run(OP_WORKSPACE_RESET_SELECTED, self._reset_selected)
+        path = self._selected_path()
+        self.operation_guard.run(OP_WORKSPACE_RESET_SELECTED, self._reset_selected,
+                                 moves=[path] if path is not None else [])
 
     def _reset_selected(self) -> None:
         if self._selected_index is None or self._selected_index >= len(self._infos):
@@ -1450,9 +1543,12 @@ class WorkspacePanel(QWidget):
         if not ok or text.strip() != dataset_name:
             QMessageBox.information(self, "Reset dataset", "Confirmation text did not match. Reset cancelled.")
             return
-        self.writeStarted.emit([info.path])
+        changes_not_saved = self._begin_write([info.path])
+        if changes_not_saved is None:
+            return  # the open dataset stays open: its changes could not be saved
+        left_in_trash: Dict[Path, int] = {}
         try:
-            outcome = write_dataset(info.path, _reset_pristine)
+            outcome = write_dataset(info.path, _reset_pristine(left_in_trash), changes_not_saved=changes_not_saved)
         finally:
             self.writeFinished.emit()
         if outcome.status is DatasetWriteStatus.UNAVAILABLE:
@@ -1470,7 +1566,11 @@ class WorkspacePanel(QWidget):
         if outcome.status is not DatasetWriteStatus.WRITTEN:
             QMessageBox.warning(self, "Reset dataset", "Reset failed.")
             return
-        QMessageBox.information(self, "Reset dataset", "Dataset reset to pristine state. Re-run sweeps as needed.")
+        left = sum(left_in_trash.values())
+        if left:
+            QMessageBox.warning(self, "Reset dataset", reset_left_in_trash_message(left))
+        else:
+            QMessageBox.information(self, "Reset dataset", "Dataset reset to pristine state. Re-run sweeps as needed.")
         self._refresh()
 
     def reset_selected(self) -> None:
@@ -1481,7 +1581,7 @@ class WorkspacePanel(QWidget):
         self._refresh()
 
     def reset_workspace(self) -> None:
-        if not self.operation_guard.check_free():
+        if not self.operation_guard.check_free(OP_WORKSPACE_RESET, moves=[self.workspace_dir]):
             return  # refused before asking (the reset itself is refused too, _start_reset)
         # From disk, as the reset worker finds them: the table may still be scanning.
         if not discover_workspace(self.workspace_dir).dataset_dirs():

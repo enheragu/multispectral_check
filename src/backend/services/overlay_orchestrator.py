@@ -14,10 +14,11 @@ from PyQt6.QtCore import QObject
 from PyQt6.QtGui import QColor, QPixmap
 
 from common.reasons import format_reason_label
-from common.log_utils import log_debug
-from backend.services.calibration.channel_projection import (ChannelProjection, StereoGeometry,
+from common.log_utils import log_debug, log_warning
+from backend.services.calibration.calibration_views import intrinsics_for_image
+from backend.services.calibration.channel_projection import (CHANNELS, ChannelProjection, StereoGeometry,
                                                               calibration_square_size_mm, reference_depth_m)
-from backend.services.labels.bbox_transform import DisplayMapping
+from backend.services.labels.bbox_transform import BoxMappingError, DisplayMapping
 from backend.utils.stereo_alignment import (AlignmentTransform, align_fov_crop, align_fov_with_padding,
                                             align_max_overlap)
 
@@ -150,49 +151,6 @@ class OverlayOrchestrator(QObject):
         }
         stereo_error = cd["extrinsic_errors"].get(base)
 
-        # Label data (only if showing labels)
-        # Format: (display_name, x_center, y_center, width, height, color, is_projected, is_auto)
-        label_boxes_lwir: List[Tuple[str, float, float, float, float, QColor, bool, bool]] = []
-        label_boxes_vis: List[Tuple[str, float, float, float, float, QColor, bool, bool]] = []
-        label_sig_lwir: Optional[Tuple[Any, ...]] = None
-        label_sig_vis: Optional[Tuple[Any, ...]] = None
-        label_notice_lwir: Optional[str] = None
-        label_notice_vis: Optional[str] = None
-
-        if self.show_labels:
-            # Get direct labels for each channel (is_projected=False)
-            raw_lwir = self._get_label_boxes(base, "lwir")
-            raw_vis = self._get_label_boxes(base, "visible")
-
-            # Add is_projected=False flag to direct labels, keep is_auto
-            label_boxes_lwir = [(d, x, y, w, h, c, False, auto) for d, x, y, w, h, c, auto in raw_lwir]
-            label_boxes_vis = [(d, x, y, w, h, c, False, auto) for d, x, y, w, h, c, auto in raw_vis]
-
-            # Project labels from other channel (is_projected=True)
-            # vis -> lwir projection
-            projected_to_lwir = self._project_labels(
-                raw_vis, "visible", "lwir", base
-            )
-            # lwir -> vis projection
-            projected_to_vis = self._project_labels(
-                raw_lwir, "lwir", "visible", base
-            )
-
-            # Append projected labels (only if show_projected_labels is enabled)
-            if self.show_projected_labels:
-                label_boxes_lwir.extend(projected_to_lwir)
-                label_boxes_vis.extend(projected_to_vis)
-
-            # Each channel also draws the other channel's boxes (projected): both signatures count
-            sig_lwir = self._get_label_signature(base, "lwir")
-            sig_vis = self._get_label_signature(base, "visible")
-            label_sig_lwir = (sig_lwir, sig_vis)
-            label_sig_vis = (sig_vis, sig_lwir)
-            # An info text, so only with the info overlay
-            if self.show_overlays:
-                label_notice_lwir = self._get_label_notice(base, "lwir")
-                label_notice_vis = self._get_label_notice(base, "visible")
-
         # Get base pixmaps from session
         display_lwir, display_vis = self.session.prepare_display_pair(base, self.view_rectified)
 
@@ -211,6 +169,48 @@ class OverlayOrchestrator(QObject):
                 self._aligned_cache = (key, display_lwir, display_vis, alignment_transform)
                 log_debug(f"Alignment cache miss for {base}, cached", "ALIGN")
             self._remember_alignment(key, alignment_transform)
+
+        # Label data (only if showing labels)
+        # Format: (display_name, x_center, y_center, width, height, color, is_projected, is_auto)
+        label_boxes_lwir: List[Tuple[str, float, float, float, float, QColor, bool, bool]] = []
+        label_boxes_vis: List[Tuple[str, float, float, float, float, QColor, bool, bool]] = []
+        label_sig_lwir: Optional[Tuple[Any, ...]] = None
+        label_sig_vis: Optional[Tuple[Any, ...]] = None
+        label_notice_lwir: Optional[str] = None
+        label_notice_vis: Optional[str] = None
+
+        if self.show_labels:
+            # Get direct labels for each channel (is_projected=False)
+            raw_lwir = self._get_label_boxes(base, "lwir")
+            raw_vis = self._get_label_boxes(base, "visible")
+
+            # Add is_projected=False flag to direct labels, keep is_auto
+            label_boxes_lwir = [(d, x, y, w, h, c, False, auto) for d, x, y, w, h, c, auto in raw_lwir]
+            label_boxes_vis = [(d, x, y, w, h, c, False, auto) for d, x, y, w, h, c, auto in raw_vis]
+
+            # Project labels from the other channel (is_projected=True), straight into the
+            # displayed image
+            projected_to_lwir = self._project_labels(
+                raw_vis, "visible", "lwir", base, self._display_mapping(base, "lwir", alignment_transform)
+            )
+            projected_to_vis = self._project_labels(
+                raw_lwir, "lwir", "visible", base, self._display_mapping(base, "visible", alignment_transform)
+            )
+
+            # Append projected labels (only if show_projected_labels is enabled)
+            if self.show_projected_labels:
+                label_boxes_lwir.extend(projected_to_lwir)
+                label_boxes_vis.extend(projected_to_vis)
+
+            # Each channel also draws the other channel's boxes (projected): both signatures count
+            sig_lwir = self._get_label_signature(base, "lwir")
+            sig_vis = self._get_label_signature(base, "visible")
+            label_sig_lwir = (sig_lwir, sig_vis)
+            label_sig_vis = (sig_vis, sig_lwir)
+            # An info text, so only with the info overlay
+            if self.show_overlays:
+                label_notice_lwir = self._get_label_notice(base, "lwir")
+                label_notice_vis = self._get_label_notice(base, "visible")
 
         # When show_overlays is False, suppress info overlays (but keep grid and labels)
         if not self.show_overlays:
@@ -322,10 +322,12 @@ class OverlayOrchestrator(QObject):
         self, base: str, channel: str, alignment: Optional[AlignmentTransform],
     ) -> DisplayMapping:
         """DisplayMapping of *channel* for the current view settings and *alignment*."""
-        matrices = self.session.calibration_matrices(channel) or {}
+        original_size = self.session.get_original_image_size(base, channel)
+        # Undistorted as the image is: only by a calibration solved for its size (calibration_views)
+        matrices = intrinsics_for_image(self.session.loaded_calibration, channel, original_size) or {}
         return DisplayMapping(
             channel=channel,
-            original_size=self.session.get_original_image_size(base, channel),
+            original_size=original_size,
             rectified=self.view_rectified,
             camera_matrix=matrices.get("camera_matrix"),
             distortion=matrices.get("distortion"),
@@ -373,17 +375,24 @@ class OverlayOrchestrator(QObject):
         source_channel: str,
         target_channel: str,
         base: str,
+        mapping: Optional[DisplayMapping] = None,
     ) -> List[Tuple[str, float, float, float, float, QColor, bool, bool]]:
-        """Project labels from one channel to the other using calibration.
+        """Project labels from one channel to the other using calibration, into the image
+        the viewer shows for the target channel.
 
-        Each box maps through the plane the stereo alignment uses (ChannelProjection).
-        All returned labels have is_projected=True.
+        Each box maps through the plane the stereo alignment uses (ChannelProjection), on the
+        export's path: into the target's raw image, or, when the view shows it undistorted,
+        straight into its undistorted image (as the export's undistorted labels), and from
+        there into the view (DisplayMapping.to_display). So the drawn box is the exported
+        one and is not enclosed twice. All returned labels have is_projected=True and are in
+        display coordinates (normalized to the displayed image).
 
         Args:
             labels: List of (display_name, x_center, y_center, width, height, color, is_auto)
             source_channel: 'visible' or 'lwir' - where labels were annotated
             target_channel: 'visible' or 'lwir' - where to project
             base: Image base name
+            mapping: The target channel's display mapping (display_mapping by default)
 
         Returns:
             List of projected labels with is_projected=True flag
@@ -405,16 +414,25 @@ class OverlayOrchestrator(QObject):
         if not source_size or not target_size:
             log_debug(f"No image sizes for label projection", "LABELS")
             return []
+        if mapping is None:
+            mapping = self.display_mapping(base, target_channel)
+        undistorted = mapping.shows_undistorted
 
         projected: List[Tuple[str, float, float, float, float, QColor, bool, bool]] = []
 
         for display_name, xc, yc, w, h, color, is_auto in labels:
             bbox = (xc, yc, w, h)
-            proj_bbox = projection.project_box(source_channel, bbox, source_size, target_size)
-            if proj_bbox:
-                proj_xc, proj_yc, proj_w, proj_h = proj_bbox
-                # Use same color but with is_projected=True
-                projected.append((display_name, proj_xc, proj_yc, proj_w, proj_h, color, True, is_auto))
+            try:
+                proj_bbox = projection.project_box(source_channel, bbox, source_size, target_size,
+                                                   undistorted_target=undistorted)
+            except BoxMappingError as exc:
+                log_warning(f"{base}: {source_channel} label {display_name!r} not projected onto "
+                            f"{target_channel}: {exc}", "LABELS")
+                continue
+            shown = mapping.to_display(proj_bbox, undistorted=undistorted) if proj_bbox else None
+            if shown:
+                # Same color, with is_projected=True
+                projected.append((display_name, *shown, color, True, is_auto))
 
         if projected:
             log_debug(
@@ -574,12 +592,15 @@ class OverlayOrchestrator(QObject):
                 vis_calib_size,
             )
         elif mode == "max_overlap":
-            # Max overlap - no green padding, show only valid image data
+            # Max overlap - the export's crop, no padding; in the rectified view it is computed
+            # in the undistorted images, as the export computes it
             lwir_aligned, vis_aligned, transform = align_max_overlap(
                 lwir_pixmap, vis_pixmap,
                 homography,
                 lwir_calib_size,
                 vis_calib_size,
+                rectified_with=({ch: (geometry.camera_matrix[ch], geometry.distortion[ch]) for ch in CHANNELS}
+                                if self.view_rectified else None),
             )
         else:
             # Full view with FOV highlighted

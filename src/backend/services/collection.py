@@ -13,18 +13,24 @@ import numpy as np
 from backend.dataset_layout import (classify_path, iter_dataset_dirs, namespaced_base,
                                     split_namespaced_base)
 from backend.dataset_loader import DatasetLoader
-from backend.services.cache_service import (SAVE_FAILED, SAVE_WRITTEN, SaveBase, SaveOutcome,
-                                            keep_corners_with_conflict_copy, load_dataset_cache_file,
-                                            not_saving, save_dataset_cache_file, save_refused)
+from backend.services.cache_service import (SAVE_FAILED, SAVE_WRITTEN, CornerChange, SaveBase, SaveOutcome,
+                                            load_dataset_cache_file, not_saving, save_dataset_cache_file)
 from backend.services.handler_registry import get_handler_registry
 from backend.services.image_source import ImageSource
 from backend.services.stats_manager import DatasetStats
 from backend.services.summary_derivation import derive_summary_from_entry
-from backend.utils.cache import serialize_calibration, serialize_dataset_entry
+from backend.utils.cache import DatasetCache, serialize_calibration, serialize_dataset_entry
 from common.dict_helpers import get_dict_path
 from common.log_utils import log_debug, log_error, log_info, log_warning
 from common.yaml_utils import without_metadata
 from config import get_config
+
+
+class _ChildSlices(NamedTuple):
+    """A collection's state split by child: child key -> local base -> entry (overrides: a set)."""
+    marks: Dict[str, Dict[str, Dict[str, Any]]]
+    calibration: Dict[str, Dict[str, Dict[str, Any]]]
+    overrides: Dict[str, Set[str]]
 
 
 class ResolvedBase(NamedTuple):
@@ -226,7 +232,7 @@ class Collection:
                                calibration: Dict[str, Dict[str, Any]],
                                overrides: Set[str],
                                sweep_flags: Dict[str, bool],
-                               unsaved_corners: Optional[Dict[Path, Dict[str, Dict[str, Any]]]] = None,
+                               corner_changes: Optional[Dict[Path, Dict[str, CornerChange]]] = None,
                                ) -> List[SaveOutcome]:
         """
         Write the collection's state back to its child datasets.
@@ -238,48 +244,33 @@ class Collection:
         is removed from the child. Sweep flags are only raised, never
         reset. Every other field of the child (note, archived, unknown keys) is kept.
 
-        A child is written, and its handler flushed, only when its entry changes: opening and
-        closing an unchanged collection leaves the children's files untouched.
+        A child is written, and its handler flushed, only when its entry changes or it has
+        corner changes to make: opening and closing an unchanged collection leaves the
+        children's files untouched.
 
         A child's save is based on aggregate_from_children's read of it (its SaveBase), so a
         child changed on disk by another program since then is kept and gets a conflict copy
         (save_dataset_cache_file), and its later saves are refused until the collection reads
         it again; the other children are still written. So are the saves of a child whose file
         could not be read (it is kept as it is). A child aggregate_from_children could not read
-        at all is not saved (outcome 'failed').
+        at all is not saved (outcome 'failed'), nor is one whose save stops with an error: its
+        outcome is 'failed' and its state stays to save (SaveBase.failed), so the next save
+        writes it again; the other children are still saved.
 
         Args:
             marks: base -> mark entry ({reason, auto, ...})
             calibration: base -> calibration candidate entry
             overrides: bases whose automatic mark a person removed
             sweep_flags: sweep type -> done (duplicates, quality, patterns, ...)
-            unsaved_corners: child folder -> its corner files the session could not write into
-                it (local base -> corners). A child that refuses writes and has some is saved
-                even if its entry is unchanged, so the refused save keeps them next to its
-                conflict copy (cache_service.keep_corners_with_conflict_copy).
+            corner_changes: child folder -> its corner files still to write (local base ->
+                CornerChange). They follow the child's save (save_dataset_cache_file): written
+                into the child once its file is written, or kept next to its conflict copy.
 
         Returns:
             The outcome of every child save attempted (children left unchanged have none).
         """
         start = time.perf_counter()
-
-        # Group by child. An unresolvable base is logged by resolve() and skipped: it removes
-        # nothing from any child.
-        child_marks: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        child_calibration: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        child_overrides: Dict[str, Set[str]] = {}
-        for prefixed_base, mark_entry in marks.items():
-            resolved = self.resolve(prefixed_base)
-            if resolved is not None:
-                child_marks.setdefault(resolved.child_key, {})[resolved.local_base] = mark_entry
-        for prefixed_base, calib_entry in calibration.items():
-            resolved = self.resolve(prefixed_base)
-            if resolved is not None:
-                child_calibration.setdefault(resolved.child_key, {})[resolved.local_base] = calib_entry
-        for prefixed_base in overrides:
-            resolved = self.resolve(prefixed_base)
-            if resolved is not None:
-                child_overrides.setdefault(resolved.child_key, set()).add(resolved.local_base)
+        slices = self._child_slices(marks, calibration, overrides)
 
         # Visit ALL children: a child missing from the slices loses its marks and calibration
         updated_children = 0
@@ -289,58 +280,100 @@ class Collection:
                 log_warning(f"Collection {self.name}: Child directory not found: {child_key}", "COLLECTION")
                 continue
 
+            child_cache_path = child_dir / get_config().dataset_cache_filename
+            base = self._child_bases.get(child_key)
+            if base is None:
+                log_error(f"Collection {self.name}: {child_key} was not read; not saved", "COLLECTION")
+                outcomes.append(SaveOutcome(SAVE_FAILED, child_cache_path))
+                continue
             try:
-                child_cache_path = child_dir / get_config().dataset_cache_filename
-                base = self._child_bases.get(child_key)
-                if base is None:
-                    log_error(f"Collection {self.name}: {child_key} was not read; not saved", "COLLECTION")
-                    outcomes.append(SaveOutcome(SAVE_FAILED, child_cache_path))
-                    continue
-                on_disk, _ = load_dataset_cache_file(child_cache_path)
-
-                new_marks = deepcopy(child_marks.get(child_key, {}))
-                new_calibration = serialize_calibration(child_calibration.get(child_key, {}))
-                new_overrides = child_overrides.get(child_key, set())
-                # Collection sweep applies to all children: only raise flags, never reset them
-                new_sweep = dict(on_disk["sweep_flags"])
-                new_sweep.update({name: True for name, done in sweep_flags.items() if done})
-
-                child_cache = {**on_disk, "marks": new_marks, "calibration": new_calibration,
-                               "overrides": new_overrides, "sweep_flags": new_sweep}
-                child_corners = (unsaved_corners or {}).get(child_dir, {})
-                # Corners refused by the child go with a save, which keeps them with its copy.
-                keep_corners = bool(child_corners) and save_refused(child_cache_path, base)
-                # Compared in the persisted form (overrides as a sorted list)
-                if (not keep_corners and without_metadata(serialize_dataset_entry(child_cache))
+                child_cache, on_disk = self._child_entry(child_key, slices, sweep_flags)
+                child_corners = (corner_changes or {}).get(child_dir, {})
+                # A child with corner changes is saved even if its entry is unchanged: they
+                # follow its save. Compared in the persisted form (overrides as a sorted list)
+                if (not child_corners and without_metadata(serialize_dataset_entry(child_cache))
                         == without_metadata(serialize_dataset_entry(on_disk))):
                     if base.failed:
                         base.drop_failed()  # the file already holds this slice: nothing left to save
                     continue
-                outcome = save_dataset_cache_file(child_cache_path, child_cache, base)
-                keep_corners_with_conflict_copy(outcome, child_corners)
-                outcomes.append(outcome)
-                if outcome.status != SAVE_WRITTEN:
-                    log_warning(f"Collection {self.name}: {child_key} not saved ({outcome.status})", "COLLECTION")
-                    continue
-
-                # Notify handler registry
-                handler = get_handler_registry().get(child_dir)
-                if handler:
-                    handler.mark_dirty()
-                    handler.force_flush()
-
-                updated_children += 1
-                log_info(f"Collection {self.name}: Distributed to {child_key}: {len(child_cache['marks'])} marks, "
-                         f"{len(child_cache['calibration'])} calibration, {len(child_cache['overrides'])} overrides",
-                         "COLLECTION")
-
-            except Exception as e:
-                log_error(f"Collection {self.name}: Failed to distribute to child {child_key}: {e}", "COLLECTION")
+                outcome = save_dataset_cache_file(child_cache_path, child_cache, base, child_corners)
+            except Exception as exc:  # noqa: BLE001 - one child's error does not stop the others
+                # Not saved: the child's state stays to save (the next save writes it again) and
+                # its outcome says so, like a save that could not be written.
+                log_error(f"Collection {self.name}: Failed to distribute to child {child_key}: {exc}", "COLLECTION")
+                base.mark_failed()
+                outcomes.append(SaveOutcome(SAVE_FAILED, child_cache_path))
                 continue
+            outcomes.append(outcome)
+            if outcome.status != SAVE_WRITTEN:
+                log_warning(f"Collection {self.name}: {child_key} not saved ({outcome.status})", "COLLECTION")
+                continue
+
+            # Notify handler registry (the child's summary; it stays dirty if its flush fails)
+            handler = get_handler_registry().get(child_dir)
+            if handler:
+                handler.mark_dirty()
+                try:
+                    handler.force_flush()
+                except Exception as exc:  # noqa: BLE001 - the child is saved; only its summary is late
+                    log_warning(f"Collection {self.name}: summary of {child_key} not refreshed: {exc}",
+                                "COLLECTION")
+
+            updated_children += 1
+            log_info(f"Collection {self.name}: Distributed to {child_key}: {len(child_cache['marks'])} marks, "
+                     f"{len(child_cache['calibration'])} calibration, {len(child_cache['overrides'])} overrides",
+                     "COLLECTION")
 
         elapsed = time.perf_counter() - start
         log_info(f"Collection {self.name}: Distribution complete, updated {updated_children} children in {elapsed:.3f}s", "COLLECTION")
         return outcomes
+
+    def child_entry_to_save(self, child_dir: Path, marks: Dict[str, Dict[str, Any]],
+                            calibration: Dict[str, Dict[str, Any]], overrides: Set[str],
+                            sweep_flags: Dict[str, bool]) -> Optional[DatasetCache]:
+        """The entry distribute_to_children would save into child ``child_dir`` now, from the
+        collection's state (the same arguments); None for a folder that is not a child. For a
+        copy of a save that did not reach the child (DatasetSession.save_recovery_copies)."""
+        for child_key, path in self._child_dirs.items():
+            if path == child_dir:
+                return self._child_entry(child_key, self._child_slices(marks, calibration, overrides),
+                                         sweep_flags)[0]
+        return None
+
+    def _child_slices(self, marks: Dict[str, Dict[str, Any]], calibration: Dict[str, Dict[str, Any]],
+                      overrides: Set[str]) -> "_ChildSlices":
+        """The collection's state split by child (child key -> local base -> entry). An
+        unresolvable base is logged by resolve() and skipped: it removes nothing from any child."""
+        slices = _ChildSlices({}, {}, {})
+        for prefixed_base, mark_entry in marks.items():
+            resolved = self.resolve(prefixed_base)
+            if resolved is not None:
+                slices.marks.setdefault(resolved.child_key, {})[resolved.local_base] = mark_entry
+        for prefixed_base, calib_entry in calibration.items():
+            resolved = self.resolve(prefixed_base)
+            if resolved is not None:
+                slices.calibration.setdefault(resolved.child_key, {})[resolved.local_base] = calib_entry
+        for prefixed_base in overrides:
+            resolved = self.resolve(prefixed_base)
+            if resolved is not None:
+                slices.overrides.setdefault(resolved.child_key, set()).add(resolved.local_base)
+        return slices
+
+    def _child_entry(self, child_key: str, slices: "_ChildSlices",
+                     sweep_flags: Dict[str, bool]) -> Tuple[DatasetCache, DatasetCache]:
+        """(the entry to save into the child, its entry on disk now): the child's file as it is
+        on disk with its marks, calibration entries (persisted form, serialize_calibration) and
+        overrides replaced by its slice, and its sweep flags only raised, never reset."""
+        child_cache_path = self._child_dirs[child_key] / get_config().dataset_cache_filename
+        on_disk, _ = load_dataset_cache_file(child_cache_path)
+        new_sweep = dict(on_disk["sweep_flags"])
+        new_sweep.update({name: True for name, done in sweep_flags.items() if done})
+        child_cache = {**on_disk,
+                       "marks": deepcopy(slices.marks.get(child_key, {})),
+                       "calibration": serialize_calibration(slices.calibration.get(child_key, {})),
+                       "overrides": slices.overrides.get(child_key, set()),
+                       "sweep_flags": new_sweep}
+        return child_cache, on_disk
 
     def resolve(self, base: str) -> Optional[ResolvedBase]:
         """Resolve a namespaced base "<child key>/<local base>" to the child that owns it.
@@ -384,31 +417,6 @@ class Collection:
             return None
         return self._child_loaders[resolved.child_key].get_metadata(resolved.local_base, channel)
 
-    def delete_entry(self, base: str, mark: Dict[str, Any]) -> bool:
-        """Delete entry from appropriate child dataset, recorded with its own ``mark``."""
-        resolved = self.resolve(base)
-        if resolved is None:
-            return False
-        ok = self._child_loaders[resolved.child_key].delete_entry(resolved.local_base, mark)
-        if ok:
-            # Reload children to reflect changes
-            self.discover_children()
-        return ok
-
-    def restore_from_trash(self) -> int:
-        """Restore all trashed images from all children."""
-        restored = 0
-        for child_key, loader in self._child_loaders.items():
-            child_restored = loader.restore_from_trash()
-            restored += child_restored
-            if child_restored > 0:
-                log_info(f"Collection {self.name}: Restored {child_restored} images from child {child_key}", "COLLECTION")
-
-        if restored:
-            self.discover_children()
-
-        return restored
-
     def count_trash_pairs(self) -> int:
         """Count total trashed images across all children."""
         return sum(loader.count_trash_pairs() for loader in self._child_loaders.values())
@@ -440,15 +448,6 @@ class Collection:
         """Children's cache files whose saves are refused (a conflict, or unreadable) -> their
         conflict copy (None: it could not be written). Never waits for a save in progress."""
         return not_saving(self.save_bases())
-
-    def refuses_writes(self, child_dir: Path) -> bool:
-        """Whether nothing is written into child ``child_dir`` now: its cache file's save would
-        be refused (cache_service.save_refused), or the collection could not read it."""
-        for key, path in self._child_dirs.items():
-            if path == child_dir:
-                base = self._child_bases.get(key)
-                return base is None or save_refused(path / get_config().dataset_cache_filename, base)
-        return True
 
     @property
     def marks(self) -> Dict[str, Dict[str, Any]]:

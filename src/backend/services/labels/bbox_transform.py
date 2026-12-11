@@ -13,7 +13,9 @@ the single implementation used to draw, hit-test and edit labels.
 lens distortion that bends its edges is bounded); ``channel_projection`` uses it to
 project a box to the other camera. Projected labels are COMPUTED, not stored: only
 source labels are saved and projections are recalculated on display and export, so
-they follow calibration improvements automatically.
+they follow calibration improvements automatically. In the rectified view they are
+projected straight into the undistorted image, as the export does, and
+``DisplayMapping.to_display(..., undistorted=True)`` places them in the view.
 """
 from __future__ import annotations
 
@@ -23,7 +25,6 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Tuple
 import cv2
 import numpy as np
 
-from common.log_utils import log_warning
 from config import get_config
 
 if TYPE_CHECKING:
@@ -31,6 +32,11 @@ if TYPE_CHECKING:
 
 BBox = Tuple[float, float, float, float]
 Point = Tuple[float, float]
+
+
+class BoxMappingError(ValueError):
+    """A box could not be mapped: the pixel mapping failed (OpenCV) or gave non-finite points.
+    Unlike a box that falls outside the target image (None), this is an error to report."""
 
 
 # =============================================================================
@@ -114,13 +120,14 @@ class DisplayMapping:
     alignment: Optional["AlignmentTransform"] = None
 
     @property
-    def _undistorts(self) -> bool:
+    def shows_undistorted(self) -> bool:
+        """True when the view shows the undistorted image (rectified, with the intrinsics)."""
         return self.rectified and self.camera_matrix is not None and self.distortion is not None
 
     @property
     def is_identity(self) -> bool:
         """True when the view shows the stored frame as it is."""
-        return self.original_size is None or (self.alignment is None and not self._undistorts)
+        return self.original_size is None or (self.alignment is None and not self.shows_undistorted)
 
     @property
     def display_size(self) -> Optional[Tuple[int, int]]:
@@ -129,23 +136,37 @@ class DisplayMapping:
             return self.alignment.output_size
         return self.original_size
 
-    def to_display(self, bbox: BBox) -> Optional[BBox]:
-        """Stored box -> displayed box; None when no part of it is in view."""
-        if self.is_identity:
+    def to_display(self, bbox: BBox, *, undistorted: bool = False) -> Optional[BBox]:
+        """Stored box -> displayed box; None when no part of it is in view.
+
+        With ``undistorted`` the box is given in the undistorted image that keeps the
+        camera matrix (the export's, ``channel_projection.undistort_pixels``) instead of
+        the stored raw one, for a view that shows the undistorted image: both are pinhole
+        images of the same rays, so its corners map exactly.
+        """
+        if self.is_identity and not undistorted:
             return bbox
-        points = self.points_to_display(bbox_corners(bbox))
+        points = self.points_to_display(bbox_corners(bbox), undistorted=undistorted)
         return _enclosing_box(points, self.display_size)  # type: ignore[arg-type]
 
-    def points_to_display(self, points: Iterable[Point]) -> Any:
+    def points_to_display(self, points: Iterable[Point], *, undistorted: bool = False) -> Any:
         """Stored normalised points -> display pixel coordinates (Nx2 array).
 
         Needs ``original_size``; used for box corners and calibration corners. The
         points are undistorted here (the single point undistortion, float64), then
-        placed in the aligned view by the alignment.
+        placed in the aligned view by the alignment. With ``undistorted`` the points are
+        given in the export's undistorted image (see to_display), which only a view
+        showing the undistorted image can place (ValueError otherwise).
         """
         orig_w, orig_h = self.original_size  # type: ignore[misc]
         norm = np.asarray(list(points), dtype=np.float64).reshape(-1, 2)
-        pixels = self._undistort(norm * (orig_w, orig_h))
+        if undistorted:
+            if not self.shows_undistorted:
+                raise ValueError("points of the undistorted image need a view that shows it")
+            pixels = undistorted_to_rectified_view(self.camera_matrix, self.distortion, (orig_w, orig_h),
+                                                   norm * (orig_w, orig_h))
+        else:
+            pixels = self._undistort(norm * (orig_w, orig_h))
         if self.alignment is None:
             return pixels
         if self.channel == "visible":
@@ -165,7 +186,7 @@ class DisplayMapping:
                 else self.alignment.transform_lwir_points_inverse
             )
             points = inverse(points)
-        if self._undistorts:
+        if self.shows_undistorted:
             points = self._distort(points)
         return _enclosing_box(points, self.original_size)  # type: ignore[arg-type]
 
@@ -182,13 +203,11 @@ class DisplayMapping:
         """(camera, distortion, new camera) as undistort_pixmap uses them."""
         cam = np.array(self.camera_matrix, dtype=np.float64)
         dist = np.array(self.distortion, dtype=np.float64).reshape(-1)
-        size = tuple(self.original_size)  # type: ignore[arg-type]
-        new_cam, _ = cv2.getOptimalNewCameraMatrix(cam, dist, size, 1, size)
-        return cam, dist, new_cam
+        return cam, dist, rectified_view_camera(cam, dist, self.original_size)  # type: ignore[arg-type]
 
     def _undistort(self, points: Any) -> Any:
         """Original pixels -> undistorted pixels (no-op unless the view is rectified)."""
-        if not self._undistorts:
+        if not self.shows_undistorted:
             return points
         cam, dist, new_cam = self._new_camera_matrix()
         pts = np.asarray(points, dtype=np.float64).reshape(-1, 1, 2)
@@ -205,6 +224,28 @@ class DisplayMapping:
         ])
         projected, _ = cv2.projectPoints(rays, np.zeros(3), np.zeros(3), cam, dist)
         return projected.reshape(-1, 2)
+
+
+def rectified_view_camera(camera_matrix: Any, distortion: Any, image_size: Tuple[int, int]) -> Any:
+    """The camera matrix of the rectified view of an image of ``image_size`` (width, height):
+    the one that keeps the whole raw image (cv2.getOptimalNewCameraMatrix, alpha 1), as
+    undistort_pixmap draws it (it calls this)."""
+    camera = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
+    size = (int(image_size[0]), int(image_size[1]))
+    new_camera, _ = cv2.getOptimalNewCameraMatrix(
+        camera, np.asarray(distortion, dtype=np.float64).reshape(-1), size, 1, size)
+    return new_camera
+
+
+def undistorted_to_rectified_view(camera_matrix: Any, distortion: Any, image_size: Tuple[int, int],
+                                  pixels: Any) -> Any:
+    """(N, 2) pixels of the undistorted image that keeps the camera matrix (the export's) ->
+    the same points in the rectified view (rectified_view_camera). Both are pinhole images of
+    the same rays, so the map is K_view K^-1, exact."""
+    camera = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
+    affine = (rectified_view_camera(camera, distortion, image_size) @ np.linalg.inv(camera))[:2]
+    points = np.asarray(pixels, dtype=np.float64).reshape(-1, 2)
+    return points @ affine[:, :2].T + affine[:, 2]
 
 
 def _enclosing_box(points: Any, size: Tuple[int, int]) -> Optional[BBox]:
@@ -236,7 +277,8 @@ def map_box(
 
     Points along the box's sides go through ``mapping`` ((N, 2) source pixels -> (N, 2) target
     pixels); the result is the enclosing box clamped to the target image, normalized to it.
-    None when it falls outside, or the mapping fails or gives non-finite points.
+    None when it falls outside. Raises BoxMappingError when the mapping fails (cv2.error) or
+    gives non-finite points: the caller reports the box it could not map.
     """
     src_w, src_h = source_image_size
     x1, y1, x2, y2 = bbox_to_xyxy(bbox)
@@ -252,8 +294,7 @@ def map_box(
     try:
         mapped = np.asarray(mapping(outline), dtype=np.float64).reshape(-1, 2)
     except cv2.error as exc:
-        log_warning(f"box mapping failed: {exc}", "LABELS")
-        return None
+        raise BoxMappingError(f"box {tuple(bbox)} could not be mapped: {exc}") from exc
     if not np.all(np.isfinite(mapped)):
-        return None
+        raise BoxMappingError(f"box {tuple(bbox)} maps to non-finite points")
     return _enclosing_box(mapped, target_image_size)

@@ -11,6 +11,7 @@ their child dataset by the caller (Collection.resolve) before reaching this modu
 """
 from __future__ import annotations
 
+import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -130,8 +131,32 @@ def save_conflict_corners(conflict_copy: Path, corners: Mapping[str, Mapping[str
     return None
 
 
+def _corner_points(value: Any) -> Optional[List[List[float]]]:
+    """A channel's corners as ``[[x, y], ...]`` of finite floats, or None when any point is
+    not two finite numbers."""
+    if not isinstance(value, list):
+        return None
+    points: List[List[float]] = []
+    for point in value:
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            return None
+        try:
+            x, y = float(point[0]), float(point[1])
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        points.append([x, y])
+    return points
+
+
 def load_corners(dataset_dir: Path, local_base: str) -> Optional[Dict[str, Any]]:
     """Load corners for a specific image from its individual file.
+
+    A channel whose corners are not all pairs of finite numbers (a damaged file) is left out
+    with a warning that names the file, as is its interpolation data: it reads as not
+    detected, so no solve takes it. An image size that is not two positive integers is left
+    out the same way. A file that cannot be read gives None, with a warning.
 
     Args:
         dataset_dir: Path to the dataset
@@ -148,7 +173,7 @@ def load_corners(dataset_dir: Path, local_base: str) -> Optional[Dict[str, Any]]
         return None
 
     try:
-        data = load_yaml(corners_file)
+        data = load_yaml(corners_file, strict=True)
 
         if not data:
             return None
@@ -159,8 +184,12 @@ def load_corners(dataset_dir: Path, local_base: str) -> Optional[Dict[str, Any]]
             corner_data = data.get(channel)
             if corner_data is None:
                 continue  # Skip None/missing channels
-            elif isinstance(corner_data, list):
-                corners[channel] = [[float(pt[0]), float(pt[1])] for pt in corner_data if len(pt) == 2]
+            points = _corner_points(corner_data)
+            if points is None:
+                log_warning(f"{corners_file}: the {channel} corners are not all pairs of finite numbers; "
+                            "they are ignored (detect the chessboard again)", "CORNERS")
+                continue
+            corners[channel] = points
             meta_data = data.get(f"{channel}_meta")
             if isinstance(meta_data, list):
                 corners[f"{channel}_meta"] = [float(v) for v in meta_data]
@@ -171,8 +200,15 @@ def load_corners(dataset_dir: Path, local_base: str) -> Optional[Dict[str, Any]]
             image_sizes: Dict[str, Tuple[int, int]] = {}
             for ch in CHANNEL_DIR_NAMES:
                 ch_size = image_size_data.get(ch)
-                if isinstance(ch_size, (list, tuple)) and len(ch_size) >= 2:
+                if ch_size is None:
+                    continue
+                if (isinstance(ch_size, (list, tuple)) and len(ch_size) == 2
+                        and all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+                                and float(v).is_integer() for v in ch_size)):
                     image_sizes[ch] = (int(ch_size[0]), int(ch_size[1]))
+                else:
+                    log_warning(f"{corners_file}: the {ch} image size {ch_size!r} is not two positive "
+                                "integers; it is ignored", "CORNERS")
             if image_sizes:
                 corners["image_size"] = image_sizes
 
@@ -187,7 +223,7 @@ def load_corners(dataset_dir: Path, local_base: str) -> Optional[Dict[str, Any]]
         return corners
 
     except Exception as e:
-        log_debug(f"❌ Failed to load corners for {local_base}: {e}", "CORNERS")
+        log_warning(f"Cannot read the corners of {local_base} in {corners_file}: {e}", "CORNERS")
         return None
 
 
@@ -232,6 +268,21 @@ def delete_corners(dataset_dir: Path, local_base: str) -> None:
     if corners_file.exists():
         log_debug(f"🗑️  Deleting corners file for {local_base} in {dataset_dir.name}", "CORNERS")
         corners_file.unlink()
+
+
+def apply_corner_change(dataset_dir: Path, local_base: str, corners: Optional[Dict[str, Any]]) -> bool:
+    """Write an image's corner file with ``corners`` as the session holds them ("image_size"
+    and "provenance" included), or delete it when None; whether it was done. False when it
+    could not be (logged), so the caller keeps the change to make again."""
+    if corners is not None:
+        return save_corners(dataset_dir, local_base, corners, image_sizes=corners.get("image_size"),
+                            provenance=corners.get("provenance"))
+    try:
+        delete_corners(dataset_dir, local_base)
+    except OSError as exc:
+        log_warning(f"Cannot delete the corner file of {local_base} in {dataset_dir}: {exc}", "CORNERS")
+        return False
+    return True
 
 
 def list_images_with_corners(dataset_dir: Path) -> List[str]:

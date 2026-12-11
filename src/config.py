@@ -199,6 +199,10 @@ class AppConfig:
     # Next to a conflict copy, the corner files its holder could not write into the dataset,
     # as "<conflict copy name><suffix>" (calibration_corners_io.save_conflict_corners).
     dataset_conflict_corners_suffix: str = ".corners"
+    # Changes that could not be saved into a dataset, kept where the user chose when closing it,
+    # as "<dataset folder name><dataset_cache_filename><infix><time>", in the conflict copy's
+    # format (cache_service.save_recovery_copy).
+    dataset_recovery_infix: str = ".recovery-"
     summary_cache_filename: str = ".summary_cache.yaml"
     labels_summary_cache_filename: str = ".labels_summary_cache.yaml"
     stereo_alignment_filename: str = ".stereo_alignment.yaml"

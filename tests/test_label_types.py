@@ -389,6 +389,25 @@ def test_install_workspace_labels_config_accepts_the_workspace_copy_itself(tmp_p
     assert _class_names(LabelConfig.from_yaml(ws_config)) == ["person"]
 
 
+def test_install_workspace_labels_config_that_cannot_be_written_keeps_the_old_copy(tmp_path, monkeypatch):
+    """The copy replaces the workspace schema atomically: a write that fails half way (a full
+    disk) leaves the old copy whole, no temporary file behind, and says it was not copied."""
+    import common.yaml_utils as yaml_utils
+
+    ws_config = _write_schema(tmp_path / "ws" / get_config().labels_config_filename, ["person"])
+    before = ws_config.read_bytes()
+    chosen = _write_schema(tmp_path / "other.yaml", ["car"])
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(yaml_utils.os, "fsync", full_disk)
+    assert install_workspace_labels_config(chosen, tmp_path / "ws") is None
+
+    assert ws_config.read_bytes() == before
+    assert sorted(p.name for p in ws_config.parent.iterdir()) == [ws_config.name]
+
+
 # --- 'Configure labels YAML…' in the real viewer ---------------------------------------
 
 @pytest.fixture
@@ -601,3 +620,23 @@ def test_min_confidence_is_one_number_for_every_channel_or_one_per_channel(tmp_p
     assert [classes["6"].min_confidence_for(ch) for ch in ("visible", "lwir")] == [0.35, 0.45]
     assert [classes["12"].min_confidence_for(ch) for ch in ("visible", "lwir")] == [0.25, None]
     assert [classes["2"].min_confidence_for(ch) for ch in ("visible", "lwir")] == [None, None]
+
+
+def test_configure_label_yaml_whose_workspace_copy_cannot_be_written_says_so(label_viewer, monkeypatch, tmp_path):
+    """No exception leaves the menu entry: the schema is loaded, and the message says the
+    workspace copy (which every dataset of the workspace reads) was not replaced."""
+    from PyQt6.QtWidgets import QMessageBox
+    from backend.services.labels import label_types
+
+    ws_config = Path(label_viewer.workspace_dir) / get_config().labels_config_filename
+    before = ws_config.read_bytes()
+    chosen = _write_schema(tmp_path / "other.yaml", ["car"])
+    monkeypatch.setattr(label_types, "copy_yaml", lambda *args, **kwargs: False)
+    label_viewer.test_messages.clear()
+
+    _configure(label_viewer, monkeypatch, chosen, QMessageBox.StandardButton.Yes)
+
+    assert ws_config.read_bytes() == before
+    titles = [title for title, _text in label_viewer.test_messages]
+    assert titles == ["Configure labels YAML"]
+    assert str(ws_config) in label_viewer.test_messages[0][1]

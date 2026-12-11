@@ -18,7 +18,8 @@ The first level with ANY calibration file is the source: both files come from th
 a missing one is None. A broken level gives that source with a ``problem`` and no files, and
 the search never falls through to the next level. Broken means: a file that cannot be read or
 parsed, an intrinsic file without valid channels, an extrinsic file without rotation and
-translation, a default whose files are missing or in two folders, or a malformed settings file.
+translation, a camera matrix, distortion, rotation or translation with a value that is not a
+finite number, a default whose files are missing or in two folders, or a malformed settings file.
 
 An extrinsic file records the intrinsic file it was solved with (``intrinsic_ref``, written by
 the extrinsic solver); ``extrinsic_stale`` says whether the resolved intrinsic is another one
@@ -39,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 
@@ -166,15 +167,26 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _numeric_shape(value: Any) -> Optional[Tuple[int, ...]]:
-    """Shape of a nested list of numbers, or None when it is not one."""
+def _numeric_array(value: Any) -> Optional[np.ndarray]:
+    """A nested list of numbers as an array, or None when it is not one."""
     if not isinstance(value, list):
         return None
     try:
-        array = np.asarray(value, dtype=np.float64)
+        return np.asarray(value, dtype=np.float64)
     except (TypeError, ValueError):
         return None
-    return array.shape
+
+
+def _numeric_shape(value: Any) -> Optional[Tuple[int, ...]]:
+    """Shape of a nested list of numbers, or None when it is not one."""
+    array = _numeric_array(value)
+    return array.shape if array is not None else None
+
+
+def _check_finite(value: Any, path: Path, what: str) -> None:
+    """Raise CalibrationReadError when the (shape-checked) numbers of ``what`` are not all finite."""
+    if not np.isfinite(_numeric_array(value)).all():  # type: ignore[arg-type]
+        raise CalibrationReadError(f"{path}: {what} has values that are not finite numbers")
 
 
 def _size_pair(value: Any) -> Optional[Tuple[int, int]]:
@@ -210,6 +222,8 @@ def _parse_intrinsic(data: Dict[str, Any], path: Path) -> _Intrinsic:
         shape = _numeric_shape(section.get("distortion"))
         if shape is None or len(shape) != 1 or not shape[0]:
             raise CalibrationReadError(f"{path}: channel '{channel}' has no distortion coefficients")
+        for key in ("camera_matrix", "distortion"):
+            _check_finite(section[key], path, f"channel '{channel}' {key}")
         size = _size_pair(section.get("image_size"))
         if size is None:
             raise CalibrationReadError(f"{path}: channel '{channel}' has no image_size [width, height]")
@@ -245,6 +259,8 @@ def _parse_extrinsic(data: Any, path: Path) -> Dict[str, Any]:
     shape = _numeric_shape(data.get("translation"))
     if shape is None or int(np.prod(shape)) != 3:
         raise CalibrationReadError(f"{path} has no 3-element translation")
+    for key in ("rotation", "translation"):
+        _check_finite(data[key], path, key)
     return data
 
 
@@ -437,7 +453,46 @@ def effective_square_size_mm(loaded: LoadedCalibration) -> Tuple[Optional[float]
     if loaded.square_size is not None:
         value, unit = loaded.square_size
         return value * _MM_PER_UNIT[unit], SQUARE_SIZE_FROM_FILE
-    workspace_root = loaded.resolution.workspace_root
+    return _configured_square_size_mm(loaded.resolution.workspace_root)
+
+
+class SolveSquareSize(NamedTuple):
+    """The square size a solve records by default (square_size_for_solve)."""
+
+    size: Optional[Tuple[float, str]]  # (value, unit) as it would be written; None when none is set
+    origin: Optional[str]              # where it came from: a SQUARE_SIZE_FROM_* value
+
+    @property
+    def mm(self) -> Optional[float]:
+        return self.size[0] * _MM_PER_UNIT[self.size[1]] if self.size is not None else None
+
+
+def square_size_for_solve(folder: Path, workspace_root: Optional[Path] = None) -> SolveSquareSize:
+    """The square size (value, unit) a calibration solved in ``folder`` records in its file
+    unless the person gives another when starting it (calibration_store.save_intrinsic_solve).
+
+    It is the effective square size of the calibration ``folder`` uses before the solve
+    (effective_square_size_mm: the file's own, as written, else the workspace's, else the app
+    default), so a solve keeps the size the chain gives instead of the app default. A broken
+    source level skips to the workspace's. Raises CalibrationReadError when the workspace
+    settings are needed but malformed.
+    """
+    resolution = resolve_calibration(folder, workspace_root)
+    loaded = _loaded(resolution, None, None)
+    if not resolution.broken:
+        try:
+            loaded = load_calibration(resolution)
+        except CalibrationReadError:
+            pass  # changed or unreadable since it was resolved: as a broken level
+    if loaded.square_size is not None:
+        return SolveSquareSize(loaded.square_size, SQUARE_SIZE_FROM_FILE)
+    value, origin = effective_square_size_mm(loaded)
+    return SolveSquareSize((value, "mm"), origin) if value is not None else SolveSquareSize(None, None)
+
+
+def _configured_square_size_mm(workspace_root: Optional[Path]) -> Tuple[Optional[float], Optional[str]]:
+    """The square side the settings give when no calibration file does: the workspace's, else
+    the app default; (None, None) when neither is set."""
     if workspace_root is not None:
         settings, problem = load_workspace_config(workspace_root)
         if problem is not None:

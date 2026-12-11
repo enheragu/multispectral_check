@@ -133,7 +133,13 @@ Once corners are detected, calibration runs in two stages. The **intrinsic** sta
 
 ### Object points in unit squares
 
-Object points are laid out as a unit grid (`np.mgrid[0:cols, 0:rows]`), **not** scaled by the physical square size. The intrinsics (focal length, principal point, distortion) do not depend on this scale, so the solve is correct. As a result, the translation and the baseline in the extrinsic YAML are in chessboard squares. The physical scale is stored only as `square_size` in the intrinsic YAML (from `chessboard_square_size_mm` in `config.py`), and the calibration report uses it to show the translation in metric units. Unit squares also keep any later board reconstruction consistent with the solver.
+Object points are laid out as a unit grid (`np.mgrid[0:cols, 0:rows]`), **not** scaled by the physical square size. The intrinsics (focal length, principal point, distortion) do not depend on this scale, so the solve is correct. As a result, the translation and the baseline in the extrinsic YAML are in chessboard squares. The physical scale is stored only as `square_size` in the intrinsic YAML: the side confirmed in the *Compute calibration matrices* popup, which is filled in with the square size that applies to the dataset (the one its intrinsic file already gives, else the workspace setting, else `chessboard_square_size_mm` in `config.py`); a value left as filled in is saved as it was written, unit included. The calibration report uses it to show the translation in metric units. Unit squares also keep any later board reconstruction consistent with the solver.
+
+### Views a solve takes
+
+One rule decides which views a solve takes, and the compute popup counts them with it. A view is taken when its image size is known, it has every corner of the pattern, and all its corners are finite numbers. The intrinsic solve of a channel takes the views of the most common image size of that channel (on a tie, the larger size); the stereo solve takes the pairs whose images have the size of each channel's intrinsics. The views left out are counted by reason in the log, in the popup, and in the status message at the end of the solve. A channel, or the stereo solve, with fewer than 3 views left is not solved, and its calibration stays as it was. A corner file with a point that is not a pair of finite numbers is ignored for that channel, with a warning that names it.
+
+A solve never saves a camera matrix, distortion, rotation, translation, or error that is not finite, and a calibration file that holds one is broken (see [Lookup order](#lookup-order)). *View › Undistort images* applies a channel's calibration only to images of the size it was solved at.
 
 ### View cap and priority selection
 
@@ -176,6 +182,12 @@ The MAD test is *relative*, so the absolute ceiling is what drops clearly bad vi
 
 **Unreliable results.** When too few views or pairs are under the ceiling, the stop conditions keep them all, and the final RMS error stays above the ceiling. The solve still saves that result, since it may be better than none, but it marks it with `reliable: false` and the reason (`unreliable_reason`). The app then shows a warning, and the calibration report and the dataset statistics mark the result as unreliable in red. Adding or recapturing calibration images is the usual remedy. With our setup, this happened when a single short session with a moving board was calibrated on its own.
 
+### Saving a solve
+
+A solve computes everything it saves, the data of the calibration report included, before it writes anything, so cancelling it leaves the files as they were. An intrinsic solve rewrites only the channels it solved, in `calibration_intrinsic.yaml` and in `.calibration_errors_cached.yaml`, and keeps the other channel and the `stereo` section. A stereo solve rewrites `calibration_extrinsic.yaml` and the `stereo` section. The files of one solve are written together: when one cannot be written, those already written get their previous content back, and the message says that nothing was saved.
+
+Only a saved solve changes anything else. The automatic outlier flags of the solved channels are replaced by the views that solve rejected, and, at a collection root, the calibration files of the collection's datasets are deleted so that they use the collection's calibration. A failed or cancelled solve keeps the earlier flags and files.
+
 ### Progress
 
 Each rejection round reports its progress. A full line goes to the terminal (`[calib lwir] iter 3/5 · 268 views · RMS 0.341px`, `[stereo] …`) and a short label to the GUI progress bar. The intrinsic channels report separately, as they solve in parallel. In the `[stereo]` line, RMS is the value that `stereoCalibrate` returns, not the saved per-pair error.
@@ -199,8 +211,8 @@ The workspace root bounds the search: only folders strictly below it count, and 
 The first place with **any** calibration file is the source. Both files come from that place, and a missing one stays missing: a collection with an intrinsic file but no extrinsic gives its datasets no stereo calibration, even if the workspace default has one. A broken source is never replaced by the next one either. It is shown as broken, with its problem, in the status bar, the export dialog and the calibration report, until it is fixed. A source is broken when:
 
 - a file cannot be read or parsed;
-- the intrinsic file has no valid `channels` (each with a 3×3 `camera_matrix`, its `distortion` coefficients, and its `image_size` as `[width, height]`), or gives `pattern_size` other than as `[columns, rows]` or `square_size` other than as `{value: <positive number>, unit: mm | cm | m}`;
-- the extrinsic file has no 3×3 `rotation` or no 3-element `translation`;
+- the intrinsic file has no valid `channels` (each with a 3×3 `camera_matrix`, its `distortion` coefficients, and its `image_size` as `[width, height]`, all finite numbers), or gives `pattern_size` other than as `[columns, rows]` or `square_size` other than as `{value: <positive number>, unit: mm | cm | m}`;
+- the extrinsic file has no 3×3 `rotation` or no 3-element `translation` of finite numbers;
 - the workspace default points to missing files (for example, absolute paths written on another machine) or to files in two different folders, or the workspace settings file is malformed. The default must then be set again, or cleared, from the Workspace menu.
 
 ### Solving with an inherited calibration
@@ -212,7 +224,7 @@ Both solves also stamp their file with `provenance` (`{at, by, app_version, orig
 ### Where it shows
 
 - **Status bar**: a dataset that does not use its own calibration shows where it comes from, such as "Calibration: inherited from BremenCalibration (collection)", in red with the problem when it cannot be used.
-- **Calibration report**: for an inherited calibration, a header names the source and when its intrinsic and stereo parts were solved. The coverage and pose charts come from the chessboard images of the source dataset or collection, and the report never writes into another dataset. A broken calibration shows the problem and how to fix it.
+- **Calibration report**: for an inherited calibration, a header names the source and when its intrinsic and stereo parts were solved. The coverage and pose charts come from the chessboard images of the source dataset or collection, and the report never writes into another dataset. The report data is cached and computed again when the calibration files or the corner files change. A broken calibration shows the problem and how to fix it.
 - **Reprojection errors**: the per-view and per-pair errors (read from `.calibration_errors_cached.yaml`, shown in the **Check calibration outliers** dialog) are shown only for a dataset's own calibration; an inherited calibration shows none, since it was solved on other images.
 - **Export**: each dataset is exported with the calibration it resolves to. `.export_info.yaml` records it per dataset (`calibration`: source, source folder, and each file's name, solve time and SHA-256 hash) and keeps the content of every calibration applied once, in a `calibrations` map keyed by those hashes. Versions before 0.12.0 could combine a dataset's own intrinsics with the default extrinsic, and recorded only one snapshot.
 - **`.stereo_alignment.yaml`** records the calibration it was computed with. At a collection root it is written only when every dataset below uses that same calibration; otherwise an existing one is deleted, so external tools never read a stale file.
@@ -247,7 +259,7 @@ The corner files (`calibration/<base>.yaml`, one per image) are the raw output o
 - **Trash**: when a candidate's pair goes to the trash, its corners are kept with the archived entry in `.image_labels.yaml` and its corner file is deleted, also when the image was never displayed. **Restore** writes the corner file back and brings the entry back as it was (automatic or manual, outlier flags included).
 - **Reset dataset** keeps the corner files, so the images with corners come back as automatic candidates with their detection results.
 - **Outlier flags** belong to existing candidates: selecting outliers in the **Check calibration outliers** dialog never creates a candidate, and a rerun keeps the images excluded by hand.
-- **Provenance**: each corner file records the detection that wrote it (`provenance`, origin `sweep:chessboard` from the GUI, `cli` from the command line), and each entry records how it became a candidate, its last detection, and each outlier flag (`provenance.candidate`, `provenance.detection`, `provenance.outlier.<channel>`). An outlier flag stamped `manual` was set by a person and survives the reset before each solve; any other flag, or one without a stamp (written before provenance existed), is cleared then.
+- **Provenance**: each corner file records the detection that wrote it (`provenance`, origin `sweep:chessboard` from the GUI, `cli` from the command line), and each entry records how it became a candidate, its last detection, and each outlier flag (`provenance.candidate`, `provenance.detection`, `provenance.outlier.<channel>`). An outlier flag stamped `manual` was set by a person and survives every solve. Any other flag, or one without a stamp (written before provenance existed), is automatic: the solve offers its view again, and the flag is replaced by that solve's rejected views once its result is saved (see [Saving a solve](#saving-a-solve)).
 
 ### From the command line
 

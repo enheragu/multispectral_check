@@ -60,7 +60,8 @@ VISIBLE_CHART_FILL = style.VISIBLE_CHART_FILL_QCOLOR
 # The note on an extrinsic solved with other intrinsics: a warning, not an error.
 STALE_NOTE_COLOR = "#b35900"
 
-_SQUARE_SIZE_ORIGIN = {
+# Where the square size came from (effective_square_size_mm), as the dialogs show it
+SQUARE_SIZE_ORIGIN = {
     SQUARE_SIZE_FROM_FILE: "from the calibration file",
     SQUARE_SIZE_FROM_WORKSPACE: "from the workspace settings",
     SQUARE_SIZE_FROM_APP: "app default",
@@ -136,7 +137,7 @@ class CalibrationCheckDialog(QDialog):
             return None, f"Unknown: {exc}"
         if square_size_mm is None:
             return None, "Not specified"
-        return square_size_mm, f"{square_size_mm:g} mm ({_SQUARE_SIZE_ORIGIN[origin]})"
+        return square_size_mm, f"{square_size_mm:g} mm ({SQUARE_SIZE_ORIGIN[origin]})"
 
     def _load_report_data(self) -> Dict[str, Any]:
         """Chart data (calibration_report_cache.report_data), pose distances in metres when the

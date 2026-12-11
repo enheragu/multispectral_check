@@ -113,6 +113,55 @@ def test_reset_dataset_keeps_the_corners_of_a_trashed_candidate(workspace, viewe
     assert load_corners(ds, "b2") == original
 
 
+def test_reset_dataset_says_how_many_pairs_stay_in_the_trash(workspace, viewer, monkeypatch):
+    from backend.dataset_loader import DatasetLoader
+
+    ds = vh.make_dataset(workspace / "dsA", ["b1", "b2", "b3"])
+    vh.prepare_dataset(ds, {"b2": REASON_BLURRY, "b3": REASON_BLURRY}, trash=["b2", "b3"])
+    viewer._load_dataset(ds)
+    vh.answer_text(monkeypatch, "dsA")
+    real_restore = DatasetLoader._restore_image
+    monkeypatch.setattr(DatasetLoader, "_restore_image", lambda self, image_path, *args: (
+        False if Path(image_path).stem == "b2" else real_restore(self, image_path, *args)))
+    viewer.test_messages.clear()
+
+    viewer.dataset_actions.reset_dataset()
+
+    assert (ds / "lwir" / "b3.png").exists() and (ds / "to_delete" / "lwir" / "b2.png").exists()
+    assert any("1 pair could not be restored" in text for _, text in viewer.test_messages)
+
+
+@pytest.mark.parametrize("scope", ["selected_dataset", "workspace"])
+def test_a_reset_from_the_workspace_panel_says_how_many_pairs_stay_in_the_trash(workspace, monkeypatch, scope):
+    """Only Dataset › Reset said so; the panel's resets said "reset" and left it to the log."""
+    from backend.dataset_loader import DatasetLoader
+
+    ds = vh.make_dataset(workspace / "dsA", ["b1", "b2", "b3"])
+    vh.prepare_dataset(ds, {"b2": REASON_BLURRY, "b3": REASON_BLURRY}, trash=["b2", "b3"])
+    real_restore = DatasetLoader._restore_image
+    monkeypatch.setattr(DatasetLoader, "_restore_image", lambda self, image_path, *args: (
+        False if Path(image_path).stem == "b2" else real_restore(self, image_path, *args)))
+    viewer = vh.open_viewer(monkeypatch, workspace)
+    try:
+        viewer.test_messages.clear()
+        if scope == "selected_dataset":
+            panel = viewer.workspace_panel
+            panel._selected_index = [info.path for info in panel._infos].index(ds)
+            vh.answer_text(monkeypatch, "dsA")
+            panel._reset_selected_dataset()
+        else:
+            vh.answer_text(monkeypatch, "RESET")
+            viewer._handle_workspace_reset_all()
+            vh.wait_for_workers()
+            _process_events_until(lambda: any(title == "Reset workspace" for title, _ in viewer.test_messages))
+
+        assert (ds / "lwir" / "b3.png").exists() and (ds / "to_delete" / "lwir" / "b2.png").exists()
+        said = [text for _, text in viewer.test_messages if "1 pair could not be restored" in text]
+        assert said and (scope == "selected_dataset" or "dsA (1)" in said[0])
+    finally:
+        vh.close_viewer(viewer)
+
+
 # ----------------------------------------------------------------------------------------
 # Restore all
 # ----------------------------------------------------------------------------------------
@@ -252,8 +301,9 @@ def test_closing_the_viewer_while_delete_by_reason_runs_keeps_the_tags(workspace
     original_cancel = _DeleteByReasonWorker.cancel
 
     def cancel(self):
-        original_cancel(self)
+        started = original_cancel(self)
         release.set()  # the worker ends the move in course, then stops
+        return started
 
     monkeypatch.setattr(_DeleteByReasonWorker, "cancel", cancel)
     viewer = vh.open_viewer(monkeypatch, workspace)
@@ -388,13 +438,14 @@ def test_delete_selected_moves_the_marked_pairs_and_restore_brings_everything_ba
         assert (ds / "labels" / "lwir" / f"{base}.yaml").exists()  # labels and suggestions stay
         assert (ds / "labels" / "suggestions" / f"{base}.yaml").exists()
     assert (ds / "lidar" / "b3.bin").exists()
-    assert not get_corners_file(ds, "b2").exists()  # carried by the archive while trashed
     assert viewer.session.get_all_bases() == ["b1", "b3", "b5"]
     assert viewer._current_base() in {"b1", "b3", "b5"}
     assert not viewer.ui.btn_delete_marked.isEnabled()
     assert viewer.test_messages[-1][0] == "Moved successfully"
     viewer._flush_cache(wait=True)
     assert vh.saved_marks(ds) == {}
+    # Carried by the archive while trashed: the file goes with the save of that archive.
+    assert not get_corners_file(ds, "b2").exists()
 
     viewer.restore_images()
     viewer._flush_cache(wait=True)

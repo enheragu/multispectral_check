@@ -453,9 +453,9 @@ def _stereo_samples():
         lwir = cv2.projectPoints(_object_points(), rvec, tvec, K, DIST)[0]
         visible = cv2.projectPoints(_object_points(), cv2.Rodrigues(rotation @ board)[0],
                                     rotation @ tvec + translation, K, DIST)[0]
-        samples.append(CalibrationExtrinsicSample(base=f"p{i:02d}", lwir_path=Path("l"), visible_path=Path("v"),
-                                                  lwir_corners=_normalized(lwir),
-                                                  visible_corners=_normalized(visible)))
+        samples.append(CalibrationExtrinsicSample(base=f"p{i:02d}", lwir_corners=_normalized(lwir),
+                                                  visible_corners=_normalized(visible),
+                                                  lwir_size=(W, H), visible_size=(W, H)))
     return samples
 
 

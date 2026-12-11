@@ -66,11 +66,12 @@ def test_extrinsic_defaults_also_work():
     assert 0.5 <= t <= 7.0
 
 
-def test_unreliable_only_when_final_error_is_above_the_ceiling():
+def test_unreliable_only_when_final_error_is_above_the_ceiling_or_not_a_number():
     from backend.services.calibration.outlier_rejection import unreliable_reason
 
     assert unreliable_reason(0.8, ceiling_px=7.0, kept=34, unit="pairs") is None
     assert unreliable_reason(7.0, ceiling_px=7.0, kept=34, unit="pairs") is None
-    assert unreliable_reason(None, ceiling_px=7.0, kept=0, unit="pairs") is None
+    for rms in (None, float("nan"), float("inf")):
+        assert "not a finite number" in unreliable_reason(rms, ceiling_px=7.0, kept=0, unit="pairs")
     reason = unreliable_reason(52.6, ceiling_px=7.0, kept=61, unit="pairs")
     assert reason is not None and "52.60 px" in reason and "61 pairs kept" in reason

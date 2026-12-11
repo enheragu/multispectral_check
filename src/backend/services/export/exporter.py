@@ -16,12 +16,26 @@ A calibration is applied only when the export uses it (a requested transform nee
 projects the labels between the channels); only then must the images be the size it was
 solved for. Otherwise the dataset is exported without it, as with a broken one.
 
+The export goes to ``<output_dir>/<workspace>_export`` (export_folder). A folder that holds
+files is refused, unless it holds an earlier export of this app and the request says to
+replace it: then only that export's outputs (images, label files, ``.export_info.yaml`` and
+``.export_in_progress.yaml``) are deleted before writing, never a file the export does not
+write. An earlier export is a complete one (its ``.export_info.yaml``) or one that stopped
+before the end (its ``.export_in_progress.yaml``, which lists the datasets it was writing:
+written before any output, deleted once ``.export_info.yaml`` is written, so a folder left by
+an export that failed or was killed can be replaced as well, and never looks complete).
+
+Nothing is left out silently: an image that cannot be read, transformed or written counts in
+the dataset's ``image_errors``, a label that does not reach the export in ``label_errors``,
+and a ``.export_info.yaml`` that cannot be written stops the run (ExportError).
+
 The orchestrator is GUI-agnostic: progress is reported via a callback
 and cancellation is checked via another callback, so it can be driven
 from a worker thread or a script.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -29,7 +43,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import cv2
 
 from backend.dataset_layout import CHANNEL_DIR_NAMES
-from backend.dataset_loader import DatasetLoader
+from backend.dataset_loader import IMAGE_EXTS, DatasetLoader
 from backend.services.calibration.calibration_resolver import (
     CalibrationReadError,
     CalibrationResolution,
@@ -39,13 +53,14 @@ from backend.services.calibration.calibration_resolver import (
     load_calibration,
     resolve_calibration,
 )
-from backend.services.calibration.channel_projection import maps_between_channels
+from backend.services.calibration.channel_projection import maps_between_channels, other_channel
 from backend.services.export.image_pipeline import (
     ExportImageError,
     TransformParams,
     calibration_size_mismatch,
     compute_export_homography,
     export_parallax_depth_m,
+    export_projection,
     transform_aligned_pair,
     transform_image_single,
 )
@@ -60,6 +75,21 @@ from config import get_config
 ProgressCB = Callable[[str, int, int], None]   # message, current, total
 
 CancelCB = Callable[[], bool]                  # returns True if user cancelled
+
+EXPORT_INFO_FILENAME = ".export_info.yaml"
+# The marker of an export being written: ``datasets: [{path: <relative path>}]``, as in
+# .export_info.yaml, plus its ``generated`` stamp. It is there only while the export runs, or
+# after one that stopped before writing its .export_info.yaml.
+EXPORT_IN_PROGRESS_FILENAME = ".export_in_progress.yaml"
+
+
+class ExportError(Exception):
+    """The export cannot be written as requested (its folder, or its ``.export_info.yaml``)."""
+
+
+class ExportFolderError(ExportError):
+    """The output folder cannot take the export: it holds files that are not an earlier export
+    of this app, or an earlier export that was not to be replaced or cannot be removed."""
 
 
 @dataclass
@@ -81,6 +111,9 @@ class ExportRequest:
     # of .export_info.yaml. The default is the GUI's export dialog: any other caller (a
     # CLI or script) must pass its own origin, e.g. ORIGIN_CLI.
     origin: str = ORIGIN_GUI
+    # Replace an earlier export of this app found in the output folder (export_folder):
+    # its outputs are deleted first. Without it such a folder is refused.
+    replace_previous: bool = False
 
 
 @dataclass
@@ -92,14 +125,19 @@ class DatasetReport:
     labels_total: int = 0
     skipped_no_calibration: bool = False
     skipped_marked_for_deletion: int = 0
-    # Label files that could not be read: their image is exported without labels
+    # Labels that did not reach the export, each logged: a label file that could not be read
+    # (its image is exported without those labels) or written, and a label that could not
+    # be brought onto an exported image (its projection or undistortion failed)
     label_errors: int = 0
-    # Images (one per channel) not exported because a requested transform could not be
-    # applied to them (calibration lacking, size not the calibrated one, undistortion failed)
+    # Images (one per channel) not exported, each logged: unreadable, a requested transform
+    # could not be applied (calibration lacking, size not the calibrated one, undistortion
+    # failed, no overlap), the other image of an aligned pair is missing or unreadable, or
+    # the file could not be written
     image_errors: int = 0
     error: Optional[str] = None
     # Depth (m) of the plane the channels were mapped through for this dataset (the
-    # reference depth); None when parallax correction was off or could not be applied.
+    # reference depth); None when parallax correction was off, or the channels were not
+    # mapped (the calibration does not relate them).
     parallax_depth_m: Optional[float] = None
     # The calibration this dataset resolves to (CalibrationResolution.record()); None when
     # it could not be resolved.
@@ -181,8 +219,15 @@ def run_export(
     progress: Optional[ProgressCB] = None,
     cancelled: Optional[CancelCB] = None,
 ) -> ExportResult:
-    """Execute an export request. Synchronous; suitable for a worker thread."""
-    output_root = _prepare_output_root(request.output_dir, request.workspace_path)
+    """Execute an export request. Synchronous; suitable for a worker thread.
+
+    Raises ExportFolderError (nothing written) when the output folder cannot take the export
+    (export_folder, ExportRequest.replace_previous), and ExportError when its
+    ``.export_in_progress.yaml`` or its ``.export_info.yaml`` cannot be written. The marker
+    stays when the export stops before its ``.export_info.yaml``, so the folder it leaves can
+    be replaced.
+    """
+    output_root = _prepare_output_root(request)
     result = ExportResult(output_root=output_root)
 
     total_datasets = len(request.datasets)
@@ -260,7 +305,7 @@ def run_export(
             # Per-dataset parallax: the dataset's own square size turns the reference depth
             # into its calibration's units, even when the dataset was never opened in the GUI.
             ds_params = _resolve_per_dataset_params(request.params, calib, square_size[0])
-            if calib is not None:
+            if calib is not None and export_projection(calib, ds_params) is not None:
                 report.parallax_depth_m = export_parallax_depth_m(ds_params)
 
             target_dir = output_root / plan.relative_path
@@ -302,7 +347,7 @@ def run_export(
                 report.images_lwir += stats.images_lwir
                 report.images_visible += stats.images_visible
                 report.labels_total += stats.labels
-                report.label_errors += len(stats.unreadable_label_files)
+                report.label_errors += stats.label_errors
                 report.image_errors += stats.image_errors
 
                 images_done += stats.images_lwir + stats.images_visible
@@ -327,6 +372,10 @@ def run_export(
         result,
         calibrations,
     )
+    try:
+        (output_root / EXPORT_IN_PROGRESS_FILENAME).unlink()
+    except OSError as exc:  # the export is complete: the folder is only shown as incomplete
+        log_warning(f"{output_root}/{EXPORT_IN_PROGRESS_FILENAME} could not be removed: {exc}", "EXPORT")
 
     if progress:
         progress("Export complete", total_image_units, total_image_units)
@@ -363,7 +412,55 @@ class _PerBaseStats:
     images_visible: int = 0
     labels: int = 0
     image_errors: int = 0
+    # Label files that could not be read: one count each, whichever channel read them
     unreadable_label_files: Set[Path] = field(default_factory=set)
+    # Labels that could not be written or brought onto an exported image
+    labels_lost: int = 0
+
+    @property
+    def label_errors(self) -> int:
+        return len(self.unreadable_label_files) + self.labels_lost
+
+
+@dataclass
+class _BaseImages:
+    """The images of one base, every channel read once (the one not exported too: its labels
+    are projected onto the exported one, with its size)."""
+    paths: Dict[str, Optional[Path]]                        # None: the channel has no image
+    images: Dict[str, Optional[Any]]                        # None: no image, or it cannot be read
+    native_sizes: Dict[str, Optional[Tuple[int, int]]]
+
+
+def _read_native(path: Path) -> Optional[Any]:
+    """Decode an image to export as it is stored, or None when it cannot be decoded.
+
+    cv2.IMREAD_UNCHANGED keeps the bit depth (16-bit LWIR) and the channels (gray, alpha) that
+    DatasetLoader.read_image, which decodes for analysis, turns into 8-bit BGR or gray. Like
+    it, IMREAD_UNCHANGED ignores the EXIF orientation, so pixel coordinates match the labels.
+    """
+    return cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+
+
+def _read_base(loader: DatasetLoader, base: str, calib: Optional[LoadedCalibration]) -> _BaseImages:
+    """Read the images of ``base``; an image that cannot be read is logged.
+
+    The size of a channel whose image is missing or cannot be read is the one the calibration
+    was solved for (the only size it applies to), so the labels of that channel are still
+    projected; None without a calibration for it.
+    """
+    paths: Dict[str, Optional[Path]] = {}
+    images: Dict[str, Optional[Any]] = {}
+    sizes: Dict[str, Optional[Tuple[int, int]]] = {}
+    for channel in CHANNEL_DIR_NAMES:
+        path = loader.get_image_path(base, channel)
+        image = _read_native(path) if path is not None else None
+        if path is not None and image is None:
+            log_error(f"{path}: cannot be read", "EXPORT")
+        paths[channel], images[channel] = path, image
+        calibrated = calib.image_size.get(channel) if calib is not None else None
+        sizes[channel] = ((image.shape[1], image.shape[0]) if image is not None
+                          else tuple(calibrated) if calibrated is not None else None)
+    return _BaseImages(paths, images, sizes)
 
 
 def _process_base(
@@ -379,162 +476,111 @@ def _process_base(
 ) -> _PerBaseStats:
     """Export one image-pair base across the requested channels.
 
-    When ``aligned_export`` is True (both channels + ``align_fov``),
-    runs the pair-wise affine crop+resize pipeline so both outputs share
-    the same scene area at the same size. Otherwise each requested
-    channel is processed independently (undistort only).
+    When ``aligned_export`` is True (both channels + ``align_fov``), the pair is cropped to
+    its max overlap and resized (transform_aligned_pair), so both outputs share the same
+    scene area at the same size. Otherwise each requested channel is processed
+    independently (undistort only).
 
-    An image the requested transforms cannot be applied to (ExportImageError)
-    is not written and counts in ``image_errors``; with alignment, or when an
-    image is not the calibrated size, that is the whole pair.
+    Every image of a requested channel that is not exported counts in ``image_errors`` and is
+    logged: it cannot be read, a requested transform cannot be applied to it
+    (ExportImageError), or its file cannot be written. With alignment, or when an image is
+    not the calibrated size, that is the whole pair, and an aligned pair whose other image is
+    missing or unreadable is not exported either.
     """
     stats = _PerBaseStats()
+    pair = _read_base(loader, base, calib)
+    # The requested channels that have an image file: what this base should export.
+    present = [channel for channel in request.channels if pair.paths[channel] is not None]
 
-    # Always read both channels' images if available — we need both
-    # native sizes to project labels even when only one channel is being
-    # exported.
-    images: Dict[str, Optional[Any]] = {channel: None for channel in CHANNEL_DIR_NAMES}
-    native_sizes: Dict[str, Optional[Tuple[int, int]]] = {channel: None for channel in CHANNEL_DIR_NAMES}
-    for channel in CHANNEL_DIR_NAMES:
-        path = loader.get_image_path(base, channel)
-        if path is None:
-            continue
-        img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-        if img is None:
-            log_warning(f"Failed to read {path}", "EXPORT")
-            continue
-        images[channel] = img
-        native_sizes[channel] = (img.shape[1], img.shape[0])
+    def _not_exported(channels: Sequence[str], reason: str) -> None:
+        log_error(f"{target_dir / base}: {', '.join(channels)} not exported: {reason}", "EXPORT")
+        stats.image_errors += len(channels)
 
-    # Decide which channels actually get written to disk.
-    write_lwir = "lwir" in request.channels
-    write_vis = "visible" in request.channels
-
-    def _pair_failed(exc: ExportImageError) -> _PerBaseStats:
-        log_error(f"{target_dir / base}: pair not exported: {exc}", "EXPORT")
-        stats.image_errors += sum(1 for channel in request.channels if images[channel] is not None)
-        return stats
+    def _export(channel: str, image: Any, output_size: Tuple[int, int],
+                crop: Tuple[int, int, int, int]) -> None:
+        source = pair.paths[channel]
+        assert source is not None
+        image_file = _write_image(target_dir, base, channel, image, source.suffix)
+        if image_file is None:
+            stats.image_errors += 1
+            return
+        if channel == "lwir":
+            stats.images_lwir += 1
+        else:
+            stats.images_visible += 1
+        _write_labels(stats, target_dir=target_dir, base=base, channel=channel, image_file=image_file,
+                      params=params, calib=calib, output_size=output_size, native_sizes=pair.native_sizes,
+                      label_storage=label_storage, own_crop=crop)
 
     # The calibration applies only to images of the size it was solved for. Every image read is
     # checked, the channel not requested too: it is read to project its labels onto the
     # exported channel through the same calibration, so a wrong size there fails the pair.
     if calib is not None:
         try:
-            _check_native_sizes(native_sizes, calib)
+            _check_native_sizes(pair.native_sizes, calib)
         except ExportImageError as exc:
-            return _pair_failed(exc)
+            _not_exported(present, str(exc))
+            return stats
 
     # ── Aligned pair path ───────────────────────────────────────────────
     if aligned_export and calib is not None:
+        missing = [f"the {channel} image is missing" if pair.paths[channel] is None
+                   else f"the {channel} image cannot be read"
+                   for channel in CHANNEL_DIR_NAMES if pair.images[channel] is None]
+        if missing:
+            _not_exported(present, "; ".join(missing))
+            return stats
         try:
             aligned = transform_aligned_pair(
-                images.get("lwir"),
-                images.get("visible"),
+                pair.images["lwir"],
+                pair.images["visible"],
                 calib=calib,
                 params=params,
-                keep_lwir=write_lwir,
-                keep_vis=write_vis,
+                keep_lwir="lwir" in request.channels,
+                keep_vis="visible" in request.channels,
             )
         except ExportImageError as exc:
-            return _pair_failed(exc)
-        if aligned is None:
-            log_warning(f"[{base}] aligned-pair transform produced no output", "EXPORT")
+            _not_exported(present, str(exc))
             return stats
-
-        written: Dict[str, str] = {}
-        if write_lwir and aligned.lwir_image is not None:
-            image_file = _write_image(target_dir, loader, base, "lwir", aligned.lwir_image)
-            if image_file is not None:
-                written["lwir"] = image_file
-                stats.images_lwir += 1
-        if write_vis and aligned.vis_image is not None:
-            image_file = _write_image(target_dir, loader, base, "visible", aligned.vis_image)
-            if image_file is not None:
-                written["visible"] = image_file
-                stats.images_visible += 1
-
-        # Labels: each exported channel uses its own affine crop; the
-        # other channel's labels are projected to this channel's native
-        # frame, then the same affine crop is applied. A channel whose
-        # image was not written gets no labels.
+        # Each channel's labels follow its own crop of the pair (the other channel's
+        # labels are projected to this channel's frame first).
+        outputs = {"lwir": (aligned.lwir_image, aligned.lwir_crop_in_native),
+                   "visible": (aligned.vis_image, aligned.vis_crop_in_native)}
         for channel in request.channels:
-            if channel not in written:
-                continue
-            own_crop = (
-                aligned.lwir_crop_in_native
-                if channel == "lwir"
-                else aligned.vis_crop_in_native
-            )
-            _write_labels(
-                stats,
-                target_dir=target_dir,
-                base=base,
-                channel=channel,
-                image_file=written[channel],
-                params=params,
-                calib=calib,
-                output_size=aligned.output_size,
-                native_sizes=native_sizes,
-                label_storage=label_storage,
-                own_crop=own_crop,
-            )
+            image, crop = outputs[channel]
+            _export(channel, image, aligned.output_size, crop)
         return stats
 
     # ── Per-channel path (single channel, or alignment off) ────────────
-    for channel in request.channels:
-        img = images.get(channel)
-        if img is None:
+    for channel in present:
+        image = pair.images[channel]
+        if image is None:
+            _not_exported([channel], "the image cannot be read")
             continue
         try:
-            single = transform_image_single(
-                img,
-                channel=channel,
-                calib=calib,
-                params=params,
-            )
+            single = transform_image_single(image, channel=channel, calib=calib, params=params)
         except ExportImageError as exc:
-            log_error(f"{target_dir / channel / base}: not exported: {exc}", "EXPORT")
-            stats.image_errors += 1
+            _not_exported([channel], str(exc))
             continue
-        image_file = _write_image(target_dir, loader, base, channel, single.image)
-        if image_file is None:
-            continue
-        if channel == "lwir":
-            stats.images_lwir += 1
-        else:
-            stats.images_visible += 1
-
-        _write_labels(
-            stats,
-            target_dir=target_dir,
-            base=base,
-            channel=channel,
-            image_file=image_file,
-            params=params,
-            calib=calib,
-            output_size=single.output_size,
-            native_sizes=native_sizes,
-            label_storage=label_storage,
-            own_crop=single.crop_in_native,
-        )
+        _export(channel, single.image, single.output_size, single.crop_in_native)
     return stats
 
 
-def _write_image(
-    target_dir: Path,
-    loader: DatasetLoader,
-    base: str,
-    channel: str,
-    image: Any,
-) -> Optional[str]:
-    """Write one exported image; return its path relative to *target_dir*, None on failure."""
-    relative = Path(channel) / f"{base}{_extension_for(loader, base, channel)}"
+def _write_image(target_dir: Path, base: str, channel: str, image: Any, suffix: str) -> Optional[str]:
+    """Write one exported image as ``<channel>/<base><suffix>``; return that path relative to
+    *target_dir*, or None (logged) when it cannot be written. A file the failed write left is
+    removed, so the export holds no partial image."""
+    relative = Path(channel) / f"{base}{suffix}"
     out_path = target_dir / relative
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if not cv2.imwrite(str(out_path), image):
-        log_warning(f"cv2.imwrite failed: {out_path}", "EXPORT")
-        return None
-    return relative.as_posix()
+    if cv2.imwrite(str(out_path), image):
+        return relative.as_posix()
+    log_error(f"{out_path}: cannot be written", "EXPORT")
+    try:
+        out_path.unlink(missing_ok=True)
+    except OSError as exc:
+        log_error(f"{out_path}: the failed write left a file that cannot be removed: {exc}", "EXPORT")
+    return None
 
 
 def _write_labels(
@@ -553,43 +599,49 @@ def _write_labels(
 ) -> None:
     """Build and save the union label YAML for one exported channel.
 
-    *image_file* is the exported image, relative to *target_dir* (as written).
-    Adds the number of annotations written to ``stats.labels``. When a label file
-    of the image cannot be read, the image keeps no labels, the file is recorded
-    in ``stats.unreadable_label_files`` and the export goes on.
+    *image_file* is the exported image, relative to *target_dir* (as written). Adds the
+    number of annotations written to ``stats.labels``. Nothing is lost silently, each case is
+    logged and counted: when a label file of the image cannot be read, the image keeps no
+    labels and the file goes to ``stats.unreadable_label_files``; a label that cannot be
+    brought onto the image (label_pipeline's ``lost``) and the labels of a file that cannot
+    be written go to ``stats.labels_lost``.
     """
-    other_channel = "visible" if channel == "lwir" else "lwir"
+    source = other_channel(channel)
     try:
         own = label_storage.load(channel, base)
-        other = label_storage.load(other_channel, base)
+        other = label_storage.load(source, base)
     except LabelFileError as exc:
         log_error(f"Labels of {channel}/{base} not exported: {exc}", "EXPORT")
         stats.unreadable_label_files.add(exc.path)
         return
 
+    lost: List[str] = []
     labels_obj = build_exported_labels(
         target_channel=channel,
         target_image_file=image_file,
         target_image_size=output_size,
         own_native_size=native_sizes[channel],
-        other_native_size=native_sizes[other_channel],
+        other_native_size=native_sizes[source],
         own_labels=own,
         other_labels=other,
         calib=calib,
         params=params,
         own_crop_in_native=own_crop,
+        lost=lost,
     )
+    if lost:
+        log_error(f"{target_dir / image_file}: {len(lost)} label(s) not exported: {'; '.join(lost)}", "EXPORT")
+        stats.labels_lost += len(lost)
     if not labels_obj.annotations:
         return
     label_path = target_dir / get_config().labels_dir / channel / f"{base}.yaml"
     label_path.parent.mkdir(parents=True, exist_ok=True)
-    save_yaml(label_path, export_label_dict(labels_obj), sort_keys=False)
+    if not save_yaml(label_path, export_label_dict(labels_obj), sort_keys=False):
+        log_error(f"{label_path}: cannot be written; its {len(labels_obj.annotations)} label(s) are not "
+                  "in the export", "EXPORT")
+        stats.labels_lost += len(labels_obj.annotations)
+        return
     stats.labels += len(labels_obj.annotations)
-
-
-def _extension_for(loader: DatasetLoader, base: str, channel: str) -> str:
-    p = loader.get_image_path(base, channel)
-    return p.suffix if p else ".png"
 
 
 # ── calibration / marks / output prep ────────────────────────────────────
@@ -708,12 +760,148 @@ def _open_dataset(dataset_path: Path) -> _DatasetSource:
     return _DatasetSource(loader=loader, bases=bases, marked=len(loader.image_bases) - len(bases))
 
 
-def _prepare_output_root(output_dir: Path, workspace_path: Path) -> Path:
-    """Create the root directory for the export under ``output_dir``."""
+@dataclass(frozen=True)
+class ExportFolder:
+    """Where an export goes and what is there already (export_folder)."""
+    path: Path
+    # The .export_info.yaml of the earlier export of this app the folder holds; None when it
+    # holds none (a new or empty folder, or an export that stopped before the end).
+    previous: Optional[Dict[str, Any]] = None
+    # The .export_in_progress.yaml of an export of this app that stopped before writing its
+    # .export_info.yaml (failed, cancelled by an error, killed); None when there is none.
+    in_progress: Optional[Dict[str, Any]] = None
+
+    @property
+    def holds_export(self) -> bool:
+        """Whether the folder holds an earlier export of this app, complete or not."""
+        return self.previous is not None or self.in_progress is not None
+
+    def dataset_paths(self) -> List[str]:
+        """The dataset folders (relative paths) the earlier export wrote: those its
+        .export_info.yaml and its .export_in_progress.yaml list, each once."""
+        paths: Dict[str, None] = {}
+        for record in (self.previous, self.in_progress):
+            for entry in (record or {}).get("datasets", []):
+                paths[entry["path"]] = None
+        return list(paths)
+
+
+def export_folder(output_dir: Path, workspace_path: Path) -> ExportFolder:
+    """The folder an export of ``workspace_path`` goes to, ``<output_dir>/<workspace>_export``,
+    and the earlier export it holds, if any: the one rule for the dialog and the backend.
+
+    A folder that does not exist or is empty takes the export. One that holds files takes it
+    only when it is an earlier export of this app: its ``.export_info.yaml`` (a complete
+    export) or its ``.export_in_progress.yaml`` (one that stopped before the end), or both,
+    read and list their datasets. Raises ExportFolderError otherwise (nothing there is touched).
+    """
     name = f"{workspace_path.name}_export" if workspace_path.name else "export"
-    target = output_dir / name
-    target.mkdir(parents=True, exist_ok=True)
-    return target
+    target = Path(output_dir) / name
+    if not target.exists():
+        return ExportFolder(target)
+    if not target.is_dir():
+        raise ExportFolderError(f"{target} exists and is not a folder")
+    if not any(target.iterdir()):
+        return ExportFolder(target)
+    records = {filename: _read_export_record(target, filename)
+               for filename in (EXPORT_INFO_FILENAME, EXPORT_IN_PROGRESS_FILENAME)}
+    if all(record is None for record in records.values()):
+        raise ExportFolderError(f"{target} is not empty and holds no earlier export of this app "
+                                f"(no {EXPORT_INFO_FILENAME}): choose another output folder")
+    return ExportFolder(target, records[EXPORT_INFO_FILENAME], records[EXPORT_IN_PROGRESS_FILENAME])
+
+
+def _read_export_record(folder: Path, filename: str) -> Optional[Dict[str, Any]]:
+    """An export's record in ``folder`` (.export_info.yaml or .export_in_progress.yaml); None
+    when it is not there. Raises ExportFolderError when it cannot be read or does not list
+    the datasets of its export."""
+    path = folder / filename
+    if not path.is_file():
+        return None
+    try:
+        record = load_yaml(path, strict=True)
+    except (OSError, YamlReadError) as exc:
+        raise ExportFolderError(f"{folder} holds an earlier export whose {filename} cannot be "
+                                f"read ({exc}): choose another output folder") from exc
+    datasets = record.get("datasets")
+    if not isinstance(datasets, list) or not all(
+            isinstance(entry, dict) and isinstance(entry.get("path"), str) for entry in datasets):
+        raise ExportFolderError(f"{folder}/{filename} does not list the datasets of its export: "
+                                "choose another output folder")
+    return record
+
+
+def _prepare_output_root(request: ExportRequest) -> Path:
+    """Make the export folder ready (export_folder): replace the earlier export it holds when
+    ``request.replace_previous`` says so (ExportFolderError otherwise), and write the export's
+    ``.export_in_progress.yaml`` before any output.
+
+    The marker is written right after the earlier outputs are deleted, and only then is the
+    earlier .export_info.yaml removed: at every moment a record lists every dataset with
+    outputs in the folder, so an export stopped at any point (its removal of the earlier one
+    included) leaves a folder that can be replaced.
+    """
+    folder = export_folder(request.output_dir, request.workspace_path)
+    if folder.holds_export:
+        if not request.replace_previous:
+            raise ExportFolderError(f"{folder.path} holds an earlier export; it is replaced only on request")
+        _remove_previous_outputs(folder)
+    folder.path.mkdir(parents=True, exist_ok=True)
+    marker = folder.path / EXPORT_IN_PROGRESS_FILENAME
+    if not save_yaml(marker, {"generated": stamp(request.origin),
+                              "datasets": [{"path": str(plan.relative_path)} for plan in request.datasets]},
+                     sort_keys=False):
+        raise ExportError(f"{marker} could not be written: nothing was exported")
+    if folder.previous is not None:
+        try:
+            (folder.path / EXPORT_INFO_FILENAME).unlink()
+        except OSError as exc:
+            raise ExportFolderError(f"the earlier export in {folder.path} could not be removed: {exc}") from exc
+    return folder.path
+
+
+def _remove_previous_outputs(folder: ExportFolder) -> None:
+    """Delete the outputs of the earlier export in ``folder``: for each dataset its records
+    list (ExportFolder.dataset_paths), the images under ``<dataset>/<channel>/`` and the
+    label files under ``<dataset>/labels/<channel>/``, and the folders that leaves empty. Any
+    other file stays, and so do its records, which _prepare_output_root replaces afterwards.
+
+    Every folder is checked before anything is deleted: one that lies outside the export
+    folder (a ``..`` path, a symbolic link) raises ExportFolderError. A file that cannot be
+    deleted stops the removal where it is and raises ExportFolderError too.
+    """
+    root = folder.path.resolve()
+    labels_dir = get_config().labels_dir
+    outputs: List[Tuple[Path, Tuple[str, ...]]] = []
+    for path in folder.dataset_paths():
+        dataset_dir = folder.path / path
+        for channel in CHANNEL_DIR_NAMES:
+            outputs.append((dataset_dir / channel, IMAGE_EXTS))
+            outputs.append((dataset_dir / labels_dir / channel, (".yaml",)))
+    for directory, _ in outputs:
+        resolved = directory.resolve()
+        if directory.is_symlink() or (resolved != root and root not in resolved.parents):
+            raise ExportFolderError(f"The earlier export in {folder.path} names {directory}, outside the "
+                                    "export: nothing was deleted; choose another output folder")
+
+    try:
+        for directory, suffixes in outputs:
+            if not directory.is_dir():
+                continue
+            for current, _dirs, files in os.walk(directory, topdown=False):
+                for name in files:
+                    if os.path.splitext(name)[1].lower() in suffixes:
+                        os.unlink(os.path.join(current, name))
+                if not os.listdir(current):
+                    os.rmdir(current)
+            # The folders above it (labels/, the dataset's, its collection's) when left empty
+            parent = directory.parent
+            while parent.resolve() != root and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
+    except OSError as exc:
+        raise ExportFolderError(f"the earlier export in {folder.path} could not be removed: {exc}") from exc
+    log_info(f"Removed the outputs of the earlier export in {folder.path}", "EXPORT")
 
 
 def _count_total_image_units(sources: Sequence[_DatasetSource], channels: Sequence[str]) -> int:
@@ -730,7 +918,8 @@ def _write_export_info(
     result: ExportResult,
     calibrations: Dict[str, Dict[str, Any]],
 ) -> None:
-    """Write provenance + per-dataset stats + calibration to ``.export_info.yaml``.
+    """Write provenance + per-dataset stats + calibration to ``.export_info.yaml``; raises
+    ExportError when it cannot be written.
 
     ``generated`` is the export's provenance stamp (common.provenance.stamp). Each dataset
     entry carries its ``calibration`` record and its ``label_schema``; ``calibrations``
@@ -780,8 +969,11 @@ def _write_export_info(
         "cancelled": bool(result.cancelled),
     }
 
-    save_yaml(output_root / ".export_info.yaml", info, sort_keys=False)
-    log_debug(f"Wrote export_info to {output_root}/.export_info.yaml", "EXPORT")
+    path = output_root / EXPORT_INFO_FILENAME
+    if not save_yaml(path, info, sort_keys=False):
+        raise ExportError(f"{path} could not be written: the export has no record of its parameters, "
+                          "calibration and errors")
+    log_debug(f"Wrote export_info to {path}", "EXPORT")
 
 
 def _serialize_matrix(matrix: Dict[str, Any]) -> Dict[str, Any]:
@@ -804,10 +996,16 @@ def _serialize_extrinsic(ext: Dict[str, Any]) -> Dict[str, Any]:
 
 __all__ = [
     "DatasetExportPlan",
+    "EXPORT_INFO_FILENAME",
+    "EXPORT_IN_PROGRESS_FILENAME",
+    "ExportError",
+    "ExportFolder",
+    "ExportFolderError",
     "ExportRequest",
     "ExportResult",
     "DatasetReport",
     "calibration_shortfall",
+    "export_folder",
     "resolve_export_calibration",
     "run_export",
 ]

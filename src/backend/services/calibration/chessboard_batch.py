@@ -12,7 +12,9 @@ DatasetSession, no Qt objects, so a CLI (scripts/detect_chessboards_cli.py) can 
 The dataset's lock (dataset_lock.acquire_or_skip) is held for the whole call; a dataset
 it cannot lock (held by another process or another host, or read-only) is reported in
 ChessboardBatchStats.locked_out and nothing is written, so a batch over many datasets
-goes on.
+goes on. So is a dataset whose .image_labels.yaml cannot be read (ChessboardBatchStats.
+unreadable): its marks and candidates are not known, so the images tagged for delete and
+the candidates with results cannot be told apart.
 """
 from __future__ import annotations
 
@@ -49,8 +51,10 @@ class ChessboardBatchStats:
     file is already written and waits for the next open to import it. targets: images
     detected (after limit). both/lwir_only/visible_only/none: per-channel outcome of the
     detected images, less those whose detection failed in both channels; saved: corner files
-    written; errors: images whose detection failed (in either channel). locked_out: why the
-    dataset could not be locked (None when it was), and nothing was done.
+    written; not_written: corner files that could not be written (logged); errors: images
+    whose detection failed (in either channel). locked_out: why the dataset could not be
+    locked (None when it was), and nothing was done. unreadable: why its .image_labels.yaml
+    cannot be read (None when it can), and nothing was done.
     """
     total: int = 0
     skipped_marked: int = 0
@@ -62,9 +66,11 @@ class ChessboardBatchStats:
     visible_only: int = 0
     none: int = 0
     saved: int = 0
+    not_written: int = 0
     errors: int = 0
     cancelled: bool = False
     locked_out: Optional[LockSkip] = None
+    unreadable: Optional[str] = None
 
 
 def run_chessboard_detection(
@@ -97,7 +103,8 @@ def run_chessboard_detection(
     are dropped at once (within _CANCEL_POLL_S), the running ones are waited for and kept.
     An exception (a second Ctrl+C's KeyboardInterrupt) drops the pending ones too. dry_run
     only counts the targets and writes nothing (not even the lock file); locked_out then
-    says whether the run would skip it now (dataset_lock.probe_skip).
+    says whether the run would skip it now (dataset_lock.probe_skip). A dataset whose
+    .image_labels.yaml cannot be read is skipped (stats.unreadable), dry run or not.
     """
     if dry_run:
         stats = _select(ref, limit)[1]
@@ -114,14 +121,23 @@ def run_chessboard_detection(
         if targets:
             _detect(ref, targets, calibration, stats, pattern_size=pattern_size, workers=workers,
                     reporter=reporter, cancel=cancel)
-    log_info(f"{ref.path}: {stats.saved} corner file(s) from {stats.targets} image(s), "
-             f"{stats.errors} error(s){', cancelled' if stats.cancelled else ''}", "CALIBRATION")
+    if stats.unreadable is None:
+        log_info(f"{ref.path}: {stats.saved} corner file(s) from {stats.targets} image(s), "
+                 f"{stats.not_written} not written, {stats.errors} error(s)"
+                 f"{', cancelled' if stats.cancelled else ''}", "CALIBRATION")
     return stats
 
 
 def _select(ref: DatasetRef, limit: int) -> Tuple[List[str], ChessboardBatchStats, Calibration]:
-    """(targets, stats with the skip counts, the calibration entries as read; never saved)."""
-    entry, _stamp = load_dataset_cache_file(ref.path / get_config().dataset_cache_filename)
+    """(targets, stats with the skip counts, the calibration entries as read; never saved).
+
+    No target when the dataset's .image_labels.yaml cannot be read (stats.unreadable): read as
+    empty, its images tagged for delete would be detected, and their corner files would make
+    them candidates at the next open.
+    """
+    entry, base = load_dataset_cache_file(ref.path / get_config().dataset_cache_filename)
+    if base.unreadable is not None:
+        return [], ChessboardBatchStats(total=len(ref.loader.image_bases), unreadable=base.unreadable), {}
     marks = entry["marks"]
     calibration = entry["calibration"]
     bases = ref.loader.image_bases
@@ -189,9 +205,11 @@ def _record(ref: DatasetRef, base: str, future: Future, calibration: Calibration
             return
     _count(stats, results)
     if apply_chessboard_detection(calibration, base, results, corners, origin=ORIGIN_CLI):
-        save_corners(ref.path, base, corners, image_sizes=corners.get("image_size"),
-                     provenance=stamp(ORIGIN_CLI))
-        stats.saved += 1
+        if save_corners(ref.path, base, corners, image_sizes=corners.get("image_size"),
+                        provenance=stamp(ORIGIN_CLI)):
+            stats.saved += 1
+        else:  # save_corners logged why; the next run detects the image again
+            stats.not_written += 1
 
 
 def _count(stats: ChessboardBatchStats, results: Mapping[str, Optional[bool]]) -> None:

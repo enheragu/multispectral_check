@@ -6,12 +6,12 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from backend.dataset_layout import is_collection_dir
 from backend.services.calibration.calibration_entries import OUTLIER_CHANNELS
-from backend.services.calibration_corners_io import save_conflict_corners
-from backend.utils.cache import (CacheData, DatasetCache,
+from backend.services.calibration_corners_io import apply_corner_change, save_conflict_corners
+from backend.utils.cache import (CacheData, DatasetCache, dataset_entry_problem,
                                  ensure_dataset_entry, load_cache,
                                  normalize_dataset_entry, save_cache,
                                  overrides_to_yaml, serialize_calibration,
@@ -49,20 +49,30 @@ class SaveOutcome:
 
 
 @dataclass(frozen=True)
+class CornerChange:
+    """A change of one corner file that its holder has not written into the dataset yet: the
+    corners to write (as the session holds them, "image_size" and "provenance" included), or
+    None to delete the file. ``token`` names this change, so the holder can tell, once a save
+    wrote it (SaveBase.take_written_corners), that it did not change again since."""
+    corners: Optional[Dict[str, Any]]
+    token: int
+
+
+@dataclass(frozen=True)
 class CachePersistPayload:
     """A dataset cache write. The global app cache is never part of it: CacheService.save()
     writes that on the UI thread when the recents or preferences change.
 
     base is the holder's read of the file the entry comes from (see save_dataset_cache_file);
     every payload of one holder shares it, so a conflict found by one save refuses the others.
-    unsaved_corners are the holder's corner files that were not written into the dataset
-    (local base -> corners, as the session holds them): a save that does not write the cache
-    file (conflict, refused) keeps them next to its conflict copy (cache_writer).
+    corner_changes are the holder's corner files still to write into the dataset (local base
+    -> CornerChange): the save applies them once it wrote the cache file, or keeps them next
+    to its conflict copy (save_dataset_cache_file).
     """
     dataset_cache_path: Path
     dataset_entry: DatasetCache
     base: "SaveBase"
-    unsaved_corners: Mapping[str, Dict[str, Any]] = field(default_factory=dict)
+    corner_changes: Mapping[str, CornerChange] = field(default_factory=dict)
 
 
 class CacheService:
@@ -314,16 +324,16 @@ class CacheService:
 
 
     def build_persist_payload(
-        self, unsaved_corners: Optional[Mapping[str, Dict[str, Any]]] = None,
+        self, corner_changes: Optional[Mapping[str, CornerChange]] = None,
     ) -> Optional[CachePersistPayload]:
         """The open dataset's entry to save; None when no dataset is open.
 
-        unsaved_corners: the corner files the session could not write into the dataset
-        (CachePersistPayload.unsaved_corners)."""
+        corner_changes: the corner files still to write into the dataset
+        (CachePersistPayload.corner_changes)."""
         if self._dataset_cache_path is None:
             return None
         return CachePersistPayload(self._dataset_cache_path, deepcopy(self._dataset_entry), self._dataset_base,
-                                   dict(unsaved_corners or {}))
+                                   dict(corner_changes or {}))
 
     def save_bases(self) -> Dict[Path, "SaveBase"]:
         """The open dataset's cache file -> this holder's read of it (SaveBase); empty when
@@ -365,10 +375,11 @@ def load_dataset_cache_file(cache_path: Path) -> Tuple[DatasetCache, "SaveBase"]
     stamped before the read), the base of the entry's saves (save_dataset_cache_file).
 
     A file that exists but cannot be read (a read error, a merge marker or a hand edit that
-    no longer parses, a top level that is not a mapping) gives an empty entry and a base that
-    never saves the file (SaveBase.unreadable): taking it for empty would let the next save
-    replace every mark, candidate, archive record and note in it. The file is kept as it is
-    for a person to repair; reading it again once it parses gives a base that saves again.
+    no longer parses, a top level that is not a mapping, a section of the wrong type:
+    dataset_entry_problem) gives an empty entry and a base that never saves the file
+    (SaveBase.unreadable): taking it for empty would let the next save replace every mark,
+    candidate, archive record and note in it. The file is kept as it is for a person to
+    repair; reading it again once it can be used gives a base that saves again.
     """
     try:
         stamp = file_stamp(cache_path)
@@ -376,14 +387,17 @@ def load_dataset_cache_file(cache_path: Path) -> Tuple[DatasetCache, "SaveBase"]
     except FileNotFoundError:
         return empty_dataset_entry(), SaveBase(None)
     except (OSError, YamlReadError) as exc:
-        reason = str(exc.cause if isinstance(exc, YamlReadError) else exc)
-        log_error(f"{cache_path} cannot be read ({reason}). It is kept as it is and not saved "
-                  "until it can be read: fix or remove it, then open the dataset again.", "CACHE")
-        # No stamp: a base that never saves the file never compares it.
-        return empty_dataset_entry(), SaveBase(None, unreadable=reason)
-    if not raw:
-        return empty_dataset_entry(), SaveBase(stamp)
-    return normalize_dataset_entry(raw), SaveBase(stamp)
+        reason: Optional[str] = str(exc.cause if isinstance(exc, YamlReadError) else exc)
+    else:
+        if not raw:
+            return empty_dataset_entry(), SaveBase(stamp)
+        reason = dataset_entry_problem(raw)
+        if reason is None:
+            return normalize_dataset_entry(raw), SaveBase(stamp)
+    log_error(f"{cache_path} cannot be read ({reason}). It is kept as it is and not saved "
+              "until it can be read: fix or remove it, then open the dataset again.", "CACHE")
+    # No stamp: a base that never saves the file never compares it.
+    return empty_dataset_entry(), SaveBase(None, unreadable=reason)
 
 
 # A writer never replaces a dataset cache file holding changes it has not seen. _note_writes
@@ -416,11 +430,14 @@ class SaveBase:
     such as an I/O error on a failing disk). Its state is still to save: the holder's next
     save writes it again (DatasetSession.has_unsaved_changes).
 
-    Only save_dataset_cache_file and drop_failed change it (under _SAVE_LOCK); reading the
-    attributes never waits for a save in progress, so the UI thread can ask.
+    Only save_dataset_cache_file, mark_failed and drop_failed change it (under _SAVE_LOCK);
+    reading the attributes never waits for a save in progress, so the UI thread can ask.
+    The corner changes a save wrote (take_written_corners) have a lock of their own, held
+    for no I/O, for the same reason.
     """
 
-    __slots__ = ("stamp", "conflicted", "unreadable", "failed", "conflict_path", "_copy_target")
+    __slots__ = ("stamp", "conflicted", "unreadable", "failed", "conflict_path", "_copy_target",
+                 "_corners_written", "_corners_lock")
 
     def __init__(self, stamp: DatasetStamp, *, unreadable: Optional[str] = None) -> None:
         self.stamp = stamp
@@ -429,6 +446,8 @@ class SaveBase:
         self.failed = False
         self.conflict_path: Optional[Path] = None
         self._copy_target: Optional[Path] = None  # the copy this holder rewrites, once chosen
+        self._corners_written: Set[int] = set()  # CornerChange tokens written, not taken yet
+        self._corners_lock = threading.Lock()
 
     @property
     def copy_target(self) -> Optional[Path]:
@@ -441,6 +460,26 @@ class SaveBase:
         again): nothing is left to save. Waits for a save in progress."""
         with _SAVE_LOCK:
             self.failed = False
+
+    def mark_failed(self) -> None:
+        """A save of the holder stopped with an error before save_dataset_cache_file ran (the
+        holder's own read or comparison of the file): its state is still to save, as after a
+        failed save. Waits for a save in progress."""
+        with _SAVE_LOCK:
+            self.failed = True
+
+    def take_written_corners(self) -> Set[int]:
+        """The tokens of the corner changes (CornerChange.token) that this holder's saves
+        wrote into the dataset since the last call. A save may run in another thread, so the
+        holder learns here which of its changes are on disk: those it did not change again
+        since are no longer pending (DatasetSession). Never waits for a save in progress."""
+        with self._corners_lock:
+            written, self._corners_written = self._corners_written, set()
+        return written
+
+    def _record_written_corners(self, tokens: Set[int]) -> None:
+        with self._corners_lock:
+            self._corners_written |= tokens
 
 
 def not_saving(bases: Mapping[Path, SaveBase]) -> Dict[Path, Optional[Path]]:
@@ -468,9 +507,9 @@ def save_refused(cache_path: Path, base: SaveBase) -> bool:
     """Whether a save of ``base``'s holder would not write ``cache_path`` now: the holder does
     not save it (conflicted, unreadable), or another writer changed it since the holder's read.
 
-    The corner files of the holder follow its cache file: while this is True they are not
-    written into the dataset (DatasetSession). A stat, no lock: it never waits for a save in
-    progress. An error reading the stamp counts as refused.
+    A forecast for the viewer (DatasetSession.unsavable_cache_files): only the save itself
+    decides, and the corner files follow what it did (save_dataset_cache_file). A stat, no
+    lock: it never waits for a save in progress. An error reading the stamp counts as refused.
     """
     if base.conflicted:
         return True
@@ -481,9 +520,11 @@ def save_refused(cache_path: Path, base: SaveBase) -> bool:
     return _note_saves_since(cache_path.resolve(), base.stamp, on_disk) is None
 
 
-def save_dataset_cache_file(cache_path: Path, entry: DatasetCache, base: SaveBase) -> SaveOutcome:
+def save_dataset_cache_file(cache_path: Path, entry: DatasetCache, base: SaveBase,
+                            corner_changes: Optional[Mapping[str, CornerChange]] = None) -> SaveOutcome:
     """Save a dataset cache entry held since ``base`` was read, unless another writer changed
-    the file since then.
+    the file since then; then the holder's ``corner_changes`` follow what the save did
+    (_follow_with_corners), in the same step, under the same lock.
 
     The file on disk must be as the holder left it (base.stamp: its read or its own last
     write), possibly with note saves of this process on top (save_dataset_note_entry), whose
@@ -496,19 +537,53 @@ def save_dataset_cache_file(cache_path: Path, entry: DatasetCache, base: SaveBas
     whose read found the file unreadable. The outcome's conflict_path is None when the copy
     could not be written.
 
-    A save that fails ('failed') or raises leaves base.failed set until a save of the same
-    base is written.
+    A save that fails ('failed') or raises (its serialization included) leaves base.failed set
+    until a save of the same base is written; so does a save whose corner changes could not
+    follow it (_follow_with_corners).
     """
-    key = cache_path.resolve()
-    payload = serialize_dataset_entry(entry)
     with _SAVE_LOCK:
         try:
+            key = cache_path.resolve()
+            payload = serialize_dataset_entry(entry)
             outcome = _save_locked(cache_path, key, payload, base)
         except BaseException:
             base.failed = True
             raise
         base.failed = outcome.status == SAVE_FAILED
+        if corner_changes:
+            _follow_with_corners(outcome, base, corner_changes)
         return outcome
+
+
+def _follow_with_corners(outcome: SaveOutcome, base: SaveBase, changes: Mapping[str, CornerChange]) -> None:
+    """The holder's corner files follow its cache file (under _SAVE_LOCK, right after its save).
+
+    A corner file of an image that is not a candidate makes it one again at the next open, and
+    a candidate without its file has no corners, so the two change together: only a save that
+    wrote the cache file writes and deletes the corner files in the dataset, and the changes
+    done are recorded in ``base`` (take_written_corners). A save that did not write it
+    (conflict, refused) writes nothing into the dataset, and keeps the corners to write next
+    to its conflict copy (calibration_corners_io.save_conflict_corners), so a detection made
+    here is not lost. A failed save does nothing. A change not done stays pending in the
+    holder, which sends it with its next save; when it could not be done (a corner file that
+    could not be written or deleted, or corners that could not be kept next to the copy), the
+    save counts as failed (base.failed), so closing the dataset asks about it as about any
+    change that could not be saved.
+    """
+    if outcome.status == SAVE_WRITTEN:
+        dataset_dir = outcome.cache_path.parent
+        done = {change.token for local_base, change in changes.items()
+                if apply_corner_change(dataset_dir, local_base, change.corners)}
+        base._record_written_corners(done)
+        if len(done) < len(changes):
+            base.failed = True
+        return
+    kept = {local_base: change.corners for local_base, change in changes.items() if change.corners is not None}
+    if kept and outcome.status in (SAVE_CONFLICT, SAVE_REFUSED) and outcome.conflict_path is not None:
+        if save_conflict_corners(outcome.conflict_path, kept) is None:
+            base.failed = True
+            log_error(f"{len(kept)} corner file(s) not written into {outcome.cache_path.parent} could not be "
+                      f"kept next to {outcome.conflict_path.name} either: they exist only in memory", "CACHE")
 
 
 def _save_locked(cache_path: Path, key: Path, payload: Dict[str, Any], base: SaveBase) -> SaveOutcome:
@@ -580,16 +655,38 @@ def save_dataset_note_entry(cache_path: Path, note: str) -> SaveOutcome:
         return SaveOutcome(SAVE_WRITTEN, cache_path)
 
 
-def keep_corners_with_conflict_copy(outcome: SaveOutcome, corners: Mapping[str, Dict[str, Any]]) -> None:
-    """A save that did not write the cache file (conflict, refused) and wrote its conflict
-    copy: keep the holder's corner files that were not written into the dataset next to that
-    copy (calibration_corners_io.save_conflict_corners), so a detection made here is not lost.
+def _new_copy_name(folder: Path, name: str, infix: str) -> Path:
+    """``folder/<name><infix><time>``, with -2, -3... added until no file has that name: a copy
+    never replaces another one."""
+    stem = f"{name}{infix}{time.strftime(get_config().dataset_conflict_time_format)}"
+    target = folder / stem
+    counter = 2
+    while target.exists():
+        target = folder / f"{stem}-{counter}"
+        counter += 1
+    return target
 
-    The holder sends all of them with each save while it is refused, so the file always holds
-    them all. Nothing is written for any other outcome: the corners stay pending in the session.
+
+def save_recovery_copy(folder: Path, cache_path: Path, entry: DatasetCache,
+                       corners: Mapping[str, Dict[str, Any]]) -> Optional[Path]:
+    """Keep, in ``folder`` (chosen by the user), the changes made here to a dataset that could
+    not be saved into it: its entry, and its corner files not written into the dataset.
+
+    Written as a conflict copy is (the same serialized entry, the corner files next to it:
+    calibration_corners_io.save_conflict_corners), named after the dataset folder:
+    ``<folder name><cache file name><dataset_recovery_infix><time>``, never replacing another
+    file. Copying it over the dataset's cache file (and each corner file to
+    calibration/<base>.yaml) restores those changes. Returns its path; None when it, or its
+    corner files, could not be written (logged).
     """
-    if corners and outcome.status in (SAVE_CONFLICT, SAVE_REFUSED) and outcome.conflict_path is not None:
-        save_conflict_corners(outcome.conflict_path, corners)
+    target = _new_copy_name(Path(folder), f"{cache_path.parent.name}{cache_path.name}",
+                            get_config().dataset_recovery_infix)
+    if not save_yaml(target, serialize_dataset_entry(entry), sort_keys=True):
+        return None
+    if corners and save_conflict_corners(target, corners) is None:
+        return None
+    log_info(f"Changes not saved into {cache_path.parent} were kept in {target}", "CACHE")
+    return target
 
 
 def _write_conflict_copy(cache_path: Path, base: SaveBase, payload: Dict[str, Any]) -> Optional[Path]:
@@ -598,14 +695,7 @@ def _write_conflict_copy(cache_path: Path, base: SaveBase, payload: Dict[str, An
     The first copy of a holder gets a name no other file has; later ones rewrite it.
     """
     if base._copy_target is None:
-        config = get_config()
-        stem = f"{cache_path.name}{config.dataset_conflict_infix}{time.strftime(config.dataset_conflict_time_format)}"
-        target = cache_path.with_name(stem)
-        counter = 2
-        while target.exists():
-            target = cache_path.with_name(f"{stem}-{counter}")
-            counter += 1
-        base._copy_target = target
+        base._copy_target = _new_copy_name(cache_path.parent, cache_path.name, get_config().dataset_conflict_infix)
     if save_yaml(base._copy_target, payload, sort_keys=True):
         base.conflict_path = base._copy_target
     else:
@@ -617,6 +707,7 @@ def _write_conflict_copy(cache_path: Path, base: SaveBase, payload: Dict[str, An
 __all__ = [
     "CachePersistPayload",
     "CacheService",
+    "CornerChange",
     "DatasetStamp",
     "SAVE_CONFLICT",
     "SAVE_FAILED",
@@ -626,10 +717,10 @@ __all__ = [
     "SaveBase",
     "SaveOutcome",
     "empty_dataset_entry",
-    "keep_corners_with_conflict_copy",
     "load_dataset_cache_file",
     "not_saving",
     "save_dataset_cache_file",
     "save_dataset_note_entry",
+    "save_recovery_copy",
     "save_refused",
 ]

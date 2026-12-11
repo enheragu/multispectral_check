@@ -142,7 +142,7 @@ Apply tags with the keyboard shortcuts or the right-click menu. An image carries
 
 A tag key replaces the current tag of the image, and pressing the same key again removes it.
 
-Removing the tag of one image by hand (its key again, or the right-click menu) is remembered: later sweeps do not tag that image again, until it is tagged by hand. "Untag all" and untag by reason, in the Dataset and Workspace menus, are a reset instead: they remember nothing, so a later sweep may tag those images again. Their confirmation says so.
+Removing the tag of one image by hand (its key again, or the right-click menu) is remembered: later sweeps do not tag that image again, until it is tagged by hand. "Untag all" and untag by reason, in the Dataset and Workspace menus, are a reset instead: they record nothing, so a later sweep may tag those images again, except the images whose automatic tag a person had already replaced or removed by hand. Their confirmation says so.
 
 ### Automated Sweeps
 
@@ -191,7 +191,9 @@ The menu bar holds, in order, the File, Workspace, View, Dataset, Calibration, L
 
 ### Workspace Menu
 
-The entries that change datasets (sweeps, untag, delete, restore, and reset) first save the pending changes of the open dataset or collection. Afterwards, the app reads it again and stays on the same image, so the dataset tab shows the result. A sweep or a workspace reset runs in the background. Until it ends, the open dataset is closed and the image views show "Workspace operation in progress…". A dataset that the operation is changing does not open in the meantime. It opens when the operation ends. A dataset that another program has open (see [Concurrent Use](#concurrent-use-dataset-in-use-and-changed-on-disk)), that cannot be locked, or whose changes could not be saved is skipped or reported, and the summary at the end lists it.
+The entries that change datasets (sweeps, untag, delete, restore, and reset) first save the pending changes of the open dataset or collection; when that save fails, the app asks what to do (see [Changes that cannot be saved](#changes-that-cannot-be-saved)). Afterwards, the app reads it again and stays on the same image, so the dataset tab shows the result. A sweep or a workspace reset runs in the background. Until it ends, the open dataset is closed and the image views show "Workspace operation in progress…". A dataset that the operation is changing does not open in the meantime. It opens when the operation ends. A dataset that another program has open (see [Concurrent Use](#concurrent-use-dataset-in-use-and-changed-on-disk)), that cannot be locked, whose `.image_labels.yaml` cannot be read, or that was closed without its changes is skipped, and the summary at the end lists it.
+
+Only one operation that moves or rewrites dataset files runs at a time in the app: the entries above, the delete, restore, untag, and reset entries of the Dataset menu, and *Clear empty dataset folders*. One started while another runs is refused with "Operation in progress".
 
 - "Open workspace…".
 - "Refresh workspace".
@@ -199,14 +201,14 @@ The entries that change datasets (sweeps, untag, delete, restore, and reset) fir
 - "Untag delete candidates" › "Untag all…", or one reason (blurry, motion blur, sync mismatch, missing pair, duplicates, or pattern match). This is a reset: later sweeps may tag those images again (see [Tagging System](#tagging-system)).
 - "Delete marked" › "Delete all marked…", or one reason (same list).
 - "Restore from trash" › "Restore all…", or one reason (same list). An entry for one reason brings back only the pairs that were moved to the trash with that reason, with their companion files. The other trashed pairs stay in the trash.
-- "Clear empty dataset folders": asks for a root folder, lists the dataset folders under it that have no images, and deletes them permanently after confirmation. A dataset with images in its trash (`to_delete`) is not considered empty.
+- "Clear empty dataset folders": asks for a root folder, lists the dataset folders under it whose deletion loses nothing, with what each holds, and deletes them permanently after confirmation. Such a folder holds only empty folders and the cache files that are rebuilt when a dataset opens. An image of any format (also in the trash), a label, metadata, or calibration file, a trash record, a note, a file of another program, or a child dataset keeps the folder.
 - "Default Calibration" › "Set from current dataset…", "Clear default calibration", and "Show calibration info…". The default calibration is used by the datasets that have none of their own and are in no collection with one (see [Calibration Source](#calibration-source)). It can only be set from a dataset with its own calibration. A broken default (its files missing, or the settings file damaged) is not replaced by anything else: the datasets that use it show it as broken until it is set again or cleared. "Show calibration info…" says what is wrong with it, and "Clear default calibration" also works on it, unless the settings file itself cannot be read; that file is never overwritten.
 - "Label report…": label statistics aggregated over all datasets of the workspace.
 - "Reset selected dataset (dangerous)…" and "Reset workspace (dangerous)…": the same reset as "Reset dataset (dangerous)…" in the [Dataset Menu](#dataset-menu), on the dataset selected in the table or on every dataset of the workspace.
 
 ### View Menu
 
-- "Undistort images": shows the images corrected for lens distortion. It needs calibration data.
+- "Undistort images": shows the images corrected for lens distortion. It needs calibration data, and it is applied only to images of the size each channel was calibrated at.
 - "Show Grid" › "Off", "Thirds", or "Detailed (9×9)".
 - "Stereo Alignment" › "Disabled", "Full View", "FOV Focus", or "Max Overlap", then "Apply Parallax Correction" (checkable, on by default) and "Reset Parallax". See [Parallax Correction in the Application](#parallax-correction-in-the-application).
 - "Labels display" › "Show labels", "Show projected labels" (labels projected from the other channel), and "Show covered suggestions (debug)" (the suggestions that a label of the same class already covers, see [Suggestions and Review](#suggestions-and-review); saved between sessions).
@@ -223,9 +225,9 @@ The entries that change datasets (sweeps, untag, delete, restore, and reset) fir
 - "Load recent" › the recently opened datasets and collections.
 - "Detect delete candidates" › "Run duplicate sweep", "⚠ Run blur/motion sweep (experimental)", and "Run pattern sweep". The missing-pair sweep is only in the Workspace menu, as missing pairs are already tagged when a dataset loads.
 - "Untag delete candidates" › "Untag all", or one reason (blurry, motion blur, sync mismatch, missing pair, duplicates, or pattern match). As in the Workspace menu, this is a reset.
-- "Delete marked" › "Delete selected pairs" (every tagged pair), or one reason (same list).
+- "Delete marked" › "Delete selected pairs" (every tagged pair), or one reason (same list). Deleting by reason runs in the background: until it ends, the pairs it moves show "Being moved to the trash (Delete by reason)…" and cannot be labeled or tagged. Opening another dataset or collection meanwhile opens it when the delete ends. Closing the app stops the delete after the pair being moved and keeps the record of the pairs already moved. After a delete or a restore, the viewer stays on the image it showed, or on the nearest one still in the list.
 - "Restore from trash" › "Restore all", or one reason (same list). As in the Workspace menu, an entry for one reason restores only the pairs that were moved to the trash with that reason. With a collection open, it restores the trash of each dataset in the collection. A dataset whose pairs are all in the trash still opens, with no image to show, so that its pairs can be restored. Restored pairs go back to the subfolder they came from.
-- "Reset dataset (dangerous)…": restores the trashed images, clears all marks, removes the computed calibration (`calibration_intrinsic.yaml` and `calibration_extrinsic.yaml`), and wipes the cached state. The labels and the detected chessboard corners (`calibration/`) are kept, so the images with corners stay calibration candidates, as automatic candidates with their detection results. Type the dataset name to confirm.
+- "Reset dataset (dangerous)…": restores the trashed images, clears all marks, removes the computed calibration (`calibration_intrinsic.yaml` and `calibration_extrinsic.yaml`), and wipes the cached state. The labels, the dataset note, and the detected chessboard corners (`calibration/`) are kept, so the images with corners stay calibration candidates, as automatic candidates with their detection results. A pair that cannot be restored stays in the trash with its tag and corners, so that it can be restored later, and the reset says how many pairs stayed; a delete record that cannot be read is kept too. Type the dataset name to confirm.
 
 ### Calibration Menu
 
@@ -233,9 +235,9 @@ These operations work on the images marked as calibration candidates. The [detec
 
 - "Auto search calibration candidates…": looks for a chessboard in every image not tagged for deletion. The images where it finds one become calibration candidates. The "Re-detect already-marked images (clears existing corner data)" checkbox also runs detection again on the current candidates.
 - "Detect chessboards": runs corner detection on all calibration candidates. With no candidates, it offers to run the auto search.
-- "Compute calibration matrices": solves the LWIR and visible intrinsics. A popup first caps the number of views per channel, or keeps them all with "Use all" (see [View cap and priority selection](CALIBRATION.md#view-cap-and-priority-selection)). For a dataset that inherits its calibration, the popup warns that solving gives the dataset its own intrinsic calibration, with no stereo calibration until its extrinsic is computed.
+- "Compute calibration matrices": solves the LWIR and visible intrinsics, with the views that the solve takes (see [Views a solve takes](CALIBRATION.md#views-a-solve-takes)). A channel with fewer than 3 such views is not solved and keeps its calibration, and solving one channel keeps the other. A popup first caps the number of views per channel, or keeps them all with "Use all" (see [View cap and priority selection](CALIBRATION.md#view-cap-and-priority-selection)). The same popup asks for the chessboard square side. It is filled in with the size the solve would save and says where that size comes from: the calibration file, the workspace settings, or the app default. The solve saves the value confirmed in `calibration_intrinsic.yaml`, which comes first when the size is looked up (see [Parallax Correction in the Application](#parallax-correction-in-the-application)), so this is the place to correct a wrong size; a calibration saved by version 0.12.2 always says 60 mm, the app default. For a dataset that inherits its calibration, the popup warns that solving gives the dataset its own intrinsic calibration, with no stereo calibration until its extrinsic is computed.
 - "Compute extrinsic transform": estimates the stereo transform between the two cameras. The same popup caps the number of pairs. It is refused while the dataset's intrinsics are inherited: compute its intrinsic calibration first, so the whole calibration comes from one place.
-- "Check calibration outliers": dialog with the reprojection error of each image. Automatic outlier candidates are highlighted in red, and checkboxes choose the images that take part in each calibration. "Rerun intrinsics" and "Rerun extrinsics" solve again with the current checkboxes: the images excluded by hand stay excluded, and selecting outliers never creates calibration candidates.
+- "Check calibration outliers": dialog with the reprojection error of each image. Automatic outlier candidates are highlighted in red, and checkboxes choose the images that take part in each calibration. "Rerun intrinsics" and "Rerun extrinsics" solve again with the current checkboxes: the images excluded by hand stay excluded, and selecting outliers never creates calibration candidates. The automatic outlier flags change only when a solve's result is saved, so a failed or cancelled solve keeps them.
 - "Check calibration report": matrices, reprojection errors, chessboard coverage, distortion maps, pattern pose diversity, and export options. A result whose error stays above the outlier ceiling is marked **Unreliable** in red with the reason, both here and in the dataset statistics, and a warning appears when the solve finishes (see [CALIBRATION.md](CALIBRATION.md#outlier-rejection-shared)). For a dataset that inherits its calibration, a header names where it comes from and when it was solved, and the charts show the chessboard images of the dataset or collection it was solved from. A broken calibration shows the problem and how to fix it, and an imported one says that it is not saved.
 - "Export calibration debug overlays": for the current image only, writes `{dataset}/_calibration_debug/{base}_{channel}_debug.png` with the detected corners drawn.
 - "Import calibration data": applies a calibration from one YAML file to the open dataset for this session only; nothing is saved. The file holds every channel's intrinsics under `channels` (as in `calibration_intrinsic.yaml`, with `image_size` per channel) and the stereo transform under `extrinsic` (as in `calibration_extrinsic.yaml`). An import replaces the whole calibration, so a file without both channels or without the extrinsic is refused with a message that explains the format.
@@ -392,9 +394,10 @@ through the plane at infinity.
 The square size $s$ is looked up in the same order as the export: the value
 stored in the intrinsic calibration YAML (the one the calibration was computed
 with), then `square_size_mm` in the workspace config, then
-`chessboard_square_size_mm` in `config.py` (default 60 mm). Only if all of them
-are missing, turning a stereo alignment mode on asks for the value in
-millimeters and saves it to the workspace config.
+`chessboard_square_size_mm` in `config.py` (default 60 mm). "Compute
+calibration matrices" asks for it and saves it in the intrinsic YAML. Only if
+all of them are missing, turning a stereo alignment mode on asks for the value
+in millimeters and saves it to the workspace config.
 
 #### Manual fine-tuning
 
@@ -435,7 +438,11 @@ fine-tuning is the exception: see the "Parallax correction" option below.
 
 - **Output directory**: the parent folder for the export. The export creates
   `{workspace_name}_export/` inside it and reproduces the workspace
-  hierarchy under it.
+  hierarchy under it. When that folder already holds an earlier export of
+  the app, or one that was interrupted, the dialog asks before replacing it,
+  and the export first deletes only that export's images and label files.
+  A folder that holds any other file is refused: choose another output
+  directory.
 - **Datasets to export**: a tree with checkboxes, plus "Select all",
   "Deselect all", and "Invert selection" buttons. The "Calibration" column
   shows the calibration each dataset uses, with the same wording as the
@@ -472,14 +479,17 @@ fine-tuning is the exception: see the "Parallax correction" option below.
   the visible frame, intersected with the valid area of the visible image.
   This crop is always applied (it has no toggle), and it removes the black
   out-of-FOV regions in most cases. Full coverage of both channels at every
-  pixel has not been verified.
+  pixel has not been verified. The *Max Overlap* view of the viewer shows
+  the same crop, so its boxes are where the export puts them.
 - **Labels**: only labels (`manual` and `reviewed`) are exported, never
   suggestions. Each label keeps its provenance (see
   [Label Provenance](#label-provenance)). Each exported image gets the **union** of both
   channels' labels. Its own labels follow the same undistortion and crop
   as the image. The labels of the other channel are projected into its frame
   ([Homography of a plane](#homography-of-a-plane)) and then follow the same
-  crop, when a calibration exists. The output uses the project's YAML format,
+  crop, when a calibration relates the two channels; when the other
+  channel's image is missing or cannot be read, the calibration gives its
+  size. A label that cannot be projected counts as a label error. The output uses the project's YAML format,
   with one file per image at `labels/{lwir,visible}/{base}.yaml`.
 
 ### Single-channel export
@@ -487,7 +497,7 @@ fine-tuning is the exception: see the "Parallax correction" option below.
 When only one channel is checked, the images are not aligned with each other,
 and only undistortion (with its crop) is applied if requested; the labels
 follow it. Labels from the other channel are projected into the exported channel's frame when a
-calibration exists. Without a calibration, they are left out.
+calibration relates the two channels. Without one, they are left out.
 
 ### Images marked for deletion
 
@@ -501,15 +511,21 @@ The export writes this file at its root. It contains:
 - Metadata: who exported it, when, with which app version, and from which tool (`generated`), and the source workspace path.
 - The parameters: channels, transforms (on or off), resolution mode, and
   label sources.
-- Totals and per-dataset stats: image counts, label counts, and skip reasons.
+- Totals and per-dataset stats: image counts, label counts, skip reasons, and
+  errors. `image_errors` counts the images of an exported channel that were
+  not written: unreadable, failed to write, or, in an aligned pair, missing
+  the other image or without overlap. `label_errors` counts the label files
+  that could not be read or written and the labels that could not be
+  projected. The dialog's summary gives both counts, and it shows ⚠ instead
+  of ✓ when either is above zero.
 - For each dataset, a `calibration` record of the calibration applied: its
   source (own, collection, or workspace default), the source folder, and the
   name, solve time, and SHA-256 hash of each file. When a dataset was
   exported without its calibration (it is broken, or nothing in the export
   uses it), `calibration_not_applied` says why.
 - For each dataset, `parallax_depth_m`: the depth of the plane its channels
-  were mapped through, or none when the parallax correction was off or could
-  not be applied.
+  were mapped through, or none when the channels were not mapped or the
+  parallax correction was off or could not be applied.
 - For each dataset, a `label_schema` record of the labels YAML its labels follow
   (the `labels_config.yaml` that applies to the dataset, else the repository
   default; a labels YAML chosen in the GUI is not taken into account): file name,
@@ -525,7 +541,12 @@ The export writes this file at its root. It contains:
 - `cancelled: true` if the export was cancelled.
 
 External tools can read the calibration and the parameters from this file
-without re-running the calibration pipeline.
+without re-running the calibration pipeline. It is written last, once every
+image and label file is written; an export that cannot write it fails. Before
+writing anything, an export writes a hidden `.export_in_progress.yaml` that
+lists its datasets, and it deletes that file once `.export_info.yaml` is
+written. A folder that holds it is an interrupted export, which the next
+export to that folder offers to replace.
 
 ## Data Persistence
 
@@ -534,9 +555,9 @@ and the app keep a few more.
 
 In each dataset folder:
 
-- **`.image_labels.yaml`**: delete tags, calibration marks, overrides, archived entries, sweep flags, and the dataset note. Each tag and calibration candidate records when, by whom, with which app version, and how it was set (`provenance`: `manual`, or the sweep or tool that set it, such as `sweep:duplicates` or `cli`), and the record of a pair moved to the trash keeps its tag and when it was deleted.
+- **`.image_labels.yaml`**: delete tags, calibration marks, overrides, archived entries, sweep flags, and the dataset note. Each tag and calibration candidate records when, by whom, with which app version, and how it was set (`provenance`: `manual`, or the sweep or tool that set it, such as `sweep:duplicates` or `cli`), and the record of a pair moved to the trash keeps its tag and when it was deleted. A file that cannot be read, or that has a section of the wrong type, is never overwritten: the dataset opens without saving, with a warning that names the file, and the window title says so until the file is fixed or removed and the dataset is opened again.
 - **`.summary_cache.yaml`**: stats summary for fast loading of the workspace table.
-- **`calibration/*.yaml`**: detected corners and image sizes, one file per image, with the provenance of the detection that found them (`sweep:chessboard` in the GUI, `cli` from the command line). When a pair goes to the trash, its corners are kept in `.image_labels.yaml` and its corner file is deleted; restoring the pair writes the file back.
+- **`calibration/*.yaml`**: detected corners and image sizes, one file per image, with the provenance of the detection that found them (`sweep:chessboard` in the GUI, `cli` from the command line). When a pair goes to the trash, its corners are kept in `.image_labels.yaml` and its corner file is deleted; restoring the pair writes the file back. A corner file is written or deleted together with the save of `.image_labels.yaml` that records the change (for example, unmarking a candidate deletes its file at that save), so the two always agree.
 - **`calibration_intrinsic.yaml`** / **`calibration_extrinsic.yaml`**: clean calibration matrices (exportable), with the provenance of the solve. The extrinsic file also names the intrinsic file it was solved with (`intrinsic_ref`, see [CALIBRATION.md](CALIBRATION.md#solving-with-an-inherited-calibration)).
 - **`.calibration_errors_cached.yaml`**: per-view reprojection errors (hidden cache).
 - **`.labels_summary_cache.yaml`**: label summary statistics for fast report loading.
@@ -545,7 +566,7 @@ In each dataset folder:
 - **`labels/suggestions/{base}.yaml`**: the detector suggestions of one image and their review status, both channels in one file (see [Suggestions and Review](#suggestions-and-review)). A file that cannot be read is reported and never overwritten.
 - **`labels/autolabel_runs.yaml`**: the record of each detection run that a label or suggestion cites.
 - **`.dataset.lock`**: marks the dataset as in use by one program (see [Concurrent Use](#concurrent-use-dataset-in-use-and-changed-on-disk)). It stays in the folder, empty, when the dataset is free.
-- **`.image_labels.yaml.conflict-<time>`**: hidden copy of the changes the viewer could not save because another program changed `.image_labels.yaml` first (see [Concurrent Use](#concurrent-use-dataset-in-use-and-changed-on-disk)). The app never reads it back.
+- **`.image_labels.yaml.conflict-<time>`**: hidden copy of the changes the viewer could not save because another program changed `.image_labels.yaml` first (see [Concurrent Use](#concurrent-use-dataset-in-use-and-changed-on-disk)), with the corner files not written into the dataset in `.image_labels.yaml.conflict-<time>.corners`. The app never reads them back.
 
 At the workspace root:
 
@@ -559,6 +580,21 @@ For the app as a whole:
 Data ownership follows the hierarchy. Datasets produce and store the data, collections aggregate it, and the workspace coordinates. Collections and the workspace store little of their own and mostly read the aggregated data from below.
 
 Each dataset updates its own cache files. To limit write operations, a timer writes the pending changes once the dataset has gone about two seconds without changes. Opening and browsing a dataset or collection writes nothing unless loading changed its state, and a save keeps the fields that a newer version wrote. Every file is written to a hidden `.<name>.<…>.tmp` file in the same folder and then renamed onto the target, so readers never see a half-written file, and a crash or a full disk leaves the previous version.
+
+### Changes that cannot be saved
+
+A save that fails (a full disk, or no permission to write), also when only a corner file could not be written, keeps its changes pending: the status bar says "Not saved: …", and the next save tries again. "Saved" messages appear only once the files are written.
+
+Before the viewer closes the open dataset or collection (to open another one, change workspace, run a workspace operation, read it again after a conflict, or exit), it saves it and, if that fails, tries once more. When changes are still not saved, a dialog names the datasets and offers:
+
+- **"Retry"**: save again.
+- **"Save a copy in another folder…"**: writes the pending changes to the chosen folder as `<dataset folder name>.image_labels.yaml.recovery-<time>`, with the corner files not written into the dataset in a `.corners` file next to it. Copying it over the dataset's `.image_labels.yaml` (and each corner entry to `calibration/<base>.yaml`) restores the changes; the app never reads it.
+- **"Discard changes and continue"**: after a confirmation, closes the dataset without its changes.
+- **"Cancel"**: keeps the dataset open, and the action that asked does not start. When exiting, the app asks again after stopping the background work, without "Cancel".
+
+An operation started after a dataset was closed without its changes (a workspace operation, or a delete or restore in a collection) skips that dataset and names it, since its tags on disk are not the ones the user left. After a copy that worked for some datasets only, the dialog asks again about the others alone.
+
+While the open dataset or collection cannot save its `.image_labels.yaml` (its last save failed, another program changed it, or it could not be read), delete, restore, untag, and reset are refused with "Changes cannot be saved": the record of the pairs they move lives in that file. In a collection, one such dataset is enough.
 
 ## Concurrent Use: Dataset in Use and Changed on Disk
 
@@ -578,7 +614,7 @@ A dataset whose folder cannot be locked (read-only, no permission to write, or a
 - **"Reload now"**: show the other program's version. The changes made in the viewer stay only in the hidden copy.
 - **"Later"**: keep working on the current view.
 
-Until the dataset is read again, its changes are not saved in the dataset folder: each save rewrites the same hidden copy, and the window and tab titles show " · not saving: changed on disk". Closing the app in that state warns which copy holds the latest changes, and workspace operations list such datasets as not saved. Label files are checked in the same way: a label file changed by another program is read again before the next change. One case is not caught: when a save from a fresh read in the viewer (a note typed in the workspace table, or a workspace operation) follows a change made by another program, an older view of the same dataset that has not saved yet can still overwrite that change.
+Until the dataset is read again, its changes are not saved in the dataset folder: each save rewrites the same hidden copy, and the window and tab titles show " · not saving: changed on disk". Closing the app in that state warns which copy holds the latest changes, and delete, restore, untag, and reset are refused (see [Changes that cannot be saved](#changes-that-cannot-be-saved)). The corner files are not written into the dataset either: they go with the hidden copy. Label files are checked in the same way: a label file changed by another program is read again before the next change. One case is not caught: when a save from a fresh read in the viewer (a note typed in the workspace table, or a workspace operation) follows a change made by another program, an older view of the same dataset that has not saved yet can still overwrite that change.
 
 ## Command-Line Tools
 
@@ -621,7 +657,7 @@ python scripts/detect_chessboards_cli.py /data/workspace
 python scripts/detect_chessboards_cli.py /data/calibration_collection --only 'set*' --workers 4 --dry-run
 ```
 
-Besides the shared options, it takes `--limit N` (only the first N images of each dataset) and `--workers N` (parallel workers; the default fits the machine as in the GUI). It detects the chessboard (pattern size from `config.py`) in the images that the GUI's auto search scans (not tagged for delete, with both channels, not a calibration candidate yet) and in the candidates without detection results, skipping the images that already have a corner file. Each detection goes to the image's corner file, `calibration/<base>.yaml`, with origin `cli`; it never writes `.image_labels.yaml`. The corner files become automatic calibration candidates, with their results, the next time the dataset, or a collection that holds it, is opened in the viewer (see [CALIBRATION.md](CALIBRATION.md#corner-files-and-calibration-candidates)). The workspace table refreshes after the run, but it counts these candidates only once the dataset has been opened.
+Besides the shared options, it takes `--limit N` (only the first N images of each dataset) and `--workers N` (parallel workers; the default fits the machine as in the GUI). It detects the chessboard (pattern size from `config.py`) in the images that the GUI's auto search scans (not tagged for delete, with both channels, not a calibration candidate yet) and in the candidates without detection results, skipping the images that already have a corner file. Each detection goes to the image's corner file, `calibration/<base>.yaml`, with origin `cli`; it never writes `.image_labels.yaml`. The corner files become automatic calibration candidates, with their results, the next time the dataset, or a collection that holds it, is opened in the viewer (see [CALIBRATION.md](CALIBRATION.md#corner-files-and-calibration-candidates)). The workspace table refreshes after the run, but it counts these candidates only once the dataset has been opened. A dataset whose `.image_labels.yaml` cannot be read is skipped and listed at the end, and a corner file that cannot be written counts as a failure; a dry run reports both.
 
 ### Datasets in use, interruption, and exit codes
 
@@ -641,9 +677,9 @@ The first Ctrl+C stops cleanly and keeps what is done: the labelling ends after 
 | Code | Meaning |
 |---|---|
 | 0 | Done. |
-| 1 | Some image failed, or an unexpected error (see the log). |
+| 1 | Some image failed, a file could not be written, or an unexpected error (see the log). |
 | 2 | Usage error, or no dataset matches. |
-| 3 | Some datasets were in use or could not be locked, and were skipped. |
+| 3 | Some datasets were skipped: in use, could not be locked, or (chessboard detection) with an unreadable `.image_labels.yaml`. |
 | 130 | Interrupted with Ctrl+C. |
 
 When several apply, the first of 130, 1 and 3 is returned, so a run with a failed image and a skipped dataset exits 1. The skipped datasets are listed at the end of the output, unless the run is aborted with a second Ctrl+C or stops on an unexpected error; after a first Ctrl+C, the chessboard detection lists only those among the datasets it reached.

@@ -376,7 +376,8 @@ class ViewerState:
         return set_outliers(self.cache_data["calibration"], flags, origin=origin)
 
     def reset_auto_outliers(self, channels: Iterable[str], bases: Optional[Iterable[str]] = None) -> int:
-        """Clear the automatic outlier flags of ``channels`` before a solve or a re-detection.
+        """Clear the automatic outlier flags of ``channels`` when a solve's result is saved
+        (calibration_store.apply_saved_solve) or before a re-detection.
 
         Flags a person set (origin manual) are kept; a flag without provenance is automatic.
         ``bases`` limits the reset (every candidate when None). Returns how many were cleared.

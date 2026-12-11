@@ -258,13 +258,14 @@ def load_labels_summary_cache(
 
 
 def _save_labels_summary_cache(dataset_path: Path, summary: LabelsSummaryDict) -> None:
-    """Persist summary to disk (only through get_labels_summary)."""
+    """Persist summary to disk (only through get_labels_summary). A summary that could not be
+    written (save_yaml logged why) is derived again by the next request."""
     cache_path = dataset_path / get_config().labels_summary_cache_filename
-    try:
-        save_yaml(cache_path, summary)
+    if save_yaml(cache_path, summary):
         log_debug(f"Saved labels summary cache for {dataset_path.name}", "LABEL_SUMMARY")
-    except Exception as exc:  # noqa: BLE001
-        log_warning(f"Failed to save labels summary cache: {exc}", "LABEL_SUMMARY")
+    else:
+        log_warning(f"Labels summary cache of {dataset_path.name} not saved: derived again next time",
+                    "LABEL_SUMMARY")
 
 
 def invalidate_labels_summary_cache(dataset_path: Path) -> None:

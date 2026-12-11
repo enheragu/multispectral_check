@@ -9,6 +9,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from backend.dataset_loader import DatasetLoader
 from backend.services.cache_writer import write_cache_payload
@@ -64,8 +65,9 @@ def test_delete_with_no_marks_is_noop(tmp_path):
 
 
 def test_trashed_candidate_gets_its_corner_file_back_in_a_later_session(tmp_path):
-    """The corner file leaves with the pair; its corners travel in the archive (loaded from
-    disk first, even if this session never read them) and a restore writes the file back."""
+    """The corner file leaves with the pair (with the save of its archive); its corners travel
+    in the archive (loaded from disk first, even if this session never read them) and a restore
+    writes the file back."""
     ds = tmp_path / "ds"
     _make_dataset(ds, ["b1", "b2"])
     corners = {"lwir": [[1.0, 2.0], [3.0, 4.0]], "visible": [[5.0, 6.0]], "lwir_meta": [1.0, 0.0],
@@ -79,8 +81,8 @@ def test_trashed_candidate_gets_its_corner_file_back_in_a_later_session(tmp_path
     assert "b2" not in first.state.cache_data["_corners"]  # never loaded in this session
     first.state.set_mark_reason("b2", REASON_BLURRY, REASON_BLURRY, origin=sweep_origin("quality"))
     assert first.delete_marked_entries().moved == 1
-    assert not get_corners_file(ds, "b2").exists()
     write_cache_payload(first.snapshot_cache_payload())
+    assert not get_corners_file(ds, "b2").exists()
 
     later = DatasetSession()
     assert later.load(ds)
@@ -222,3 +224,82 @@ def test_reset_of_a_dataset_without_trash_or_note_leaves_no_cache_file(tmp_path)
 
     assert not (ds / get_config().dataset_cache_filename).exists()
     assert not (ds / "to_delete").exists()
+
+
+def _trash_with_blurry(ds: Path, bases, *, candidate=None):
+    """Tag ``bases`` blurry and move them to the trash, saved; ``candidate`` gets a corner file
+    first. Returns the corners as load_corners reads them (None without a candidate)."""
+    corners = None
+    if candidate is not None:
+        sizes = {"lwir": (8, 8), "visible": (8, 8)}
+        save_corners(ds, candidate, {"lwir": [[1.0, 2.0]], "visible": [[3.0, 4.0]]}, image_sizes=sizes)
+        corners = load_corners(ds, candidate)
+    session = DatasetSession()
+    try:
+        assert session.load(ds)
+        for base in bases:
+            session.state.set_mark_reason(base, REASON_BLURRY, REASON_BLURRY, origin=sweep_origin("quality"))
+        assert session.delete_marked_entries().moved == len(bases)
+        write_cache_payload(session.snapshot_cache_payload())
+    finally:
+        session.reset_state()
+    return corners
+
+
+@pytest.mark.parametrize("failure", ["it stays in the trash", "the restore raises"])
+def test_a_reset_keeps_the_archive_of_a_pair_it_could_not_restore(tmp_path, monkeypatch, capsys, failure):
+    """The archive is the only copy of the marks and corners of a trashed pair: the reset used
+    to delete it with the dataset file even when the pair stayed in the trash."""
+    ds = tmp_path / "ds"
+    _make_dataset(ds, ["b1", "b2", "b3"])
+    original = _trash_with_blurry(ds, ["b2", "b3"], candidate="b2")
+    real_restore = DatasetLoader._restore_image
+
+    def restore_image(self, image_path, *args):
+        if Path(image_path).stem == "b2":
+            if failure == "the restore raises":
+                raise OSError(5, "Input/output error")
+            return False  # as when it cannot be moved back (permissions)
+        return real_restore(self, image_path, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(DatasetLoader, "_restore_image", restore_image)
+        _reset(ds)
+
+    later = DatasetSession()
+    try:
+        assert later.load(ds)
+        assert later.count_trash_pairs() >= 1 and later.state.get_mark_reason("b2") is None
+        assert later.restore_from_trash() >= 1  # nothing in the way now
+        assert later.state.get_mark_reason("b2") == REASON_BLURRY  # its tag comes back...
+        write_cache_payload(later.snapshot_cache_payload())
+    finally:
+        later.reset_state()
+    assert load_corners(ds, "b2") == original  # ...and its corner file
+    assert "pair(s) could not be restored" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("record", ["files: [\n", "- not a mapping\n", "files: 3\n", "files: []\n"],
+                         ids=["unreadable", "not a mapping", "a malformed file list", "no file named"])
+def test_a_reset_keeps_a_delete_record_that_does_not_say_what_it_names(tmp_path, record):
+    """A record read leniently came back empty and was deleted, though what it names may still
+    be in the trash (a record is the only way restore by reason finds a pair)."""
+    ds = tmp_path / "ds"
+    _make_dataset(ds, ["b1", "b2"])
+    _trash_with_blurry(ds, ["b2"])
+    kept = ds / "to_delete" / "reasons" / "b7.yaml"
+    kept.write_text(record, encoding="utf-8")
+
+    _reset(ds)
+
+    assert kept.read_text(encoding="utf-8") == record
+    assert not (ds / "to_delete" / "reasons" / "b2.yaml").exists()  # the record of what came back goes
+
+
+def test_the_files_left_in_the_trash_are_its_images_not_the_records_kept_for_them(tmp_path):
+    ds = tmp_path / "ds"
+    _make_dataset(ds, ["b1", "b2"])
+    _trash_with_blurry(ds, ["b2"])  # nothing restored: both images stay, with their record
+
+    assert DatasetLoader(str(ds)).remove_trash_records() == 2
+    assert (ds / "to_delete" / "reasons" / "b2.yaml").exists()

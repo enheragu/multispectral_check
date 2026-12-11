@@ -4,7 +4,7 @@ from __future__ import annotations
 import shutil
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import yaml
 
@@ -88,6 +88,33 @@ def _archived_entry_from_yaml(raw: Dict[str, Any]) -> Dict[str, Any]:
             calibration["corners"] = corners
         entry["calibration"] = calibration
     return entry
+
+
+# The sections of a dataset file and the YAML types each may hold; absent or empty (null) is
+# always fine. normalize_dataset_entry would turn any other type into an empty section.
+_DATASET_SECTION_TYPES: Dict[str, Tuple[type, ...]] = {
+    "marks": (dict,),
+    "calibration": (dict,),
+    "overrides": (list, set),
+    "archived": (dict,),
+    "sweep_flags": (dict,),
+    "note": (str,),
+}
+
+
+def dataset_entry_problem(raw: Dict[str, Any]) -> Optional[str]:
+    """Why a parsed dataset file (a mapping) cannot be used as a dataset entry; None when it can.
+
+    The one place that decides it, for every reader of .image_labels.yaml
+    (cache_service.load_dataset_cache_file). A section of the wrong type (``marks: [..]``,
+    ``calibration: 3``: a hand edit or a merge gone wrong) would be read as empty by
+    normalize_dataset_entry, and the next save would replace whatever the person meant to keep
+    there: such a file is unreadable instead, kept as it is and never saved over.
+    """
+    wrong = [f"'{key}' is a {type(raw[key]).__name__}, not a {' or '.join(t.__name__ for t in types)}"
+             for key, types in _DATASET_SECTION_TYPES.items()
+             if raw.get(key) is not None and not isinstance(raw[key], types)]
+    return "; ".join(wrong) or None
 
 
 def normalize_dataset_entry(raw: Any) -> DatasetCache:
@@ -248,17 +275,23 @@ def load_cache() -> CacheData:
     return cache
 
 
-def save_cache(cache: CacheData) -> None:
+def save_cache(cache: CacheData) -> bool:
+    """Write the global app cache (recents, last dataset, preferences); return whether it was
+    written. One that was not (logged) keeps its content in memory, written by the next save."""
     config = get_config()
     cache["version"] = config.cache_version
     # Add timestamp for traceability
     cache.update(get_metadata_fields())
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return
+    except OSError as exc:
+        log_warning(f"App cache not saved: cannot create {CACHE_DIR}: {exc}", "CACHE")
+        return False
     # Unsorted: the order of ``datasets`` is the recents order.
-    save_yaml(CACHE_FILE, cache)
+    if not save_yaml(CACHE_FILE, cache):
+        log_warning("App cache (recent datasets, preferences) not saved: the next change saves it again", "CACHE")
+        return False
+    return True
 
 
 def ensure_dataset_entry(cache: CacheData, dataset_path: str) -> None:

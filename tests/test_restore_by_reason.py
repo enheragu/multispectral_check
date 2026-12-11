@@ -65,7 +65,8 @@ def _workspace_host(workspace: Path) -> SimpleNamespace:
         _safe_status_message=lambda *args, **kwargs: None,
         workspace_panel=None,
         # No dataset is open in this stand-in: nothing to save before or reload after.
-        _hold_open_dataset=lambda targets: None,
+        _hold_open_dataset=lambda targets: (True, None),
+        _changes_not_saved=lambda held: (),
         _finish_workspace_write=lambda held, written: None,
     )
 

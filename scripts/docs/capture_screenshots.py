@@ -242,8 +242,8 @@ elif ARGS.readme_root:
     from backend.services.labels.label_types import (  # noqa: E402
         install_workspace_labels_config, resolve_labels_config)
     labels_config = resolve_labels_config(ARGS.readme_root)
-    if labels_config is not None:
-        install_workspace_labels_config(labels_config, WORKSPACE)
+    if labels_config is not None and install_workspace_labels_config(labels_config, WORKSPACE) is None:
+        raise SystemExit(f"Could not copy {labels_config} into {WORKSPACE} (see the log)")
 else:
     print(f"Copying {ARGS.workspace} to {WORKSPACE} ...", flush=True)
     copy_workspace(ARGS.workspace, WORKSPACE)

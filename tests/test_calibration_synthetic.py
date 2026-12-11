@@ -146,8 +146,7 @@ def test_extrinsic_solver_recovers_known_stereo_pose():
         lwir_c = [[float(u) / W, float(v) / H] for (u, v) in lwir_px.reshape(-1, 2)]
         vis_c = [[float(u) / W, float(v) / H] for (u, v) in vis_px.reshape(-1, 2)]
         samples.append(CalibrationExtrinsicSample(
-            base=f"p{i:02d}", lwir_path=Path("l"), visible_path=Path("v"),
-            lwir_corners=lwir_c, visible_corners=vis_c,
+            base=f"p{i:02d}", lwir_corners=lwir_c, visible_corners=vis_c, lwir_size=(W, H), visible_size=(W, H),
         ))
 
     task.samples = samples
@@ -353,7 +352,7 @@ def test_extrinsic_solve_flags_unreliable_result(tmp_path, noise_px, expect_reli
         vis_px = cv2.projectPoints(objp, cv2.Rodrigues(R_gt @ R_i)[0], R_gt @ tvec + T_gt, K, dist)[0].reshape(-1, 2)
         vis_px = vis_px + rng.normal(0.0, noise_px, size=vis_px.shape) if noise_px else vis_px
         samples.append(CalibrationExtrinsicSample(
-            base=f"p{i:02d}", lwir_path=Path("l"), visible_path=Path("v"),
+            base=f"p{i:02d}", lwir_size=(W, H), visible_size=(W, H),
             lwir_corners=[[float(u) / W, float(v) / H] for u, v in lwir_px],
             visible_corners=[[float(u) / W, float(v) / H] for u, v in vis_px],
         ))

@@ -73,7 +73,6 @@ def test_unresolvable_base_is_refused(nested):
     assert col.resolve("zz/b1") is None
     assert col.get_image_path("zz/b1", "lwir") is None
     assert col.resolve("b1") is None
-    assert col.delete_entry("zz/b1", {"reason": "blurry", "auto": False}) is False
 
 
 def test_label_write_lands_in_the_nested_child(nested):

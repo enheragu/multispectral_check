@@ -151,7 +151,7 @@ def test_viewer_image_alignment(calib, geometry, monkeypatch, mode, function):
 
     seen = []
 
-    def _capture(lwir, vis, homography, lwir_size, vis_size):
+    def _capture(lwir, vis, homography, lwir_size, vis_size, **_rectified_with):
         seen.append((np.asarray(homography), lwir_size, vis_size))
         return lwir, vis, None
 

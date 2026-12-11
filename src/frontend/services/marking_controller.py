@@ -186,6 +186,8 @@ class MarkingController:
         self._rerun_calibration_detection(base)
 
     def _rerun_calibration_detection(self, base: str) -> None:
+        if self.dataset_actions.refuse_if_moving(base):
+            return
         if self.schedule_calibration_job(base, True):
             self.status_message(f"Re-running calibration analysis for {base}", 4000)
 
@@ -204,8 +206,11 @@ class MarkingController:
     def apply_mark_reason(self, base: str, reason: Optional[str]) -> bool:
         """Tag ``base`` by hand with ``reason`` (None untags it); return whether it changed.
 
-        The filter is reconciled, as the image may have left the delete filter shown.
+        The filter is reconciled, as the image may have left the delete filter shown. A pair
+        "Delete by reason" is moving is not changed (DatasetActions.is_moving).
         """
+        if self.dataset_actions.refuse_if_moving(base):
+            return False
         if not self.state.set_mark_reason(base, reason, REASON_USER):
             return False
         self.invalidate_overlay_cache(base)

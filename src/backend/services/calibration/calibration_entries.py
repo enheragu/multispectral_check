@@ -21,9 +21,10 @@ Origins: manual (a person), sweep:chessboard (GUI auto-search and detection), cl
 files of the CLI), sweep:intrinsic and sweep:stereo (views and pairs the solvers rejected).
 Entries written before provenance existed have none and keep none.
 
-An outlier flag stamped ``manual`` was set by a person and survives reset_outliers; a flag
-with any other origin, or with no stamp (data written before provenance existed), is
-automatic and is cleared before each solve.
+An outlier flag stamped ``manual`` was set by a person (excluded_by_person): the solves never
+take that view and reset_outliers keeps it. A flag with any other origin, or with no stamp
+(data written before provenance existed), is automatic: each solve takes its view again, and
+the flag is cleared when the solve's result is saved (calibration_store.apply_saved_solve).
 """
 from __future__ import annotations
 
@@ -127,6 +128,13 @@ def set_outliers(calibration: Calibration, flags: Mapping[str, Mapping[str, bool
     return changed
 
 
+def excluded_by_person(entry: Mapping[str, Any], channel: str) -> bool:
+    """Whether a person excluded this candidate's ``channel`` view (outlier flag stamped manual)."""
+    outlier = entry.get("outlier") or {}
+    stamps = (entry.get("provenance") or {}).get("outlier") or {}
+    return bool(outlier.get(channel)) and is_manual(stamps.get(channel))
+
+
 def reset_outliers(
     calibration: Calibration,
     bases: Optional[Iterable[str]] = None,
@@ -145,7 +153,7 @@ def reset_outliers(
         outlier = entry.get("outlier") or {}
         stamps = (entry.get("provenance") or {}).get("outlier") or {}
         for channel in channels:
-            if not outlier.get(channel) or is_manual(stamps.get(channel)):
+            if not outlier.get(channel) or excluded_by_person(entry, channel):
                 continue
             outlier[channel] = False
             stamps.pop(channel, None)

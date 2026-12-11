@@ -29,8 +29,10 @@ from backend.services.dataset_handler import DatasetHandler
 from backend.services.dataset_session import DatasetSession, DatasetWriteStatus, write_dataset, write_datasets
 from backend.services.handler_registry import get_handler_registry
 from backend.services.workspace_inspector import _load_dataset_note, removable_dataset_contents, save_dataset_note
+from common.provenance import ORIGIN_MANUAL
 from common.reasons import REASON_BLURRY, REASON_DUPLICATE, REASON_USER
-from common.ui_messages import TITLE_CACHE_UNREADABLE, TITLE_NOT_SAVED, TITLE_NOT_SAVING_UNREADABLE
+from common.ui_messages import (TITLE_CACHE_UNREADABLE, TITLE_CANNOT_SAVE_RECORD, TITLE_NOT_SAVED,
+                                TITLE_NOT_SAVING_UNREADABLE)
 from common.yaml_utils import load_yaml
 from config import get_config
 
@@ -249,34 +251,74 @@ def test_a_corner_file_whose_write_failed_is_written_by_the_next_save(tmp_path, 
         reopened.reset_state()
 
 
-def test_closing_while_the_save_still_fails_names_the_dataset_not_saved(workspace, viewers, monkeypatch):
+
+def test_a_corner_file_its_save_could_not_write_counts_as_not_saved(tmp_path, monkeypatch):
+    """The cache file was written but the corner file that goes with it was not: the change
+    is still to save, and closing the dataset must ask about it (unsaved_cache_files), not
+    drop it in silence."""
+    ds = vh.prepare_dataset(vh.make_dataset(tmp_path / "ds", ["b1"]), {})
+    session = DatasetSession()
+    assert session.load(ds)
+    try:
+        assert session.record_calibration_detection(
+            "b1", {"lwir": True, "visible": True}, CORNERS, origin=ORIGIN_CHESSBOARD)
+        session.mark_cache_dirty()
+        calls = _fail_first_call(monkeypatch, corners_io, "save_yaml")
+        assert cache_writer.write_cache_payload(session.snapshot_cache_payload()).status == SAVE_WRITTEN
+        assert len(calls) == 1 and load_corners(ds, "b1") is None
+
+        assert session.unsaved_cache_files() == [ds / get_config().dataset_cache_filename]
+        assert cache_writer.write_cache_payload(session.snapshot_cache_payload()).status == SAVE_WRITTEN
+        assert load_corners(ds, "b1") is not None and session.unsaved_cache_files() == []
+    finally:
+        session.reset_state()
+
+def _answer_unsaved(monkeypatch, choice) -> List[List[str]]:
+    """Answer the question about changes that could not be saved (unsaved_changes_dialog)."""
+    from frontend.widgets import unsaved_changes_dialog
+    asked: List[List[str]] = []
+
+    def ask(_parent, names, *, allow_cancel):
+        asked.append(list(names))
+        return choice
+
+    monkeypatch.setattr(unsaved_changes_dialog, "ask_unsaved_changes", ask)
+    return asked
+
+
+def test_closing_while_the_save_still_fails_asks_about_the_dataset_not_saved(workspace, viewers, monkeypatch):
+    from frontend.widgets.unsaved_changes_dialog import CHOICE_DISCARD
+
     ds = vh.prepare_dataset(vh.make_dataset(workspace / "dsA", ["b1", "b2"]), {})
     viewer = _open_viewer(monkeypatch, workspace, viewers, ds)
     _go_to(viewer, "b1")
     viewer.marking_controller.apply_mark_reason("b1", REASON_USER)
     _always_fail(monkeypatch, cache_service)  # the disk stays full
+    asked = _answer_unsaved(monkeypatch, CHOICE_DISCARD)  # confirmed (the harness answers Yes)
     boxes = _record_boxes(monkeypatch)
 
     viewers.remove(viewer)
     vh.close_viewer(viewer)  # closing saves, and the save fails
 
     assert vh.saved_marks(ds) == {}
-    assert len(boxes) == 1 and "'dsA'" in boxes[0] and "could NOT be saved" in boxes[0]
+    assert asked == [["dsA"]] and boxes == []  # asked once; nothing else to say at close
 
 
-def test_opening_another_dataset_after_a_failed_save_says_its_changes_are_lost(workspace, viewers, monkeypatch):
+def test_opening_another_dataset_after_a_failed_save_asks_first(workspace, viewers, monkeypatch):
+    from frontend.widgets.unsaved_changes_dialog import CHOICE_DISCARD
+
     ds_a = vh.prepare_dataset(vh.make_dataset(workspace / "dsA", ["a1"]), {})
     ds_b = vh.prepare_dataset(vh.make_dataset(workspace / "dsB", ["b1"]), {})
     viewer = _open_viewer(monkeypatch, workspace, viewers, ds_a)
     _go_to(viewer, "a1")
     viewer.marking_controller.apply_mark_reason("a1", REASON_USER)
     _always_fail(monkeypatch, cache_service)
+    asked = _answer_unsaved(monkeypatch, CHOICE_DISCARD)
 
     viewer._load_dataset(ds_b)  # the switch saves dsA first, and the save fails
 
     assert viewer.session.dataset_path == ds_b
-    lost = [text for title, text in viewer.test_messages if title == TITLE_NOT_SAVED]
-    assert len(lost) == 1 and "'dsA'" in lost[0]
+    assert asked == [["dsA"]]
 
 
 def test_save_status_with_a_save_that_fails_does_not_say_saved(workspace, viewers, monkeypatch):
@@ -381,7 +423,8 @@ def test_reset_refuses_a_dataset_whose_cache_file_cannot_be_read(workspace, view
     viewer.dataset_actions.reset_dataset()
 
     assert _cache(ds).read_text(encoding="utf-8") == damaged
-    assert any(text.startswith("Dataset not reset") for _, text in viewer.test_messages)
+    assert any(title == TITLE_CANNOT_SAVE_RECORD and "Reset dataset" in text and "could not be read" in text
+               for title, text in viewer.test_messages)
     assert viewer.session.reset_dataset_pristine() is False  # the session refuses it too
     assert _cache(ds).read_text(encoding="utf-8") == damaged
 
@@ -431,11 +474,11 @@ def test_a_note_saved_while_a_viewer_save_is_in_flight_survives(workspace, viewe
     entered, release = threading.Event(), threading.Event()
     real_save = cache_writer.save_dataset_cache_file
 
-    def gated_save(path, entry, base):
+    def gated_save(path, entry, base, *args):
         if threading.current_thread() is not threading.main_thread() and not release.is_set():
             entered.set()  # the payload was snapshotted on the UI thread before the note
             release.wait(20)
-        return real_save(path, entry, base)
+        return real_save(path, entry, base, *args)
 
     monkeypatch.setattr(cache_writer, "save_dataset_cache_file", gated_save)
     _go_to(viewer, "b1")
@@ -700,6 +743,57 @@ def test_a_collection_child_not_saving_keeps_its_corners_next_to_its_conflict_co
     assert load_corners(a, "a1") is None and load_corners(b, "b1") is not None
 
 
+@pytest.mark.parametrize("change", ["corners found", "candidate unmarked"])
+def test_corners_wait_for_the_save_that_finds_the_file_changed_after_the_snapshot(tmp_path, change):
+    """The viewer takes its payload on the UI thread and saves it later on the thread pool.
+    Another program changing the dataset file in between makes that save a conflict: the
+    corner files must not change in the dataset, which still holds the other version."""
+    ds = vh.prepare_dataset(vh.make_dataset(tmp_path / "ds", ["b1", "b2", "b3"]), {})
+    found = {"lwir": True, "visible": True}
+    session = DatasetSession()
+    assert session.load(ds)
+    try:
+        assert session.record_calibration_detection("b3", found, CORNERS, origin=ORIGIN_CHESSBOARD)
+        assert _write(session).status == SAVE_WRITTEN and load_corners(ds, "b3") is not None
+        if change == "corners found":
+            assert session.record_calibration_detection("b1", found, CORNERS, origin=ORIGIN_CHESSBOARD)
+        else:
+            assert session.set_calibration_candidate("b3", False, origin=ORIGIN_MANUAL)
+        payload = session.snapshot_cache_payload()  # the timer's flush, on the UI thread
+        _external_mark(ds, "b2", REASON_DUPLICATE)    # meanwhile, before the pool runs the save
+        outcome = cache_writer.write_cache_payload(payload)
+
+        assert outcome.status == SAVE_CONFLICT
+        assert load_corners(ds, "b1") is None and load_corners(ds, "b3") is not None
+        if change == "corners found":
+            kept = yaml.safe_load(conflict_corners_file(outcome.conflict_path).read_text(encoding="utf-8"))
+            assert set(kept) == {"b1"}  # next to the conflict copy, with the entry that lists it
+    finally:
+        session.reset_state()
+
+
+def test_corners_changed_while_their_save_runs_stay_to_save(tmp_path):
+    """A save applies the corners of its own snapshot, and the session drops only those that
+    did not change again since; a save that wrote everything leaves nothing to save."""
+    ds = vh.prepare_dataset(vh.make_dataset(tmp_path / "ds", ["b1", "b2"]), {})
+    newer = {"lwir": [[9.0, 9.0], [8.0, 8.0]], "visible": [[7.0, 7.0], [6.0, 6.0]]}
+    session = DatasetSession()
+    assert session.load(ds)
+    try:
+        assert session.record_calibration_detection("b1", {"lwir": True, "visible": True}, CORNERS,
+                                                    origin=ORIGIN_CHESSBOARD)
+        first = session.snapshot_cache_payload()
+        session.set_corners("b1", dict(newer))  # found again before the first save ran
+        assert cache_writer.write_cache_payload(first).status == SAVE_WRITTEN
+        assert load_corners(ds, "b1")["lwir"] == CORNERS["lwir"]
+
+        assert _write(session).status == SAVE_WRITTEN
+        assert load_corners(ds, "b1")["lwir"] == newer["lwir"]
+        assert session.snapshot_cache_payload() is None  # nothing left to save
+    finally:
+        session.reset_state()
+
+
 # ----------------------------------------------------------------------
 # Calibration candidates
 # ----------------------------------------------------------------------
@@ -811,3 +905,26 @@ def test_a_note_typed_just_before_selecting_another_row_is_saved_to_its_dataset(
     assert _load_dataset_note(col_a) == "a: board too far"
     assert _load_dataset_note(col_b) == ""
     assert panel.note_edit.toPlainText() == ""
+
+
+def test_a_note_whose_save_fails_is_kept_when_another_row_is_selected(workspace, viewers, monkeypatch):
+    col_a, col_b, _ = _three_datasets(workspace)
+    viewer = _open_viewer(monkeypatch, workspace, viewers)
+    panel = viewer.workspace_panel
+    panel.table.selectRow(_table_row(panel, col_a))
+    real = cache_service.save_yaml
+    _always_fail(monkeypatch, cache_service)  # the disk is full
+    viewer.test_messages.clear()
+
+    panel.note_edit.setPlainText("a: board too far")
+    panel.table.selectRow(_table_row(panel, col_b))  # its save fails as the row changes
+
+    assert _load_dataset_note(col_a) == ""
+    assert any("'a'" in text and "kept" in text for _, text in viewer.test_messages)  # said
+    panel.table.selectRow(_table_row(panel, col_a))
+    assert panel.note_edit.toPlainText() == "a: board too far"  # ...and kept, not lost
+
+    monkeypatch.setattr(cache_service, "save_yaml", real)
+    panel.note_edit.setPlainText("a: board too far.")  # the next edit saves it
+    panel._save_pending_note()
+    assert _load_dataset_note(col_a) == "a: board too far."

@@ -6,6 +6,7 @@ Routes user actions into background services and keeps UI state, progress, and d
 
 import os
 import time
+import traceback
 from pathlib import Path
 from statistics import median
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
@@ -24,22 +25,22 @@ from frontend.resources import icon_path
 # Backend services
 from backend.services.calibration.calibration_controller import CalibrationController
 from backend.services.calibration.calibration_debugger import CalibrationDebugger
-from backend.services.calibration.calibration_entries import (INTRINSIC_OUTLIER_CHANNELS,
-                                                              ORIGIN_SWEEP_INTRINSIC,
-                                                              ORIGIN_SWEEP_STEREO,
-                                                              OUTLIER_CHANNELS,
-                                                              STEREO_OUTLIER_CHANNELS,
-                                                              chessboard_search_targets)
+from backend.services.calibration.calibration_entries import OUTLIER_CHANNELS, chessboard_search_targets
 from backend.services.calibration.calibration_extrinsic_solver import CalibrationExtrinsicSolver
 from backend.services.calibration.calibration_queue import DeferredCalibrationQueue
-from backend.services.calibration.calibration_resolver import (CalibrationReadError,
-                                                               CalibrationSource,
-                                                               effective_square_size_mm)
+from backend.services.calibration.calibration_resolver import (SQUARE_SIZE_FROM_APP, CalibrationReadError,
+                                                               CalibrationSource, SolveSquareSize,
+                                                               effective_square_size_mm, square_size_for_solve)
 from backend.services.calibration.calibration_solver import CalibrationSolver
+from backend.services.calibration.calibration_store import (RESULT_FILE_PATH, RESULT_LEFT_OUT, RESULT_SKIPPED,
+                                                            apply_saved_solve)
+from backend.services.calibration.calibration_views import (MIN_VIEWS, AdmittedViews, describe_left_out,
+                                                            intrinsic_views, select_pairs, select_views,
+                                                            shortfall, stereo_pairs)
 from backend.services.overlays import OverlayPrefetcher, OverlayWorkflow
 from backend.services.signatures import SignatureController, SignatureScanManager
-from backend.dataset_layout import (CHANNEL_DIR_NAMES, classify_path, discover_workspace, is_collection_dir,
-                                    is_reserved_dataset_dir, reserved_name_reason)
+from backend.dataset_layout import (classify_path, discover_workspace, is_collection_dir, is_reserved_dataset_dir,
+                                    reserved_name_reason)
 from backend.services.cache_flush_coordinator import CacheFlushCoordinator
 from backend.services.cache_service import SAVE_CONFLICT, CachePersistPayload, SaveOutcome, not_saving
 from backend.services.cache_writer import (CacheFlushNotifier,
@@ -97,9 +98,11 @@ from common.ui_messages import (BUTTON_OPEN_WHEN_FREE, BUTTON_RELOAD_LATER,
                                 HOLDER_STARTING_UP, TITLE_CACHE_UNREADABLE,
                                 TITLE_DATASET_CHANGED_ON_DISK, TITLE_NOT_SAVED,
                                 TITLE_NOT_SAVING, TITLE_NOT_SAVING_UNREADABLE,
-                                MSG_ALL_PAIRS_TRASHED, MSG_OPEN_AFTER_DELETE_JOB, MSG_UNTAG_IS_RESET,
+                                MSG_ALL_PAIRS_TRASHED, MSG_OPEN_AFTER_DELETE_JOB, MSG_PAIR_BEING_MOVED,
+                                MSG_UNTAG_IS_RESET,
                                 MSG_WORKSPACE_WRITE_DEFERRED,
                                 MSG_WORKSPACE_WRITE_RUNNING, OP_DATASET_UNTAG, OP_WORKSPACE_DELETE,
+                                OP_WORKSPACE_SWEEP,
                                 OP_WORKSPACE_RESTORE, OP_WORKSPACE_UNTAG, STATUS_NO_IMAGES,
                                 calibration_source_name, calibration_source_text,
                                 dataset_display_name,
@@ -109,18 +112,21 @@ from common.ui_messages import (BUTTON_OPEN_WHEN_FREE, BUTTON_RELOAD_LATER,
                                 disk_conflict_message,
                                 not_saved_on_close_message,
                                 save_failed_message,
-                                unsaved_changes_lost_message,
+                                discard_changes_confirmation,
+                                recovery_copies_message, recovery_copy_failed_message,
+                                TITLE_SAVE_COPY,
                                 foreign_lock_message,
-                                lock_unavailable_message,
+                                lock_unavailable_message, moving_refused_message,
                                 restored_pairs_message, take_over_confirmation,
                                 waiting_for_dataset_message)
 from frontend.widgets import style
-from frontend.widgets.calibration_check_dialog import CalibrationCheckDialog
+from frontend.widgets.calibration_check_dialog import SQUARE_SIZE_ORIGIN, CalibrationCheckDialog
 from frontend.widgets.calibration_outliers_dialog import \
     CalibrationOutliersDialog
 from frontend.widgets.help_dialog import AboutDialog, HelpDialog
 from frontend.widgets.progress_panel import ProgressPanel
 from frontend.widgets.stats_panel import StatsPanel
+from frontend.widgets import unsaved_changes_dialog
 from frontend.widgets.workspace_dialog import WorkspacePanel
 from frontend.widgets.zoom_pan import ZoomPanView
 
@@ -140,6 +146,16 @@ class _HeldDataset(NamedTuple):
     base: Optional[str]
     locks: Optional[DatasetLocks] = None
     bases: Tuple[str, ...] = ()
+    # dataset folders held without their changes (_CloseCheck.not_saved): their files on disk
+    # are not what the user saw, so the operation skips them (write_datasets' changes_not_saved)
+    not_saved: Tuple[Path, ...] = ()
+
+
+class _CloseCheck(NamedTuple):
+    """What ImageViewer._save_before_closing decided: whether the open dataset may close, and
+    the cache files it closes without their changes (copied elsewhere or discarded)."""
+    proceed: bool
+    not_saved: Tuple[Path, ...] = ()
 
 
 class _LockedOpen(NamedTuple):
@@ -164,6 +180,25 @@ _DATASET_JOB_TASKS = (
     config.progress_task_solver,
     config.progress_task_extrinsic,
 )
+
+
+def _solve_notes(payload: Dict[str, Any]) -> str:
+    """What a solve's status message adds after "saved": channels not solved, views left out."""
+    notes = [f"{channel.upper()} not solved: {why} (its previous calibration is kept)"
+             for channel, why in (payload.get(RESULT_SKIPPED) or {}).items()]
+    notes += [f"{channel.upper()}: {text}" for channel, text in (payload.get(RESULT_LEFT_OUT) or {}).items()]
+    return "".join(f". {note}" for note in notes)
+
+
+def _left_out_lines(views: Dict[str, AdmittedViews], pattern_size: Tuple[int, int]) -> str:
+    """The views each channel leaves out, one line per channel ('' when none)."""
+    lines = []
+    for channel, admitted in views.items():
+        text = describe_left_out(admitted.left_out, pattern_size=pattern_size,
+                                 image_size=admitted.image_sizes.get(channel))
+        if text:
+            lines.append(f"{channel.upper()}: {text}.")
+    return "\n".join(lines)
 
 
 def _release_held(held: Optional[_HeldDataset]) -> None:
@@ -385,9 +420,12 @@ class ImageViewer(QMainWindow):
         """Initialize background services: thread pools, progress tracking, queues, and managers."""
         # The one data operation (delete, move, restore, reset) at a time, for the viewer, its
         # menus and the workspace panel alike (OperationGuard).
-        self.operation_guard = OperationGuard(self)
+        self.operation_guard = OperationGuard(self, save_check=self._refuse_moving)
         # A dataset or collection asked for while "Delete by reason" runs: opened when it ends.
         self._open_after_delete: Optional[Tuple[Path, bool]] = None
+        # The unreadable cache files already said when the open dataset was opened (file ->
+        # why): reading it again says only what is new (_warn_unreadable_cache).
+        self._unreadable_warned: Dict[Path, str] = {}
         self.progress_tracker = ProgressTracker(self._handle_progress_snapshot)
         self.cancel_controller = CancelController()
         self.queue_manager = ProgressQueueManager(self.progress_tracker, self.cancel_controller)
@@ -1064,8 +1102,8 @@ class ImageViewer(QMainWindow):
             cancel_controller=self.cancel_controller,
             on_cancel_state=self._update_cancel_button,
             operation_guard=self.operation_guard,
+            begin_write=self._begin_workspace_write,
         )
-        self.workspace_panel.writeStarted.connect(self._begin_workspace_write)
         self.workspace_panel.writeFinished.connect(self._end_workspace_write)
         self.workspace_panel.noteSaved.connect(self._on_workspace_note_saved)
         container_layout.addWidget(self.workspace_panel)
@@ -1491,16 +1529,15 @@ class ImageViewer(QMainWindow):
         dir_path = QFileDialog.getExistingDirectory(self, "Select workspace directory", start_dir)
         if not dir_path:
             return
+        # Close the dataset/collection from the previous workspace and show a clean screen.
+        # Saved first, before the reset releases its lock (also waiting for a save in flight);
+        # changes that cannot be saved are the user's choice, Cancel keeps this workspace.
+        if not self._save_before_closing().proceed:
+            return
         self._workspace_chosen = True
         if getattr(self, "workspace_panel", None) is not None:
             self.workspace_panel.hide_start_screen()
-        # Close the dataset/collection from the previous workspace and show a clean screen.
-        # Flush first so any pending changes of the previous dataset are saved before reset
-        # (which releases its lock), also waiting for a save already in flight.
-        self._flush_cache(wait=True)
-        failed = self.session.failed_cache_files()
         self._reset_runtime_state()
-        self._warn_unsaved_changes_lost(failed)
         self._show_empty_state()
         self._replace_workspace_reopen(None)  # nothing from the previous workspace opens again
         self.workspace_dir = dir_path
@@ -1565,7 +1602,8 @@ class ImageViewer(QMainWindow):
         workspace_path = self._workspace_path_or_warn()
         if not workspace_path or not getattr(self, "workspace_panel", None):
             return
-        if not self.operation_guard.check_free():
+        moves = [workspace_path] if delete_marked or restore_all else []
+        if not self.operation_guard.check_free(OP_WORKSPACE_SWEEP, moves=moves):
             return  # refused before asking (the sweep itself is refused too, _start_sweep)
         reply = QMessageBox.question(
             self,
@@ -1639,7 +1677,8 @@ class ImageViewer(QMainWindow):
 
     def _run_workspace_delete_by_reason(self, reason: str, reason_label: str) -> None:
         """Delete images with specific reason across all datasets in workspace."""
-        self.operation_guard.run(OP_WORKSPACE_DELETE, self._workspace_delete_by_reason, reason, reason_label)
+        self.operation_guard.run(OP_WORKSPACE_DELETE, self._workspace_delete_by_reason, reason, reason_label,
+                                 moves=self._workspace_folder())
 
     def _workspace_delete_by_reason(self, reason: str, reason_label: str) -> None:
         workspace_path = self._workspace_path_or_warn()
@@ -1659,11 +1698,14 @@ class ImageViewer(QMainWindow):
 
         self._safe_status_message(f"Deleting {reason_label} images across workspace...", 5000)
 
-        held = self._hold_open_dataset([workspace_path])
+        go_on, held = self._hold_open_dataset([workspace_path])
+        if not go_on:
+            return  # the open dataset stays open: its changes could not be saved
         written: List[Path] = []
         try:
             outcome = write_datasets(discover_workspace(workspace_path).dataset_dirs(),
-                                     lambda session: session.delete_marked_entries(reason=reason).moved)
+                                     lambda session: session.delete_marked_entries(reason=reason).moved,
+                                     changes_not_saved=self._changes_not_saved(held))
             written = outcome.written + outcome.not_saved  # both changed: reload
         finally:
             self._finish_workspace_write(held, written)
@@ -1679,7 +1721,8 @@ class ImageViewer(QMainWindow):
 
     def _run_workspace_untag_by_reason(self, reason: Optional[str], reason_label: str) -> None:
         """Untag (remove marks for) images with specific reason across all datasets in workspace."""
-        self.operation_guard.run(OP_WORKSPACE_UNTAG, self._workspace_untag_by_reason, reason, reason_label)
+        self.operation_guard.run(OP_WORKSPACE_UNTAG, self._workspace_untag_by_reason, reason, reason_label,
+                                 moves=self._workspace_folder())
 
     def _workspace_untag_by_reason(self, reason: Optional[str], reason_label: str) -> None:
         workspace_path = self._workspace_path_or_warn()
@@ -1700,11 +1743,14 @@ class ImageViewer(QMainWindow):
             return
 
         self._safe_status_message(f"Untagging {reason_label} images across workspace...", 5000)
-        held = self._hold_open_dataset([workspace_path])
+        go_on, held = self._hold_open_dataset([workspace_path])
+        if not go_on:
+            return  # the open dataset stays open: its changes could not be saved
         written: List[Path] = []
         try:
             outcome = write_datasets(discover_workspace(workspace_path).dataset_dirs(),
-                                     lambda session: len(session.untag_by_reason(reason)))
+                                     lambda session: len(session.untag_by_reason(reason)),
+                                     changes_not_saved=self._changes_not_saved(held))
             written = outcome.written + outcome.not_saved  # both changed: reload
         finally:
             self._finish_workspace_write(held, written)
@@ -1719,7 +1765,8 @@ class ImageViewer(QMainWindow):
 
     def _run_workspace_restore_by_reason(self, reason: str, reason_label: str) -> None:
         """Restore the trashed pairs deleted with one reason, in every dataset of the workspace."""
-        self.operation_guard.run(OP_WORKSPACE_RESTORE, self._workspace_restore_by_reason, reason, reason_label)
+        self.operation_guard.run(OP_WORKSPACE_RESTORE, self._workspace_restore_by_reason, reason, reason_label,
+                                 moves=self._workspace_folder())
 
     def _workspace_restore_by_reason(self, reason: str, reason_label: str) -> None:
         workspace_path = self._workspace_path_or_warn()
@@ -1738,11 +1785,14 @@ class ImageViewer(QMainWindow):
             return
 
         self._safe_status_message(f"Restoring {reason_label} images across workspace...", 5000)
-        held = self._hold_open_dataset([workspace_path])
+        go_on, held = self._hold_open_dataset([workspace_path])
+        if not go_on:
+            return  # the open dataset stays open: its changes could not be saved
         written: List[Path] = []
         try:
             outcome = write_datasets(discover_workspace(workspace_path).dataset_dirs(),
-                                     lambda session: session.restore_from_trash_by_reason(reason))
+                                     lambda session: session.restore_from_trash_by_reason(reason),
+                                     changes_not_saved=self._changes_not_saved(held))
             written = outcome.written + outcome.not_saved  # both changed: reload
         finally:
             self._finish_workspace_write(held, written)
@@ -1957,24 +2007,54 @@ class ImageViewer(QMainWindow):
     # the operation's sessions take them again within this process, and no other process
     # can take the dataset while the viewer has it closed.
 
-    def _hold_open_dataset(self, targets: Sequence[Path]) -> Optional[_HeldDataset]:
-        """Save the open dataset or collection if a workspace operation on ``targets`` covers it.
+    def _workspace_folder(self) -> List[Path]:
+        """The workspace, as the folder a workspace data operation changes (OperationGuard)."""
+        return [Path(self.workspace_dir)] if self.workspace_dir else []
 
-        Returns what is needed to reopen it, or None when the operation does not touch it.
-        Its locks are released by _finish_workspace_write or _end_workspace_write.
-        """
+    def _refuse_moving(self, operation: str, targets: Sequence[Path]) -> Optional[str]:
+        """OperationGuard's save check: why data operation ``operation`` on ``targets`` is
+        refused now, None when it may run. Refused while the open dataset or collection it
+        covers has cache files that cannot be saved (DatasetSession.unsavable_cache_files):
+        what it moves, restores, untags or resets is recorded there. For a collection, any
+        child that cannot save refuses it."""
         path = self.session.dataset_path
         if path is None or not any(_paths_overlap(path, target) for target in targets):
             return None
+        unsavable = self.session.unsavable_cache_files()
+        if not unsavable:
+            return None
+        return moving_refused_message(operation, sorted((cache.parent.name, why) for cache, why in unsavable.items()))
+
+    def _hold_open_dataset(self, targets: Sequence[Path]) -> Tuple[bool, Optional[_HeldDataset]]:
+        """Save the open dataset or collection if a workspace operation on ``targets`` covers it.
+
+        Returns (go on, held): held is what is needed to reopen it, None when the operation
+        does not touch it. go on is False when the user kept it open instead, its changes not
+        saved (_save_before_closing: Cancel): the operation must not run then. The held locks
+        are released by _finish_workspace_write or _end_workspace_write.
+        """
+        path = self.session.dataset_path
+        if path is None or not any(_paths_overlap(path, target) for target in targets):
+            return True, None
         # Held before the save, whose wait processes events: what is saved is what is held.
         held = _HeldDataset(Path(path), self.session.loaded_kind == "collection", self._current_base(),
                             self.session.hold_locks(), tuple(self.session.get_all_bases()))
         try:
-            self._flush_cache(wait=True)
+            check = self._save_before_closing()
         except BaseException:
             _release_held(held)
             raise
-        return held
+        if not check.proceed:
+            _release_held(held)
+            return False, None
+        return True, held._replace(not_saved=tuple(cache.parent for cache in check.not_saved))
+
+    @staticmethod
+    def _changes_not_saved(held: Optional[_HeldDataset]) -> Tuple[Path, ...]:
+        """The dataset folders an operation run after _hold_open_dataset skips, closed without
+        their changes (_HeldDataset.not_saved): every write it makes passes them on
+        (write_datasets' changes_not_saved), which skips and names them."""
+        return held.not_saved if held is not None else ()
 
     def _replace_workspace_reopen(self, held: Optional[_HeldDataset]) -> None:
         """Set the dataset to open when the workspace operations end, releasing the previous one."""
@@ -1984,17 +2064,16 @@ class ImageViewer(QMainWindow):
 
     def _reload_held_dataset(self, held: _HeldDataset) -> None:
         """Read a dataset or collection again after a workspace operation, at the same image."""
-        # The state in memory predates the operation: drop it unsaved.
+        # The state in memory predates the operation: drop it unsaved (it was saved, or the user
+        # chose what to do with it, when it was held: _hold_open_dataset).
         if self.cache_timer.isActive():
             self.cache_timer.stop()
-        failed = self.session.failed_cache_files()
         self.session.discard_unsaved_changes()
-        self._warn_unsaved_changes_lost(failed)
         waiting = self._locked_open  # reopening is not a new load: keep waiting for the other dataset
         if held.is_collection:
-            self._load_collection(held.path)
+            self._load_collection(held.path, reload=True)
         else:
-            self._load_dataset(held.path)
+            self._load_dataset(held.path, reload=True)
         if waiting is not None and self._locked_open is None:
             self._wait_for_locked_open(waiting)
         index = index_after_change(self.session.get_all_bases(), held.bases, held.base)
@@ -2003,35 +2082,53 @@ class ImageViewer(QMainWindow):
             self.load_current()
 
     def _finish_workspace_write(self, held: Optional[_HeldDataset], written: Sequence[Path]) -> None:
-        """End of an operation run here: reload the held dataset if the operation wrote it."""
+        """End of an operation run here: reload the held dataset if the operation wrote it, or
+        if it was held without its changes (copied elsewhere or discarded): the session still
+        holds them, and its next save would write what the user did not keep."""
         try:
-            if held is not None and any(_paths_overlap(held.path, path) for path in written):
+            if held is not None and (held.not_saved
+                                     or any(_paths_overlap(held.path, path) for path in written)):
                 self._reload_held_dataset(held)
         finally:
             _release_held(held)
 
-    def _begin_workspace_write(self, targets: List[Path]) -> None:
-        """Start of a background workspace operation (WorkspacePanel.writeStarted).
+    def _begin_workspace_write(self, targets: List[Path]) -> Optional[Tuple[Path, ...]]:
+        """Start of a workspace panel operation (WorkspacePanel's begin_write hook): None when
+        it may not start; otherwise the dataset folders it must skip, closed without their
+        changes (_changes_not_saved). Each start is followed by one _end_workspace_write
+        (writeFinished).
 
         The viewer stays usable while it runs, so a dataset it changes is also closed until
         the operation ends: the viewer can then neither edit nor save a state that the
-        operation is changing.
+        operation is changing. None, with nothing changed, when the user keeps that dataset
+        open instead (its changes could not be saved: _save_before_closing). An error leaves
+        nothing changed either, and propagates to the panel, which does not start.
         """
+        go_on, held = self._hold_open_dataset(targets)
+        if not go_on:
+            return None
+        added = [Path(target) for target in targets]
         self._workspace_write_count += 1
-        self._workspace_write_targets.extend(Path(target) for target in targets)
-        held = self._hold_open_dataset(targets)
-        if held is None:
-            return
-        self._replace_workspace_reopen(held)
-        failed = self.session.failed_cache_files()
-        self._reset_runtime_state()
-        self._warn_unsaved_changes_lost(failed)
-        self._show_empty_state()
-        self.lwir_view.set_placeholder(MSG_WORKSPACE_WRITE_RUNNING)
-        self.vis_view.set_placeholder(MSG_WORKSPACE_WRITE_RUNNING)
+        self._workspace_write_targets.extend(added)
+        try:
+            if held is not None:
+                self._replace_workspace_reopen(held)
+                self._reset_runtime_state()
+                self._show_empty_state()
+                self.lwir_view.set_placeholder(MSG_WORKSPACE_WRITE_RUNNING)
+                self.vis_view.set_placeholder(MSG_WORKSPACE_WRITE_RUNNING)
+        except BaseException:
+            self._workspace_write_count -= 1
+            for target in added:
+                self._workspace_write_targets.remove(target)
+            if held is not None and self._workspace_reopen is held:
+                self._workspace_reopen = None
+            _release_held(held)
+            raise
+        return self._changes_not_saved(held)
 
     def _end_workspace_write(self) -> None:
-        """End of a background workspace operation (WorkspacePanel.writeFinished)."""
+        """End of a workspace panel operation (WorkspacePanel.writeFinished)."""
         self._workspace_write_count = max(0, self._workspace_write_count - 1)
         if self._workspace_write_count:
             return  # another operation still runs: reopen when it ends
@@ -2318,7 +2415,9 @@ class ImageViewer(QMainWindow):
     # DATASET LOADING & NAVIGATION
     # ============================================================================
 
-    def _load_dataset(self, dir_path: Path, *, take_over_foreign: bool = False) -> None:
+    def _load_dataset(self, dir_path: Path, *, take_over_foreign: bool = False, reload: bool = False) -> None:
+        """Open a dataset (saving the open one first). ``reload``: read the same dataset again
+        after an operation changed it, not a new open by the user (_warn_unreadable_cache)."""
         log_debug(f"_load_dataset called: {dir_path}", "VIEWER")
         self._cancel_locked_open(reopening=dir_path)
         if (self._defer_load_during_workspace_write(dir_path, is_collection=False)
@@ -2328,13 +2427,12 @@ class ImageViewer(QMainWindow):
         # CRITICAL: Flush pending cache before switching datasets
         # This ensures outliers and other changes are saved before state.reset() clears them,
         # and that a save in flight ends before the switch releases this dataset's lock.
-        self._flush_cache(wait=True)
-        failed = self.session.failed_cache_files()
+        if not self._save_before_closing().proceed:
+            return  # the user keeps the open dataset, with its changes still to save
 
         loaded = self._locked_session_load(dir_path, is_collection=False, take_over_foreign=take_over_foreign)
         if loaded is None:
             return  # in use or not lockable: the open dataset stays (a failed save is retried)
-        self._warn_unsaved_changes_lost(failed)
         self._update_calibration_status()
         self.current_index = 0
         if not loaded:
@@ -2414,7 +2512,7 @@ class ImageViewer(QMainWindow):
 
         # Refresh the external stereo alignment export now that calibration is loaded.
         self._export_stereo_alignment_snapshot()
-        self._warn_unreadable_cache()
+        self._warn_unreadable_cache(reload=reload)
 
     def _show_placeholder_if_all_trashed(self) -> None:
         """A dataset or collection with every pair in the trash opens with nothing to show."""
@@ -2464,7 +2562,8 @@ class ImageViewer(QMainWindow):
         duration = 2000 if status == "saved" else 0  # Permanent for pending/saving
         self._safe_status_message(msg, duration)
 
-    def _load_collection(self, dir_path: Path, *, take_over_foreign: bool = False) -> None:
+    def _load_collection(self, dir_path: Path, *, take_over_foreign: bool = False, reload: bool = False) -> None:
+        """Open a collection (see _load_dataset, ``reload`` included)."""
         log_debug(f"_load_collection called: {dir_path}", "VIEWER")
         self._cancel_locked_open(reopening=dir_path)
         if (self._defer_load_during_workspace_write(dir_path, is_collection=True)
@@ -2474,13 +2573,12 @@ class ImageViewer(QMainWindow):
         # CRITICAL: Flush pending cache before switching to collection
         # This ensures outliers and other changes are saved before state.reset() clears them,
         # and that a save in flight ends before the switch releases this dataset's lock.
-        self._flush_cache(wait=True)
-        failed = self.session.failed_cache_files()
+        if not self._save_before_closing().proceed:
+            return  # the user keeps the open dataset, with its changes still to save
 
         loaded = self._locked_session_load(dir_path, is_collection=True, take_over_foreign=take_over_foreign)
         if loaded is None:
             return  # in use or not lockable: the open dataset stays (a failed save is retried)
-        self._warn_unsaved_changes_lost(failed)
         self._update_calibration_status()
         self.current_index = 0
         if not loaded:
@@ -2527,7 +2625,7 @@ class ImageViewer(QMainWindow):
         if self.filter_controller.filter_mode != FILTER_ALL:
             self.filter_controller.reconcile_filter_state(show_warning=False)
         self._show_placeholder_if_all_trashed()
-        self._warn_unreadable_cache()
+        self._warn_unreadable_cache(reload=reload)
 
     # ------------------------------------------------------------------
     # Datasets held by another process (dataset_lock)
@@ -2690,6 +2788,9 @@ class ImageViewer(QMainWindow):
         if not base:
             return
         self.update_status(base)
+        if self.dataset_actions.is_moving(base):
+            self.load_image_pair(base)  # shown as busy: nothing of it is read or detected
+            return
         self.calibration_workflow.ensure_calibration_analysis(base)
         self.load_image_pair(base)
         self._update_stats_panel()
@@ -2720,6 +2821,13 @@ class ImageViewer(QMainWindow):
         self._status_path_label.setText(base)
 
     def load_image_pair(self, base: str):
+        if self.dataset_actions.is_moving(base):
+            # "Delete by reason" is moving it: its files may be gone already (is_moving).
+            self.lwir_view.set_placeholder(MSG_PAIR_BEING_MOVED)
+            self.vis_view.set_placeholder(MSG_PAIR_BEING_MOVED)
+            self.ui.text_metadata_lwir.clear()
+            self.ui.text_metadata_vis.clear()
+            return
         display_lwir, display_vis = self._render_overlayed_pair(base)
         if display_lwir:
             self.lwir_view.set_pixmap(display_lwir)
@@ -2926,21 +3034,96 @@ class ImageViewer(QMainWindow):
         elif saved_text is not None and not self._conflicted_cache_files():
             self._safe_status_message(saved_text, duration)
 
-    def _warn_unreadable_cache(self) -> None:
+    def _warn_unreadable_cache(self, *, reload: bool = False) -> None:
         """What was just opened has cache files that cannot be read: name them, and say that
-        they are kept and not saved (DatasetSession.unreadable_cache_files)."""
-        unreadable = self.session.unreadable_cache_files()
-        if unreadable:
-            QMessageBox.warning(self, TITLE_CACHE_UNREADABLE,
-                                cache_unreadable_message([(str(path), why) for path, why in unreadable.items()]))
+        they are kept and not saved (DatasetSession.unreadable_cache_files).
 
-    def _warn_unsaved_changes_lost(self, failed: Sequence[Path]) -> None:
-        """Datasets closed (another one opened, another workspace, a workspace operation took
-        them) whose last save could not be written: their changes are lost; say so. Closing the
-        app says it with the other datasets not saved (_warn_not_saved_on_close)."""
-        if failed:
-            QMessageBox.warning(self, TITLE_NOT_SAVED,
-                                unsaved_changes_lost_message([path.parent.name for path in failed]))
+        Said when the user opens it; a ``reload`` (the dataset read again after an operation)
+        says only the files not said yet, or unreadable for another reason: the window title
+        keeps saying it meanwhile."""
+        unreadable = self.session.unreadable_cache_files()
+        new = {path: why for path, why in unreadable.items()
+               if not reload or self._unreadable_warned.get(path) != why}
+        self._unreadable_warned = dict(unreadable)
+        if new:
+            QMessageBox.warning(self, TITLE_CACHE_UNREADABLE,
+                                cache_unreadable_message([(str(path), why) for path, why in new.items()]))
+
+    def _save_before_closing(self, *, allow_cancel: bool = True) -> "_CloseCheck":
+        """Save the open dataset or collection before it is closed: whether it may close now.
+
+        The one step of every path that closes it: opening another dataset or workspace, an
+        operation of the workspace that closes or reads it again, closing the app. Its changes
+        are saved (waiting for a save in flight); when some cannot be (unsaved_cache_files:
+        the save failed or raised, or a refused save could not write its conflict copy
+        either), the save is tried again once, then the user chooses
+        (unsaved_changes_dialog): Retry; Save a copy in another folder… (the changes go to a
+        recovery file there, DatasetSession.save_recovery_copies); Discard changes and
+        continue (after a confirmation); Cancel (only with ``allow_cancel``): nothing closes,
+        the dataset stays open with its changes still to save. Nothing is lost without that
+        choice, and the question always has a way on.
+
+        The result's ``not_saved`` are the cache files closed without their changes (copied
+        elsewhere or discarded): what is on disk there is not what the user saw. A file
+        copied once is no longer asked about: a Retry after a copy that failed for others
+        may fail for it again (a collection writes every child that differs from its file),
+        and its changes are kept already. A copied file that a Retry does save is no longer
+        among them.
+        """
+        unsaved = self._flush_before_closing()
+        if unsaved:
+            unsaved = self._flush_before_closing()  # tried again once before asking
+        not_saved: List[Path] = []
+        copied: List[Path] = []  # kept in a recovery copy: no longer pending here
+        while unsaved:
+            names = [path.parent.name for path in unsaved]
+            choice = unsaved_changes_dialog.ask_unsaved_changes(self, names, allow_cancel=allow_cancel)
+            if choice == unsaved_changes_dialog.CHOICE_CANCEL and allow_cancel:
+                return _CloseCheck(False)
+            if choice == unsaved_changes_dialog.CHOICE_SAVE_COPY:
+                folder = QFileDialog.getExistingDirectory(self, TITLE_SAVE_COPY, str(Path.home()))
+                if not folder:
+                    continue
+                copies, failed = self.session.save_recovery_copies(Path(folder), unsaved)
+                if copies:
+                    QMessageBox.information(self, TITLE_NOT_SAVED, recovery_copies_message(copies))
+                if failed:
+                    QMessageBox.warning(self, TITLE_NOT_SAVED, recovery_copy_failed_message(
+                        Path(folder), [path.parent.name for path in failed]))
+                    copied.extend(path for path in unsaved if path not in failed)
+                    not_saved.extend(path for path in unsaved if path not in failed)
+                    unsaved = failed
+                    continue
+            elif choice == unsaved_changes_dialog.CHOICE_DISCARD:
+                if QMessageBox.question(self, TITLE_NOT_SAVED, discard_changes_confirmation(names),
+                                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                        QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    continue
+            else:  # Retry
+                flushed = self._flush_before_closing()
+                # A copied file that this save wrote holds what the user saw again: not skipped
+                copied = [path for path in copied if path in flushed]
+                not_saved = [path for path in not_saved if path in flushed]
+                unsaved = [path for path in flushed if path not in copied]
+                if not unsaved and not_saved:
+                    self.session.discard_unsaved_changes()  # what is left is kept in its copy
+                continue
+            # Copied or discarded: nothing of it is left to save here.
+            not_saved.extend(unsaved)
+            self.session.discard_unsaved_changes()
+            break
+        return _CloseCheck(True, tuple(not_saved))
+
+    def _flush_before_closing(self) -> List[Path]:
+        """Save what is open now (waiting for a save in flight); return its cache files whose
+        changes are on disk nowhere (DatasetSession.unsaved_cache_files). A save that raises is
+        logged and counts as not saved: a close must not lose the changes to an error."""
+        try:
+            self._flush_cache(wait=True)
+        except Exception:  # noqa: BLE001 - reported, then the user decides (_save_before_closing)
+            log_error(f"Saving before closing failed:\n{traceback.format_exc()}", "VIEWER")
+            return self.session.unsaved_cache_files() or list(self.session.save_bases())
+        return self.session.unsaved_cache_files()
 
     def _handle_disk_conflict(self, cache_path: str, conflict_path: str) -> None:
         """A save found a dataset cache file changed by another program (save_dataset_cache_file).
@@ -2991,30 +3174,31 @@ class ImageViewer(QMainWindow):
             return  # another dataset was opened while asking
         # The reload drops unsaved state: save it first (a refused save rewrites the conflict
         # copy, so the copy holds everything done here), after the saves in flight.
-        self._flush_cache(wait=True)
+        if not self._save_before_closing().proceed:
+            return
         held = _HeldDataset(Path(self.session.dataset_path), self.session.loaded_kind == "collection",
                             self._current_base())
         self._reload_held_dataset(held)
         self._refresh_window_title()
 
     def _warn_not_saved_on_close(self) -> None:
-        """Closing while datasets are not saved, once, without offering to reload: those refused
-        after a conflict and those whose file could not be read when opened (where the changes
-        made here are: the last save refreshed each conflict copy; an unreadable one that never
-        saved anything is left out), and those whose last save, at close included, failed."""
+        """Closing while datasets are not saved in their folder, once, without offering to
+        reload: those refused after a conflict and those whose file could not be read when
+        opened (where the changes made here are: the last save refreshed each conflict copy; an
+        unreadable one that never saved anything is left out). Changes saved nowhere were asked
+        about before (_save_before_closing)."""
         bases = self.session.save_bases()
         refused = [(cache.parent.name, base.conflict_path.name if base.conflict_path is not None else None,
                     base.unreadable is not None)
                    for cache, base in bases.items() if base.conflicted and base.copy_target is not None]
         conflicts = [(name, copy) for name, copy, unreadable in refused if not unreadable]
         unreadable = [(name, copy) for name, copy, unreadable in refused if unreadable]
-        failed = [path.parent.name for path in self.session.failed_cache_files()]
-        if not (conflicts or unreadable or failed):
+        if not (conflicts or unreadable):
             return
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle(TITLE_DATASET_CHANGED_ON_DISK if conflicts else TITLE_NOT_SAVED)
-        box.setText(not_saved_on_close_message(conflicts, unreadable, failed))
+        box.setText(not_saved_on_close_message(conflicts, unreadable))
         box.exec()
 
     def _refresh_window_title(self) -> None:
@@ -3258,6 +3442,7 @@ class ImageViewer(QMainWindow):
         self.progress_tracker.set_busy(config.progress_task_solver, label)
 
     def _handle_calibration_solved(self, payload: Dict[str, Any]) -> None:
+        """The intrinsic solve saved its files: apply it (calibration_store.apply_saved_solve)."""
         self.progress_tracker.finish(config.progress_task_solver)
         self.cancel_controller.unregister(config.progress_task_solver)
         self._update_cancel_button()
@@ -3265,41 +3450,24 @@ class ImageViewer(QMainWindow):
         if not channels:
             self._safe_status_message("Calibration solver returned no data.", 4000)
             return
-        # A collection writes its calibration at the collection root; drop any stale per-child
-        # calibration so a child opened standalone does not silently load its own old matrices.
-        removed = self.session.clear_child_calibration_files()
-        if removed:
-            self._safe_status_message(f"Cleared {removed} stale child calibration file(s).", 4000)
-        # Matrices and errors come from the files the solver wrote, as after a reopen (an
-        # inheriting dataset now has its own intrinsics and no extrinsic).
-        self.session.reload_calibration()
-        auto_rejected: Dict[str, Set[str]] = {"lwir": set(), "visible": set(), "stereo": set()}
-        for channel, data in channels.items():
-            if not isinstance(data, dict):
-                continue
-            rejected = data.get("rejected_views")
-            if channel in CHANNEL_DIR_NAMES and isinstance(rejected, list):
-                auto_rejected[channel].update(b for b in rejected if isinstance(b, str))
-        # Surface solver-side auto-rejected views as intrinsic outliers so the outlier
-        # dialog shows them excluded (and the user can re-include them with "Add all").
-        rejected_total = len(auto_rejected["lwir"]) + len(auto_rejected["visible"])
-        if rejected_total:
-            self._apply_outlier_selection(
-                {"lwir": set(), "visible": set(), "stereo": set()},
-                auto_rejected,
-                origin=ORIGIN_SWEEP_INTRINSIC,
-                show_status=False,
-            )
+        # Clears a collection's stale per-child calibration files, reloads the calibration from
+        # the files the solver wrote (as after a reopen) and replaces the automatic outlier flags
+        # of the channels solved by the views the solver rejected.
+        applied = apply_saved_solve(self.session, payload, stereo=False)
+        if not applied.applied:  # solved for a dataset that is no longer open
+            self._safe_status_message(f"Calibration saved to {payload.get(RESULT_FILE_PATH)}", 8000)
+            return
+        if applied.children_cleared:
+            self._safe_status_message(f"Cleared {applied.children_cleared} stale child calibration file(s).", 4000)
+        rejected_total = sum(len(bases) for bases in applied.rejected.values())
         self._mark_cache_dirty()
         self._on_calibration_changed()
-        file_path = payload.get("file_path") if isinstance(payload, dict) else None
-        if file_path:
-            message = f"Calibration saved to {Path(file_path).name}"
-        else:
-            message = "Calibration matrices updated."
+        file_path = payload.get(RESULT_FILE_PATH)
+        message = f"Calibration saved to {Path(file_path).name}" if file_path else "Calibration matrices updated."
         if rejected_total:
             message += f" ({rejected_total} outlier view(s) auto-excluded)"
-        self._safe_status_message(message, 6000)
+        message += _solve_notes(payload)
+        self._safe_status_message(message, 8000)
         self._update_stats_panel()
         self._refresh_outlier_dialog_rows()
         self._warn_if_unreliable(
@@ -3493,42 +3661,27 @@ class ImageViewer(QMainWindow):
         self.progress_tracker.set_busy(config.progress_task_extrinsic, f"Stereo · {message}")
 
     def _handle_extrinsic_solved(self, payload: Dict[str, Any]) -> None:
+        """The stereo solve saved its files: apply it (calibration_store.apply_saved_solve)."""
         self.progress_tracker.finish(config.progress_task_extrinsic)
         self.cancel_controller.unregister(config.progress_task_extrinsic)
         self._update_cancel_button()
-        # Same as intrinsic: collection extrinsic lives at the root, so drop stale per-child files.
-        self.session.clear_child_calibration_files()
-        # The extrinsic and the per-pair errors come from the files the solver wrote.
-        self.session.reload_calibration()
-        snapshot = dict(payload)
-        file_path = snapshot.pop("file_path", None)
-        per_pair = snapshot.pop("per_pair_errors", None)
-        auto_rejected: Set[str] = set()
-        if isinstance(per_pair, list):
-            auto_rejected = {
-                entry["base"] for entry in per_pair
-                if isinstance(entry, dict) and isinstance(entry.get("base"), str) and entry.get("rejected")
-            }
-        # Surface solver-side auto-rejected pairs as stereo outliers so the outlier
-        # dialog shows them excluded (and the user can re-include them with "Add all").
-        if auto_rejected:
-            self._apply_outlier_selection(
-                {"lwir": set(), "visible": set(), "stereo": set()},
-                {"lwir": set(), "visible": set(), "stereo": auto_rejected},
-                origin=ORIGIN_SWEEP_STEREO,
-                show_status=False,
-            )
+        # As for the intrinsic solve: stale per-child files, reload, then the rejected pairs.
+        applied = apply_saved_solve(self.session, payload, stereo=True)
+        if not applied.applied:  # solved for a dataset that is no longer open
+            self._safe_status_message(f"Stereo calibration saved to {payload.get(RESULT_FILE_PATH)}", 8000)
+            return
+        auto_rejected = applied.rejected.get("stereo", set())
         self._mark_cache_dirty()
         self._on_calibration_changed()
-        message = "Stereo calibration updated"
-        if file_path:
-            message = f"Stereo calibration saved to {Path(file_path).name}"
+        file_path = payload.get(RESULT_FILE_PATH)
+        message = f"Stereo calibration saved to {Path(file_path).name}" if file_path else "Stereo calibration updated"
         if auto_rejected:
             message += f" ({len(auto_rejected)} outlier pair(s) auto-excluded)"
-        self._safe_status_message(message, 6000)
+        message += _solve_notes(payload)
+        self._safe_status_message(message, 8000)
         self._update_stats_panel()
         self._refresh_outlier_dialog_rows()
-        self._warn_if_unreliable("Stereo calibration", [("Stereo", snapshot)])
+        self._warn_if_unreliable("Stereo calibration", [("Stereo", payload)])
 
     def _warn_if_unreliable(self, title: str, results: List[Tuple[str, Dict[str, Any]]]) -> None:
         """Warn once after a solve whose result was saved but flagged as unreliable."""
@@ -3596,6 +3749,12 @@ class ImageViewer(QMainWindow):
         log_info("closeEvent triggered - beginning shutdown sequence", "VIEWER")
 
         self._is_closing = True
+        # Saved first, while everything still runs: changes that cannot be saved are the
+        # user's choice, and Cancel leaves the app as it was.
+        if not self._save_before_closing().proceed:
+            self._is_closing = False
+            event.ignore()
+            return
         self._cancel_locked_open()  # nothing opens while closing (the waits below process events)
         self._open_after_delete = None
 
@@ -3606,7 +3765,9 @@ class ImageViewer(QMainWindow):
         self._shutdown_background_tasks()
 
         log_info("Flushing cache...", "VIEWER")
-        self._flush_cache(wait=True)
+        # What stopping the background work recorded (Delete by reason: the pairs it moved).
+        # Everything has stopped: no Cancel now, the user chooses what happens to it.
+        self._save_before_closing(allow_cancel=False)
         # The summaries last: the dataset saves above mark their handlers dirty
         # (HandlerRegistry.notify_cache_changed), so .summary_cache.yaml gets their changes.
         log_info("Flushing pending handler changes...", "VIEWER")
@@ -3755,15 +3916,20 @@ class ImageViewer(QMainWindow):
             self._safe_status_message("No images queued for pattern detection", 3000)
 
     def _ask_view_cap(
-        self, available: int, default_cap: int, *, noun: str, detail: str, minimum: int
-    ) -> Tuple[bool, Optional[int]]:
+        self, available: int, default_cap: int, *, noun: str, detail: str, minimum: int,
+        square_size: Optional[SolveSquareSize] = None,
+    ) -> Tuple[bool, Optional[int], Optional[float]]:
         """Shared popup to cap how many views/pairs a calibration solve uses.
 
         Explains the time/precision trade-off and lets the user pick a number or tick
-        "Use all" (disables the input → no cap). Returns (ok, max_views): ok=False if the
-        dialog is cancelled; max_views=None means no cap (use every candidate).
+        "Use all" (disables the input → no cap). With ``square_size`` (the size the solve
+        records by default, square_size_for_solve) it also asks the chessboard square side,
+        filled with that size and where it comes from. Returns (ok, max_views,
+        square_size_mm): ok=False if the dialog is cancelled; max_views=None means no cap (use
+        every candidate); square_size_mm is the side confirmed, None without ``square_size``
+        or when none is set.
         """
-        from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox,
+        from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                      QHBoxLayout, QSpinBox, QVBoxLayout)
 
         dialog = QDialog(self)
@@ -3789,6 +3955,30 @@ class ImageViewer(QMainWindow):
         row.addStretch(1)
         layout.addLayout(row)
 
+        square_spin = None
+        if square_size is not None:
+            # The size the stereo translation is converted to metres with (parallax at a depth,
+            # report): the solve writes it in the calibration file, which comes first.
+            square_row = QHBoxLayout()
+            square_row.addWidget(QLabel("Chessboard square side:"))
+            square_spin = QDoubleSpinBox()
+            square_spin.setDecimals(2)
+            square_spin.setSuffix(" mm")
+            if square_size.mm is None:
+                square_spin.setRange(0.0, 1000.0)
+                square_spin.setSpecialValueText("not set")
+                origin = "none set"
+            else:
+                square_spin.setRange(0.01, 1000.0)
+                origin = SQUARE_SIZE_ORIGIN[square_size.origin]
+                if square_size.origin == SQUARE_SIZE_FROM_APP:
+                    origin += ": check it is your board's"
+            square_spin.setValue(square_size.mm or 0.0)
+            square_row.addWidget(square_spin)
+            square_row.addWidget(QLabel(f"({origin})"))
+            square_row.addStretch(1)
+            layout.addLayout(square_row)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -3797,14 +3987,21 @@ class ImageViewer(QMainWindow):
         layout.addWidget(buttons)
 
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            return False, None
-        return True, (None if use_all.isChecked() else spin.value())
+            return False, None, None
+        square_size_mm = square_spin.value() if square_spin is not None and square_spin.value() > 0 else None
+        return True, (None if use_all.isChecked() else spin.value()), square_size_mm
 
-    def _ask_calibration_view_cap(self, channel_counts: Dict[str, int]) -> Tuple[bool, Optional[int]]:
-        """Intrinsic view-cap popup (per channel). Delegates to _ask_view_cap."""
+    def _ask_calibration_view_cap(
+        self, views: Dict[str, AdmittedViews]
+    ) -> Tuple[bool, Optional[int], Optional[float]]:
+        """Intrinsic view-cap popup (per channel), on the views the solve takes, with the square
+        side the solve records. Delegates to _ask_view_cap."""
+        channel_counts = {channel: len(admitted.views) for channel, admitted in views.items()}
         available = max(channel_counts.get("lwir", 0), channel_counts.get("visible", 0))
+        left_out = _left_out_lines(views, self.calibration_solver.pattern_size)
         detail = (
-            f"Up to {channel_counts.get('lwir', 0)} LWIR and {channel_counts.get('visible', 0)} visible candidate view(s).\n\n"
+            f"Up to {channel_counts.get('lwir', 0)} LWIR and {channel_counts.get('visible', 0)} visible usable view(s)."
+            + (f"\n{left_out}" if left_out else "") + "\n\n"
             "calibrateCamera time grows faster than linearly with the view count, but precision "
             "saturates from ~30-50 views, so keeping ~100-150 well-spread views gives the same result "
             "in minutes instead of ~1 hour on the full set. Views are picked by priority: direct "
@@ -3824,17 +4021,30 @@ class ImageViewer(QMainWindow):
             noun="Views per channel",
             detail=detail,
             minimum=config.intrinsic_reject_min_views,
+            square_size=self._solve_square_size(),
         )
+
+    def _solve_square_size(self) -> SolveSquareSize:
+        """The square size an intrinsic solve of the open dataset records by default
+        (square_size_for_solve); none when the workspace settings cannot be read."""
+        loaded = self.session.loaded_calibration
+        try:
+            return square_size_for_solve(Path(self.session.dataset_path),
+                                         loaded.resolution.workspace_root if loaded else None)
+        except CalibrationReadError as exc:
+            log_warning(f"The chessboard square size cannot be resolved: {exc}", "CALIB")
+            return SolveSquareSize(None, None)
 
     def _handle_compute_calibration_action(self) -> None:
         if not require_dataset(self, "Calibration"):
             return
 
-        # Quick count WITHOUT loading corners (uses cached results)
-        channel_counts = self.calibration_workflow.count_calibration_samples()
-        total_samples = channel_counts.get("lwir", 0) + channel_counts.get("visible", 0)
-
-        if total_samples == 0:
+        # The views the solve takes, by its own rule (calibration_views): this loads the corner
+        # files. Automatic outlier flags stay until a solve's result is saved, but their views
+        # are offered again; a person's exclusions are honoured.
+        pattern_size = self.calibration_solver.pattern_size
+        views = intrinsic_views(self.session, pattern_size)
+        if not any(admitted.views or admitted.left_out for admitted in views.values()):
             QMessageBox.information(
                 self,
                 "Calibration",
@@ -3842,40 +4052,28 @@ class ImageViewer(QMainWindow):
                 "Tag images for calibration and run detection first.",
             )
             return
-        if all(count < 3 for count in channel_counts.values()):
+        if not any(admitted.enough for admitted in views.values()):
             QMessageBox.information(
                 self,
                 "Calibration",
-                "Need at least 3 valid samples per channel to calibrate.\n\n"
-                f"Current: LWIR={channel_counts.get('lwir', 0)}, Visible={channel_counts.get('visible', 0)}",
+                f"Need at least {MIN_VIEWS} usable views in a channel to calibrate.\n\n"
+                + "\n".join(f"{channel.upper()}: " + shortfall(admitted, pattern_size=pattern_size,
+                                                                image_size=admitted.image_sizes.get(channel))
+                            for channel, admitted in views.items()),
             )
             return
 
         # Confirm + view-cap popup: explain the time/precision trade-off; the user picks a
         # per-channel cap, or ticks "Use all" to disable the cap and keep every view.
-        ok, max_views = self._ask_calibration_view_cap(channel_counts)
+        ok, max_views, square_size_mm = self._ask_calibration_view_cap(views)
         if not ok:
             return
 
-        # Clear stale automatic intrinsic outlier flags — the new solve will re-determine
-        # them; views a person excluded stay excluded.
-        self.state.reset_auto_outliers(INTRINSIC_OUTLIER_CHANNELS)
-        self._mark_cache_dirty()
-        # An open outliers dialog shows them included again: closing it must not re-apply
-        # the old rejections as the user's own.
-        self._refresh_outlier_dialog_rows()
-
-        # NOW load corners and collect samples (capped per channel by the chosen view count)
-        samples = self.calibration_workflow.collect_calibration_samples(max_views=max_views)
-        if not samples:
-            QMessageBox.information(
-                self,
-                "Calibration",
-                "No valid samples found after loading corners.",
-            )
-            return
-
-        if self.calibration_solver.solve(samples):
+        # Capped per channel among the admitted views (view_selection's priority)
+        samples = [sample for admitted in views.values()
+                   for sample in select_views(admitted.views, max_views, pattern_size)]
+        left_out = {channel: admitted.left_out for channel, admitted in views.items()}
+        if self.calibration_solver.solve(samples, left_out=left_out, square_size_mm=square_size_mm):
             self._solve_progress = {}
             self.progress_tracker.set_busy(
                 config.progress_task_solver,
@@ -3900,22 +4098,27 @@ class ImageViewer(QMainWindow):
             )
             return
 
-        # Quick count WITHOUT loading corners
-        sample_count = self.calibration_workflow.count_extrinsic_samples()
-
-        if sample_count < 3:
+        # The pairs the stereo solve takes, by its own rule on the intrinsics in use
+        # (calibration_views): this loads the corner files. As for the intrinsic solve, an
+        # automatic outlier flag stays until a result is saved but its pair is offered again.
+        pattern_size = self.calibration_extrinsic_solver.pattern_size
+        pairs = stereo_pairs(self.session, pattern_size)
+        sample_count = len(pairs.views)
+        if not pairs.enough:
             QMessageBox.information(
                 self,
                 "Calibration",
-                f"Need at least 3 calibration images with detections on both cameras.\n\n"
-                f"Current: {sample_count} paired samples.",
+                f"Need at least {MIN_VIEWS} calibration images with usable detections on both cameras.\n\n"
+                f"Current: {shortfall(pairs, pattern_size=pattern_size, noun='pair')}.",
             )
             return
+        left_out = describe_left_out(pairs.left_out, pattern_size=pattern_size, noun="pair")
 
         # Confirm + view-cap popup (same as intrinsic): stereoCalibrate is superlinear (~quadratic)
         # in pair count, so let the user cap the pairs (or tick "Use all"). Outlier rejection still runs.
         detail = (
-            f"Up to {sample_count} candidate pair(s) detected on both cameras.\n\n"
+            f"Up to {sample_count} usable pair(s) detected on both cameras."
+            + (f"\n{left_out[:1].upper()}{left_out[1:]}." if left_out else "") + "\n\n"
             "stereoCalibrate time grows faster than linearly with the pair count (≈quadratic), while "
             "the rigid transform saturates with far fewer good pairs, so keeping ~200 well-spread pairs "
             "is much faster on large sets. Pairs are picked by priority: direct (non-interpolated) "
@@ -3923,7 +4126,7 @@ class ImageViewer(QMainWindow):
             "Pairs whose stereo reprojection error is an outlier are still removed iteratively after "
             "the solve (robust median + MAD); removed pairs appear in the calibration outlier panel."
         )
-        ok, max_views = self._ask_view_cap(
+        ok, max_views, _square_size = self._ask_view_cap(
             sample_count,
             config.extrinsic_max_pairs_default,
             noun="Pairs",
@@ -3933,25 +4136,9 @@ class ImageViewer(QMainWindow):
         if not ok:
             return
 
-        # Clear stale automatic stereo outlier flags — the new solve will re-determine
-        # them; pairs a person excluded stay excluded.
-        self.state.reset_auto_outliers(STEREO_OUTLIER_CHANNELS)
-        self._mark_cache_dirty()
-        # An open outliers dialog shows them included again: closing it must not re-apply
-        # the old rejections as the user's own.
-        self._refresh_outlier_dialog_rows()
-
-        # NOW load corners (capped by the chosen pair count)
-        samples = self.calibration_workflow.collect_extrinsic_samples(max_views=max_views)
-        if len(samples) < 3:
-            QMessageBox.information(
-                self,
-                "Calibration",
-                f"Only {len(samples)} valid paired samples found after loading corners.",
-            )
-            return
-
-        if self.calibration_extrinsic_solver.solve(samples):
+        # Capped among the admitted pairs (view_selection's priority)
+        samples = select_pairs(pairs.views, max_views, pattern_size)
+        if self.calibration_extrinsic_solver.solve(samples, left_out=pairs.left_out):
             self.progress_tracker.set_busy(
                 config.progress_task_extrinsic,
                 "Computing stereo calibration…",
@@ -4302,7 +4489,8 @@ class ImageViewer(QMainWindow):
 
     def _untag_by_reason(self, reason: Optional[str], reason_label: str) -> None:
         """Untag (remove marks for) images with specific reason in current dataset."""
-        self.operation_guard.run(OP_DATASET_UNTAG, self._dataset_untag_by_reason, reason, reason_label)
+        self.operation_guard.run(OP_DATASET_UNTAG, self._dataset_untag_by_reason, reason, reason_label,
+                                 moves=self.dataset_actions.open_folders())
 
     def _dataset_untag_by_reason(self, reason: Optional[str], reason_label: str) -> None:
         if not self.session.has_images():

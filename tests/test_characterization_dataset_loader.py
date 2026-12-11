@@ -112,3 +112,27 @@ def test_delete_and_restore_moves_only_the_pair_and_its_companions(tmp_path):
     for back in ("lwir/lwir_000001.png", "visible/visible_000001.jpg", "visible/visible_000001.yaml",
                  "odom/000001.yaml", "labels/visible/000001.yaml", "calibration/000001.yaml"):
         assert back in files
+
+
+def test_deleting_a_base_moves_only_its_own_companion_files(tmp_path):
+    """A companion file goes with the base whose whole name it carries: deleting ``100`` keeps
+    the companions of ``100.5``, ``img[1]`` is a name and not a pattern, and a nested base
+    takes the companions in its own subfolder, not those of a root base of the same name."""
+    ds = tmp_path / "ds"
+    for base in ("100", "100.5", "img[1]", "b2", "seq/b2"):
+        _touch(ds / "lwir" / f"{base}.png")
+        _touch(ds / "visible" / f"{base}.png")
+        _touch(ds / "lidar_range" / f"{base}.npy")
+    _touch(ds / "lidar_range" / "100.pcd.gz")   # a double extension is still 100's
+    loader = DatasetLoader(str(ds))
+    loader.load_dataset()
+
+    for base in ("100", "img[1]", "seq/b2"):
+        assert loader.delete_entry(base, {"reason": "blurry", "auto": False})
+
+    files = _files(ds)
+    for moved in ("to_delete/lidar_range/100.npy", "to_delete/lidar_range/100.pcd.gz",
+                  "to_delete/lidar_range/img[1].npy", "to_delete/lidar_range/seq/b2.npy"):
+        assert moved in files
+    for kept in ("lidar_range/100.5.npy", "lidar_range/b2.npy"):
+        assert kept in files

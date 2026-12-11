@@ -32,9 +32,11 @@ from PyQt6.QtWidgets import (
 
 from backend.services.export.exporter import (
     DatasetExportPlan,
+    ExportFolderError,
     ExportRequest,
     ExportResult,
     calibration_shortfall,
+    export_folder,
     resolve_export_calibration,
     run_export,
 )
@@ -464,6 +466,10 @@ class ExportDialog(QDialog):
             )
             return None
 
+        replace_previous = self._confirm_export_folder(Path(out_dir))
+        if replace_previous is None:
+            return None
+
         # Warn upfront if some checked datasets will be left out.
         if excluded:
             names = "\n".join(f"  • {p}" for p in excluded)
@@ -485,7 +491,36 @@ class ExportDialog(QDialog):
             datasets=plans,
             channels=channels,
             params=params,
+            replace_previous=replace_previous,
         )
+
+    def _confirm_export_folder(self, out_dir: Path) -> Optional[bool]:
+        """Whether the export may go to its folder under *out_dir* (exporter.export_folder):
+        False for a new or empty folder, True when the user agrees to replace the earlier
+        export it holds (complete, or one that stopped before the end), None (told why) when
+        it cannot be used or the user declines."""
+        try:
+            folder = export_folder(out_dir, self._workspace_path)
+        except ExportFolderError as exc:
+            QMessageBox.warning(self, "Export", str(exc))
+            return None
+        if not folder.holds_export:
+            return False
+        incomplete = folder.in_progress is not None
+        generated = (folder.in_progress if incomplete else folder.previous).get("generated")
+        when = generated.get("at") if isinstance(generated, dict) else None
+        what = ("an incomplete export (it stopped before it finished)" if incomplete
+                else "an earlier export")
+        answer = QMessageBox.question(
+            self,
+            "Replace the incomplete export?" if incomplete else "Replace the earlier export?",
+            f"{folder.path} holds {what}{f' ({when})' if when else ''}.\n\n"
+            "Its images, label files and records (.export_info.yaml, .export_in_progress.yaml) "
+            "are deleted before the new export is written; any other file in the folder is "
+            "kept.\n\nReplace it?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+        )
+        return True if answer == QMessageBox.StandardButton.Yes else None
 
     def _on_export(self) -> None:
         request = self._build_request()
@@ -522,11 +557,11 @@ class ExportDialog(QDialog):
         skipped_no_calib = [r for r in result.datasets if r.skipped_no_calibration]
         errored = [r for r in result.datasets if r.error]
         image_errors = sum(r.image_errors for r in result.datasets)
+        label_errors = sum(r.label_errors for r in result.datasets)
 
         if result.cancelled:
             msg = "Export cancelled."
         else:
-            msg = f"✓ {result.total_images} images, {result.total_labels} labels → {result.output_root}"
             warnings: List[str] = []
             if skipped_no_calib:
                 warnings.append(
@@ -535,7 +570,14 @@ class ExportDialog(QDialog):
             if errored:
                 warnings.append(f"{len(errored)} dataset(s) failed (see log)")
             if image_errors:
-                warnings.append(f"{image_errors} image(s) not exported: a transform failed on them (see log)")
+                warnings.append(f"{image_errors} image(s) not exported: unreadable, a transform failed on "
+                                "them, or not written (see log)")
+            if label_errors:
+                warnings.append(f"{label_errors} label error(s): label files unreadable or not written, or "
+                                "labels not brought onto their image (see log)")
+            # A check mark only for an export with nothing left out
+            mark = "⚠" if warnings else "✓"
+            msg = f"{mark} {result.total_images} images, {result.total_labels} labels → {result.output_root}"
             if warnings:
                 msg += "\n⚠ " + "; ".join(warnings)
 

@@ -283,3 +283,31 @@ def test_the_total_adds_every_counter_of_the_runs():
     assert {name: getattr(total, name) for name in detect_cli._COUNTERS} == {
         name: 3 for name in detect_cli._COUNTERS}
     assert set(detect_cli._COUNTERS) >= {"targets", "saved", "errors", "skipped_done"}
+
+
+def test_a_dataset_whose_cache_file_cannot_be_read_is_skipped_and_reported(workspace, detections, capsys):
+    """Its marks and candidates are unknown: read as empty, images tagged for delete would be
+    detected and their corner files would make them candidates at the next open."""
+    solo = workspace / "solo"
+    cache = solo / get_config().dataset_cache_filename
+    cache.write_text("<<<<<<< HEAD\n" + cache.read_text(encoding="utf-8"), encoding="utf-8")
+
+    code = _run(workspace, "-q")
+
+    assert code == cli.EXIT_LOCKED_OUT  # skipped, as a dataset that could not be locked
+    assert not [f for f in _corner_files(workspace) if f.startswith("solo/")]
+    assert {dataset for dataset, _ in detections["calls"]} == {"x", "y"}
+    out = capsys.readouterr().out
+    solo_line = next(line for line in out.splitlines() if line.startswith(f"{solo}:"))
+    assert "cannot be read" in solo_line and "skipped" in solo_line
+    assert "3 corner file(s) from 3 image(s)" in out  # the other datasets only
+
+
+def test_corner_files_that_could_not_be_written_are_not_reported_as_written(workspace, detections, monkeypatch, capsys):
+    monkeypatch.setattr(chessboard_batch, "save_corners", lambda *args, **kwargs: False)  # a full disk
+
+    code = _run(workspace / "col" / "x", "-q")
+
+    assert code == cli.EXIT_FAILURES
+    out = capsys.readouterr().out
+    assert "0 corner file(s) from 1 image(s)" in out and "1 not written" in out

@@ -116,7 +116,7 @@ def test_rerun_detection_only_acts_on_calibration_candidates():
     controller = MarkingController(
         parent=None,
         state=state,
-        dataset_actions=None,
+        dataset_actions=SimpleNamespace(refuse_if_moving=lambda base: False),  # no Delete by reason runs
         get_current_base=lambda: "b1",
         has_images=lambda: True,
         prev_image=noop,

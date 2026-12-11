@@ -27,13 +27,14 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
+from common.log_utils import log_warning
+from common.yaml_utils import copy_yaml
 from config import get_config
 
 from backend.dataset_layout import CHANNEL_DIR_NAMES
@@ -546,13 +547,21 @@ def resolve_labels_config(start: Path, preferred: Optional[Path] = None) -> Opti
     return None
 
 
-def install_workspace_labels_config(source: Path, workspace_dir: Path) -> Path:
-    """Copy *source* to the workspace root as ``labels_config.yaml``; return the copy."""
+def install_workspace_labels_config(source: Path, workspace_dir: Path) -> Optional[Path]:
+    """Copy *source* to the workspace root as ``labels_config.yaml``; return the copy, or None
+    when it could not be copied (logged): the workspace copy is then left as it was.
+
+    Every dataset of the workspace reads that copy (resolve_labels_config), so it is replaced
+    atomically (copy_yaml): never left half written by a full disk or a crash.
+    """
     target = Path(workspace_dir) / get_config().labels_config_filename
-    if target.exists() and Path(source).exists() and os.path.samefile(source, target):
-        return target  # the workspace copy itself was chosen: nothing to copy
-    shutil.copy2(source, target)
-    return target
+    try:
+        if target.exists() and Path(source).exists() and os.path.samefile(source, target):
+            return target  # the workspace copy itself was chosen: nothing to copy
+    except OSError as exc:
+        log_warning(f"Cannot compare {source} with {target}: {exc}", "LABELS")
+        return None
+    return target if copy_yaml(source, target) else None
 
 
 # =============================================================================

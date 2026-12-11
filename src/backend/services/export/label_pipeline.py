@@ -1,9 +1,9 @@
 """Label transformation pipeline for dataset export.
 
-Mirrors the GUI's ``align_max_overlap`` semantics for labels: each
-channel's bbox is mapped affinely from its native frame into the
+Each channel's bbox is mapped affinely from its native frame into the
 shared cropped output (no projective warp), so labels stay coherent
-with the cropped/resized images produced by ``transform_aligned_pair``.
+with the cropped/resized images produced by ``transform_aligned_pair``
+(the crop the viewer's Max overlap view shows, ``max_overlap_crop``).
 
 Behavior:
 - Every annotation of the label files is exported: they hold only boxes a person
@@ -16,7 +16,11 @@ Behavior:
     * Annotations from the other channel are projected via the
       channel projection (``export_projection``: the plane at the reference depth;
       into the undistorted frame when the image is undistorted) and then through the same affine crop, so they end up
-      in the same coordinate system as the native ones.
+      in the same coordinate system as the native ones. Only a calibration that relates
+      the channels projects them (``maps_between_channels``); without one they are left
+      out, as documented. With one, a label that cannot be brought onto the exported
+      image (the other image's size is unknown, the extrinsic does not read, the mapping
+      fails) is reported in ``lost``, never dropped silently.
 - When both channels are exported aligned, both YAMLs end up carrying
   identical normalized coordinates because the cropped+resized frames
   share the same scene area at the same output size.
@@ -35,14 +39,13 @@ app's internal bookkeeping:
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.services.calibration.calibration_resolver import LoadedCalibration
-from backend.services.calibration.channel_projection import undistort_box
+from backend.services.calibration.channel_projection import maps_between_channels, other_channel, undistort_box
 from backend.services.export.image_pipeline import TransformParams, export_projection
-from backend.services.labels.bbox_transform import BBox
+from backend.services.labels.bbox_transform import BBox, BoxMappingError
 from backend.services.labels.label_types import Annotation, ImageLabels
-from common.log_utils import log_debug
 
 
 def build_exported_labels(
@@ -57,6 +60,7 @@ def build_exported_labels(
     calib: Optional[LoadedCalibration],
     params: TransformParams,
     own_crop_in_native: Optional[Tuple[int, int, int, int]] = None,
+    lost: Optional[List[str]] = None,
 ) -> ImageLabels:
     """Return the ImageLabels object to write for ``target_channel``.
 
@@ -78,35 +82,49 @@ def build_exported_labels(
             (``AlignedPair`` / ``TransformResult``); None: the whole frame.
             Boxes are clamped to it and re-normalized to it, which equals
             normalized coords in the resized output (resize is uniform).
+        lost: When given, one line is appended for each label that cannot be
+            brought onto the exported image (see the module docstring); a box
+            that just falls outside the image is not lost.
     """
     out = ImageLabels(image_file=target_image_file, channel=target_channel)
     if own_native_size is None:
         return out
     crop = own_crop_in_native or (0, 0, own_native_size[0], own_native_size[1])
+    lost = lost if lost is not None else []
 
     # ── own labels ────────────────────────────────────────────────────────
     for ann in own_labels.annotations if own_labels is not None else ():
         bbox: Optional[BBox] = tuple(ann.bbox)
         if params.undistort:
-            bbox = undistort_box(calib, target_channel, bbox, own_native_size)
+            try:
+                bbox = undistort_box(calib, target_channel, bbox, own_native_size)
+            except BoxMappingError as exc:
+                lost.append(f"{target_channel} label {ann.class_id!r}: {exc}")
+                continue
         new_bbox = _apply_affine_crop(bbox, own_native_size, crop) if bbox is not None else None
         if new_bbox is not None:
             out.add_annotation(_clone_annotation(ann, new_bbox))
 
     # ── projected labels from the other channel ──────────────────────────
-    if other_labels is None or calib is None or other_native_size is None:
+    if other_labels is None or not other_labels.annotations or not maps_between_channels(calib):
         return out
-    other_channel = "visible" if target_channel == "lwir" else "lwir"
+    source = other_channel(target_channel)
     projection = export_projection(calib, params)
-    if projection is None:
-        log_debug(f"[export] no homography {other_channel}->{target_channel}; skipping projected labels", "EXPORT")
-        return out
+    problem = ("the extrinsic calibration cannot be read" if projection is None
+               else f"the size of the {source} image is unknown" if other_native_size is None else None)
     for ann in other_labels.annotations:
-        projected = projection.project_box(other_channel, ann.bbox, other_native_size, own_native_size,
-                                           undistorted_target=params.undistort)
+        if problem is not None:
+            lost.append(f"{source} label {ann.class_id!r} not projected: {problem}")
+            continue
+        try:
+            projected = projection.project_box(source, ann.bbox, other_native_size, own_native_size,
+                                               undistorted_target=params.undistort)
+        except BoxMappingError as exc:
+            lost.append(f"{source} label {ann.class_id!r} not projected: {exc}")
+            continue
         new_bbox = _apply_affine_crop(projected, own_native_size, crop) if projected is not None else None
         if new_bbox is not None:
-            out.add_annotation(_clone_annotation(ann, new_bbox, projected_from=other_channel))
+            out.add_annotation(_clone_annotation(ann, new_bbox, projected_from=source))
     return out
 
 

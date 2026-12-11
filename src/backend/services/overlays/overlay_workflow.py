@@ -21,7 +21,8 @@ from common.reasons import REASON_STYLES
 from common.log_utils import log_debug
 
 # LabelOverlay: (display_name, x_center, y_center, width, height, color, is_projected, is_auto)
-# is_projected=True means label was computed from other channel, shown with dashed line
+# is_projected=True means label was computed from other channel, shown with dashed line; its box
+# is in display coordinates already (the others in stored, original-image coordinates)
 # is_auto=True means label is auto-detected and pending review
 LabelOverlay = Tuple[str, float, float, float, float, QColor, bool, bool]
 CALIBRATION_BORDER_COLOR = QColor("#00ffea")
@@ -166,11 +167,13 @@ class OverlayWorkflow:
     ) -> List[LabelOverlay]:
         """Map label boxes (stored, original-image coordinates) to the displayed image.
 
-        A box with no part in view is dropped.
+        Projected boxes already are in display coordinates (OverlayOrchestrator._project_labels
+        projects them straight into the displayed image) and pass as they are. A box with no
+        part in view is dropped.
         """
         transformed: List[LabelOverlay] = []
         for display_name, xc, yc, w, h, color, is_projected, is_auto in label_boxes:
-            box = mapping.to_display((xc, yc, w, h))
+            box = (xc, yc, w, h) if is_projected else mapping.to_display((xc, yc, w, h))
             if box is not None:
                 transformed.append((display_name, *box, color, is_projected, is_auto))
         return transformed

@@ -15,6 +15,7 @@ from PyQt6.QtGui import QImage, QPixmap
 
 from config import get_config
 from common.log_utils import log_debug, log_warning
+from backend.services.labels.bbox_transform import rectified_view_camera
 
 if TYPE_CHECKING:
     from backend.services.image_source import ImageSource
@@ -958,7 +959,8 @@ def undistort_pixmap(
     # Use initUndistortRectifyMap + remap instead of undistort
     # This allows us to specify a custom border color
     h, w = array.shape[:2]
-    new_camera, roi = cv2.getOptimalNewCameraMatrix(camera, dist, (w, h), 1, (w, h))
+    # The one rectified-view camera: the label boxes drawn on this view use it too.
+    new_camera = rectified_view_camera(camera, dist, (w, h))
     map1, map2 = cv2.initUndistortRectifyMap(camera, dist, None, new_camera, (w, h), cv2.CV_32FC1)
 
     # Convert RGB border_color to BGR for cv2

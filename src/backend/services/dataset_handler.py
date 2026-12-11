@@ -275,13 +275,26 @@ class DatasetHandler(QObject):
         The dirty flag is taken before reading the disk: a dataset save that lands meanwhile
         (mark_dirty from its thread) leaves the handler dirty, and its queued timer flushes
         again. A summary that could not be written stays dirty, so the next flush (after the
-        next save, or flush_all at close) writes it, and the status is 'error', never 'saved'.
+        next save, or flush_all at close) writes it, and the status is 'error', never 'saved';
+        so does a flush that raises (the error then goes on to the crash reporter).
         """
         if not self._dirty:
             log_debug(f"_flush_cache called but not dirty for {self.dataset_path.name}", "HANDLER")
             return
         self._dirty = False
+        try:
+            self._write_summary()
+        except BaseException:
+            self._dirty = True
+            self._save_status = "error"
+            try:
+                self.saveStatusChanged.emit("error")
+            except RuntimeError:
+                pass
+            raise
 
+    def _write_summary(self) -> None:
+        """The work of _flush_cache once the dirty flag was taken."""
         if self._collection:
             log_debug(f"{self.dataset_path.name} is a COLLECTION - skipping cache save", "HANDLER")
             self._save_status = "saved"
